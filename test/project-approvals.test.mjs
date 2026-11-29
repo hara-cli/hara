@@ -11,6 +11,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import {
   projectApprovalPolicy,
   projectApprovalScope,
@@ -151,6 +153,28 @@ test("a replaced project directory cannot inherit the previous inode's grants", 
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("remembered approvals preserve full-width native file IDs on the same project", t => {
+  const { root, project, home } = fixture();
+  const canonical = fs.realpathSync.native(project);
+  let inode = 9007199254740992n;
+  const original = fs.lstatSync;
+  const mock = t.mock.method(fs, "lstatSync", (name, options) => {
+    const observed = original(name, options);
+    if (name === canonical && options?.bigint) observed.ino = inode;
+    return observed;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); rmSync(root, { recursive: true, force: true }); });
+  const first = projectApprovalScope("bash", {}, project);
+  projectApprovalPolicy(project, home).remember(first.key);
+  assert.equal(projectApprovalPolicy(project, home).has(first.key), true);
+  const stored = JSON.parse(readFileSync(join(home, ".hara", "project-approvals.json"), "utf8"));
+  assert.equal(stored.projects[0].ino, "9007199254740992");
+  inode += 1n;
+  assert.notEqual(projectApprovalScope("bash", {}, project).key, first.key);
+  assert.equal(projectApprovalPolicy(project, home).has(first.key), false);
 });
 
 test("a corrupt approval store fails closed and is never silently overwritten", () => {

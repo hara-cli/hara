@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute } from "node:path";
+import { isPersistentFileId, serializePersistentFileId, type PersistentFileId } from "../fs-identity.js";
 import { isProjectVolumeId, projectVolumeId } from "../security/project-volume.js";
 import { isWorkspaceAgentTaskBinding, type WorkspaceAgentTaskBinding } from "./agent-binding.js";
 import { isScopedRunConnection, type ScopedRunConnection } from "./scoped-connections.js";
@@ -9,8 +10,8 @@ import { canonical, deepFreeze, exact, plain, positive, text, UUID } from "./loc
 
 export interface WorkspaceProjectIdentity {
   root: string;
-  dev: string | number;
-  ino: string | number;
+  dev: PersistentFileId;
+  ino: PersistentFileId;
   volumeId?: string;
 }
 
@@ -47,25 +48,13 @@ export function workspaceAgentBindingHash(binding: WorkspaceAgentTaskBinding): s
   return createHash("sha256").update("hara-workspace-run-agent-v1\0").update(canonical(binding)).digest("hex");
 }
 const safeId = (value: unknown) => text(value, 220) && !/[\\/]/.test(value);
-// Native file IDs can use all 64 bits (notably on NTFS). Keep old exact JSON numbers readable,
-// but never round an unsafe number back into authority. Preserve numeric rollback compatibility
-// whenever the native value is safe; only wider IDs require decimal strings.
-function fileId(value: unknown): value is string | number {
-  return typeof value === "number" ? Number.isSafeInteger(value) && value >= 0
-    : typeof value === "string" && /^(?:0|[1-9][0-9]{0,19})$/.test(value) && BigInt(value) <= 0xffffffffffffffffn;
-}
 export function workspaceFileIdMatches(frozen: unknown, native: bigint): boolean {
-  return fileId(frozen) && BigInt(frozen) === native;
+  return isPersistentFileId(frozen) && BigInt(frozen) === native;
 }
-export function serializeWorkspaceFileId(native: bigint): string | number {
-  if (typeof native !== "bigint" || native < 0n || native > 0xffffffffffffffffn) {
-    throw new Error("unsupported native Workspace file identity");
-  }
-  return native <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(native) : String(native);
-}
+export { serializePersistentFileId as serializeWorkspaceFileId };
 export function isWorkspaceProjectIdentity(value: unknown): value is WorkspaceProjectIdentity {
   return plain(value) && text(value.root, 4096) && isAbsolute(value.root)
-    && fileId(value.dev) && fileId(value.ino)
+    && isPersistentFileId(value.dev) && isPersistentFileId(value.ino)
     && (exact(value, ["root", "dev", "ino"])
       || exact(value, ["root", "dev", "ino", "volumeId"]) && isProjectVolumeId(value.volumeId));
 }
@@ -82,7 +71,7 @@ export function captureWorkspaceProjectIdentity(root: string): WorkspaceProjectI
       throw new Error("Workspace project grant identity changed");
     }
   }
-  return { root, dev: serializeWorkspaceFileId(info.dev), ino: serializeWorkspaceFileId(info.ino), ...(volumeId ? { volumeId } : {}) };
+  return { root, dev: serializePersistentFileId(info.dev), ino: serializePersistentFileId(info.ino), ...(volumeId ? { volumeId } : {}) };
 }
 
 /** Compare an authority pin to a fresh observation. A pinned UUID can never fall back to st_dev. */

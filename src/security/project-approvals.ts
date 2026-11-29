@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { lstatSync, realpathSync } from "node:fs";
 import { findProjectRoot } from "../context/agents-md.js";
 import { isUnsafeProjectWorkspace } from "../context/workspace-scope.js";
+import { isPersistentFileId, serializePersistentFileId, type PersistentFileId } from "../fs-identity.js";
 import { isProjectVolumeId, projectVolumeId } from "./project-volume.js";
 import {
   PrivateStateConflictError,
@@ -21,8 +22,8 @@ const PROJECT_KEY = /^p1:[a-f0-9]{64}$/;
 interface ProjectIdentity {
   root: string;
   rootKey: string;
-  dev: number;
-  ino: number;
+  dev: PersistentFileId;
+  ino: PersistentFileId;
   volumeId?: string;
 }
 
@@ -33,8 +34,8 @@ interface StoredGrant {
 
 interface StoredProject {
   rootKey: string;
-  dev: number;
-  ino: number;
+  dev: PersistentFileId;
+  ino: PersistentFileId;
   volumeId?: string;
   updatedAt: string;
   grants: StoredGrant[];
@@ -65,10 +66,6 @@ function boundedText(value: unknown, max: number): string | null {
   return typeof value === "string" && value.length > 0 && value.length <= max ? value : null;
 }
 
-function finiteIdentity(value: unknown): number | null {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
-}
-
 function parseState(text: string): ProjectApprovalState {
   let value: unknown;
   try {
@@ -88,11 +85,9 @@ function parseState(text: string): ProjectApprovalState {
     if (!rawProject || typeof rawProject !== "object" || Array.isArray(rawProject)) continue;
     const item = rawProject as Record<string, unknown>;
     const rootKey = boundedText(item.rootKey, 80);
-    const dev = finiteIdentity(item.dev);
-    const ino = finiteIdentity(item.ino);
-    const volumeId = item.volumeId;
+    const { dev, ino, volumeId } = item;
     const updatedAt = boundedText(item.updatedAt, 64);
-    if (!rootKey || !PROJECT_KEY.test(rootKey) || dev === null || ino === null || !updatedAt || !Array.isArray(item.grants)) continue;
+    if (!rootKey || !PROJECT_KEY.test(rootKey) || !isPersistentFileId(dev) || !isPersistentFileId(ino) || !updatedAt || !Array.isArray(item.grants)) continue;
     if (Object.hasOwn(item, "volumeId") && !isProjectVolumeId(volumeId)) continue;
     const grants: StoredGrant[] = [];
     const seen = new Set<string>();
@@ -119,8 +114,7 @@ function projectIdentity(cwd: string, home = homedir()): ProjectIdentity {
   if (!info.isDirectory() || info.isSymbolicLink() || realpathSync.native(root) !== root) {
     throw new Error("project approval root is not a stable directory");
   }
-  const dev = finiteIdentity(Number(info.dev)), ino = finiteIdentity(Number(info.ino));
-  if (dev === null || ino === null) throw new Error("project approval file identity exceeds the supported range");
+  const dev = serializePersistentFileId(info.dev), ino = serializePersistentFileId(info.ino);
   const volumeId = projectVolumeId(info.dev);
   if (volumeId) {
     const after = lstatSync(root, { bigint: true });
@@ -133,8 +127,8 @@ function projectIdentity(cwd: string, home = homedir()): ProjectIdentity {
 }
 
 function sameProject(left: StoredProject, right: ProjectIdentity): boolean {
-  return left.rootKey === right.rootKey && left.ino === right.ino
-    && (left.volumeId === undefined ? left.dev === right.dev : left.volumeId === right.volumeId);
+  return left.rootKey === right.rootKey && String(left.ino) === String(right.ino)
+    && (left.volumeId === undefined ? String(left.dev) === String(right.dev) : left.volumeId === right.volumeId);
 }
 
 function serialized(state: ProjectApprovalState): string {
@@ -172,7 +166,7 @@ class DurableProjectApprovalPolicy implements ProjectApprovalPolicy {
       const project = state.projects.find((entry) => sameProject(entry, this.identity));
       if (project) {
         this.grants = new Set(project.grants.map(grant => grant.key));
-        this.acceptsLegacyKeys = project.dev === this.identity.dev;
+        this.acceptsLegacyKeys = String(project.dev) === String(this.identity.dev);
       }
     } catch (error) {
       this.loadError = error instanceof Error ? error : new Error(String(error));
