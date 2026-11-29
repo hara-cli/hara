@@ -91,7 +91,7 @@ test("workspace_read can use a kept folder grant while writes, traversal and lin
 });
 
 test("granted reads refuse known credential names before opening and credential values before making a receipt", async () => {
-  const apiKey = "synthetic-opaque-active-credential";
+  const apiKey = "synthetic-opaque/active-credential";
   const privatePath = "/host/private/sk-SYNTHETICdirectoryCanary01";
   const grantId = randomUUID();
   let text = "", opened = 0;
@@ -110,19 +110,26 @@ test("granted reads refuse known credential names before opening and credential 
     await assert.rejects(read.run({ grantId, path }, {}), blocked);
   }
   assert.equal(opened, 0);
-  const duplicate = '{"value":"s\\u0079nthetic-opaque-active-credential","value":null}';
-  for (const privateText of ["prefix sk-SYNTHETICdocumentCanary02 suffix", apiKey,
-    "synthetic fine-grained PAT " + "github_pat_" + "a".repeat(22) + "_" + "b".repeat(59),
+  const escapedKey = "s\\u0079" + apiKey.slice(2);
+  const duplicate = '{"value":"' + escapedKey + '","value":null}';
+  const pat = "pat_" + "a".repeat(22) + "_" + "b".repeat(59);
+  const privateDocuments = ["prefix sk-SYNTHETICdocumentCanary02 suffix", apiKey,
+    "synthetic fine-grained PAT github_" + pat,
+    "synthetic-opaque%2factive-credential",
+    '{"value":"' + escapedKey + '"}\n{"value":null}',
+    '{"value":"github\\u005f' + pat + '"}\n{"value":null}',
+    "Example:\n```json\n" + duplicate + "\n```",
     duplicate, "\uFEFF" + duplicate,
     String.raw`{"access_\u0074oken":"opaque-fixture"}`,
     String.raw`{"data":[{"access_\u0074oken" : "opaque-overwritten","access_token":null}]}`,
-    '{"listed":["s' + String.raw`\u0079` + 'nthetic-opaque-active-credential"]}']) {
+    '{"listed":["' + escapedKey + '"]}'];
+  for (const privateText of privateDocuments) {
     text = privateText;
     await assert.rejects(read.run({ grantId, path: "notes.txt" }, {}), blocked);
   }
-  text = '{"access_token":null,"note":"ordinary\\u0020document","note":"ordinary document"}';
+  text = '{"access_token":null,"note":"ordinary\\u0020document","note":"Synthetic-opaque%2factive-credential"}';
   assert.equal(JSON.parse(await read.run({ grantId, path: "notes.txt" }, {})).text, text);
-  assert.equal(opened, 9);
+  assert.equal(opened, privateDocuments.length + 1);
   assert.equal(runtimeToolTargetLabel("workspace_read", { grantId, path: apiKey }), undefined);
   assert.equal(runtimeToolTargetLabel("workspace_read", { path: "notes.txt" }), "notes.txt");
 });

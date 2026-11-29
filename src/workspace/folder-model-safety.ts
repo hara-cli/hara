@@ -26,19 +26,20 @@ export function folderModelLabel(path: string, apiKey?: string): string {
 export function assertFolderModelText(text: string, apiKey?: string): void {
   if (containsFolderCredentialValue(text, apiKey)) throw new FolderCredentialBlocked();
   const json = text.startsWith("\uFEFF") ? text.slice(1) : text;
-  let value: unknown;
-  try { value = JSON.parse(json); } catch { return; }
-  // Once JSON syntax is validated, only a property name can be followed by a colon and a string.
-  // Keep each name paired with its original value before JSON.parse's projection can drop duplicates.
+  // Inspect JSON strings in documents too, including JSONL and fenced blocks. A credential field
+  // applies only to the string at the exact value offset, even if a later duplicate hides it.
   const stringFieldValue = /\s*:\s*"/y;
-  let credentialField = false;
-  for (const match of json.matchAll(/"(?:[^"\\]|\\.)*"/gsu)) {
+  let credentialValueStart = -1;
+  for (const match of json.matchAll(/"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/gu)) {
     const literal = match[0], escaped = literal.includes("\\");
     const decoded: string = escaped ? JSON.parse(literal) : literal.slice(1, -1);
-    if ((credentialField && decoded) || (escaped && containsFolderCredentialValue(decoded, apiKey))) throw new FolderCredentialBlocked();
+    if ((match.index === credentialValueStart && decoded)
+      || (escaped && containsFolderCredentialValue(decoded, apiKey))) throw new FolderCredentialBlocked();
     stringFieldValue.lastIndex = match.index! + literal.length;
-    credentialField = stringFieldValue.test(json) && sensitiveFieldName(decoded);
+    credentialValueStart = sensitiveFieldName(decoded) && stringFieldValue.test(json) ? stringFieldValue.lastIndex - 1 : -1;
   }
+  let value: unknown;
+  try { value = JSON.parse(json); } catch { return; }
   try {
     // The object projection still identifies credential fields with values of an otherwise ordinary shape.
     if (!containsFolderCredentialValue(JSON.stringify(value), apiKey)

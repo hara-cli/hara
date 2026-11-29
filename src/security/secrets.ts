@@ -203,10 +203,19 @@ export function redactKnownSecrets(text: string, secrets: readonly (string | und
   const exactHits: string[] = [];
   for (const value of secrets) {
     if (!value) continue;
-    const variants = new Set([value, encodeURIComponent(value)]);
-    for (const variant of variants) {
-      if (!variant || !out.includes(variant)) continue;
-      out = out.split(variant).join("***");
+    if (out.includes(value)) {
+      out = out.split(value).join("***");
+      exactHits.push("known-secret");
+    }
+    if (!out.includes("%")) continue;
+    const encoded = encodeURIComponent(value);
+    if (encoded === value) continue;
+    // A URI escape's hex digits can vary in case. Every literal character must still match exactly.
+    const pattern = encoded.replace(/[.*+?^$(){}|[\]\\]/g, "\\$&")
+      .replace(/%[0-9A-F]{2}/g, escape => escape.replace(/[A-F]/g, digit => "[" + digit + digit.toLowerCase() + "]"));
+    const encodedSecret = new RegExp(pattern, "g");
+    if (encodedSecret.test(out)) {
+      out = out.replace(encodedSecret, "***");
       exactHits.push("known-secret");
     }
   }
