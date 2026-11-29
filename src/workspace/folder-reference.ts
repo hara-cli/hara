@@ -2,7 +2,7 @@ import { posix, win32 } from "node:path";
 
 const WINDOWS_ABSOLUTE = /^(?:[a-z]:[\\/]|\\\\[^\\]+\\[^\\]+)/i;
 const POSIX_ABSOLUTE = /^\/(?!\/)/;
-const CLAUSE_BREAK = /[.,;!?，。；！？\r\n]|\band\s+(?:then|also)\b|\b(?:and|but)\s+(?=(?:(?:independently|separately)\s+)?(?:find|look up|search|read|check|consult)\b)|\b(?:separately|also)\b|另外|另查|另行/iu;
+const CLAUSE_BREAK = /[.,;!?，。；！？\r\n]|\band\s+(?:then|also)\b|\b(?:and|but)\s+(?=(?:(?:independently|separately)\s+)?(?:find|look up|search|read|check|consult|use)\b)|\b(?:separately|also)\b|另外|另查|另行/iu;
 const READ_REQUEST = /\b(?:read|review|inspect|scan|check|search|summari[sz]e|look (?:at|in|through))\b|讀|读|查看|檢視|检视|掃描|扫描|整理|核對|核对/iu;
 const CONTENT_LINK = /^(?:inside\b|in (?:it|there|that (?:folder|directory))\b|it contains\b|裡面|里面|內有|内有|其中)/iu;
 const EXCLUSION = /\b(?:leave\b.*\balone|don['’]t|do not|ignore|skip)\b|別|别|不要|不用|無須|无需|略過|略过/iu;
@@ -11,6 +11,20 @@ const OTHER_MEMORY_SOURCE = /\b(?:workspace|hara|shared|private)\s+(?:memory|mem
 const ENGLISH_MEMORY_EXCLUSION = /^\s*(?:(?:please|you|this time)\s+)*(?:skip|ignore|(?:(?:don['’]t|do not)\s+(?:(?:need|have) to\s+)?|no need to\s+)(?:search|read|consult|check|use|refer to|look (?:in|at|through))(?:\s+(?:in|through))?)(?:\s+(?:both|either|the))*\s*$/iu;
 const CHINESE_MEMORY_EXCLUSION = /^\s*(?:請|请|這次|这次|本次)*(?:略過|略过|忽略|(?:別|别|不要|不用|無須|无需|不必)(?:去)?(?:查找|搜尋|搜索|讀取|读取|查看|檢視|检视|使用|參考|参考|查|讀|读))\s*$/u;
 const COORDINATED_MEMORY_SOURCES = /^\s*(?:(?:and|or|nor)(?:\s+the)?\b|或|和|以及|及|與|与)\s*$/iu;
+const REPLACEMENT_BREAK = /[.,;!?，。；！？\r\n]|\b(?:and|but)\s+(?:then\s+)?(?=(?:instead|only|just|use|search|check|consult)\b)/iu;
+const ENGLISH_MEMORY_ACTION = /^(?:(?:actually|please|instead|just|only)\s+)*(?:use|search|read|check|consult|look (?:in|through))(?:\s+(?:only|the))*$/iu;
+const INSTEAD_OF_FOLDER = /^instead(?:\s+of\s+(?:reading\s+)?(?:it|(?:that|this|the)\s+(?:folder|directory|path)))?$/iu;
+const CHINESE_MEMORY_SWITCH = /^(?:其實|其实|還是|还是|那就|請|请)*(?:只)?(?:改(?:用|查|看|讀|读)|換成|换成|只用|只查)$/u;
+
+function replacesFolderWithMemory(clause: string): boolean {
+  const [source] = clause.matchAll(OTHER_MEMORY_SOURCE);
+  if (!source) return false;
+  const before = clause.slice(0, source.index).trim();
+  const after = clause.slice(source.index + source[0].length).trim();
+  if (CHINESE_MEMORY_SWITCH.test(before)) return /^(?:就好|即可|就行)?$/u.test(after);
+  return ENGLISH_MEMORY_ACTION.test(before)
+    && (INSTEAD_OF_FOLDER.test(after) || (!after && /\b(?:instead|just|only)\b/iu.test(before)));
+}
 
 function outsideFolder(message: string, roots: readonly string[]) {
   const paths: { path: string; start: number; end: number }[] = [];
@@ -60,11 +74,15 @@ export function workspaceFolderReadRequest(message: string, roots: readonly stri
   const reference = outsideFolder(message, roots);
   if (!reference) return;
   const before = message.slice(0, reference.start).split(CLAUSE_BREAK);
-  const [after, following = "", ...remaining] = message.slice(reference.end).split(CLAUSE_BREAK);
+  const afterPath = message.slice(reference.end);
+  const [after, following = "", ...remaining] = afterPath.split(CLAUSE_BREAK);
   const direct = (before.pop() ?? "") + " " + after;
   const linked = CONTENT_LINK.test(following.trimStart()) ? following : "";
-  if (EXCLUSION.test(direct) || EXCLUSION.test(linked) || FOLDER_WITHDRAWAL.test(message.slice(reference.end))
+  if (EXCLUSION.test(direct) || EXCLUSION.test(linked) || FOLDER_WITHDRAWAL.test(afterPath)
     || (!READ_REQUEST.test(direct) && !linked)) return;
+  // Keep words such as "separately" when checking for a replacement. They
+  // qualify the memory request without taking back the folder request.
+  if (afterPath.split(REPLACEMENT_BREAK).slice(1).some(replacesFolderWithMemory)) return;
   // A separate memory source does not cancel the folder request. It does leave the source
   // of each memory query unclear, even when the words match the folder topics.
   if ([...before, linked ? "" : following, ...remaining].some(clause => {

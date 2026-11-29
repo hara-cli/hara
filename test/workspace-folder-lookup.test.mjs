@@ -41,9 +41,13 @@ test("folder read requests and memory query attribution are independent", () => 
   assert.equal(workspaceFolderReadRequest("Read the SEO notes in /fixture/External/project. Never mind, ignore that folder.", roots), undefined);
   assert.equal(workspaceFolderReadRequest("請不要讀 /fixture/External/project，另外找維護者。", roots), undefined);
   assert.equal(workspaceFolderReadRequest("Read the SEO notes in /fixture/home/project.", roots), undefined);
+  assert.equal(workspaceFolderReadRequest("Read SEO in /fixture/External/project. Actually, only use Workspace memory instead.", roots), undefined);
+  assert.equal(workspaceFolderReadRequest("請讀取 /fixture/External/project 裡面的 SEO 資料。改用工作區記憶就好。", roots), undefined);
   for (const message of [
     "Read SEO in /fixture/External/project. Skip shared memory but search Workspace memory for SEO.",
     "Read SEO in /fixture/External/project and then consult Workspace memory for SEO.",
+    "Read SEO in /fixture/External/project. Use Workspace memory instead of private notes.",
+    "Read SEO in /fixture/External/project. Separately use Workspace memory instead.",
   ]) {
     const request = workspaceFolderReadRequest(message, roots);
     assert.ok(request);
@@ -108,7 +112,7 @@ test("an out-of-scope folder request can explain the access limit without a memo
   } finally { await fixture.host.close(); }
 });
 
-for (const [label, message, queries, origin, firstRoundNoticeLocale] of [
+for (const [label, message, queries, origin, firstRoundNotice] of [
   ["an incidental path", "Leave /fixture/External/project alone. Find the maintainer and revision of the onboarding notes.",
     ["maintainer", "revision"]],
   ["an independent lookup in a folder request", "Read the SEO and ASO notes in /fixture/External/project, and find the reviewer and maintainer separately.",
@@ -116,11 +120,15 @@ for (const [label, message, queries, origin, firstRoundNoticeLocale] of [
   ["independent queries that share keywords", "Read the SEO and ASO notes in /fixture/External/project. Separately find the SEO handbook maintainer and ASO handbook revision in Workspace memory.",
     ["SEO handbook maintainer", "ASO handbook revision"]],
   ["an explicit withdrawal after the folder request", "Read the SEO and ASO notes in /fixture/External/project. Actually, do not read that folder. Find SEO and ASO in Workspace memory.",
-    ["SEO", "ASO"], undefined, null],
+    ["SEO", "ASO"], undefined, { locale: "en", present: false }],
   ["an independent memory lookup for Chinese short words", "請讀取 /fixture/External/project 裡面的 SEO 和 ASO 資料。另查工作區記憶裡的 SEO 作者與 ASO 版本。",
-    ["SEO 作者", "ASO 版本"], undefined, "zh-Hant"],
+    ["SEO 作者", "ASO 版本"], undefined, { locale: "zh-Hant", present: true }],
   ["two explicitly different sources for identical topics", "Read the SEO and ASO notes in /fixture/External/project. Separately search Workspace memory for SEO and ASO.",
-    ["SEO", "ASO"], undefined, "en"],
+    ["SEO", "ASO"], undefined, { locale: "en", present: true }],
+  ["a switch to Workspace memory instead of the folder", "Read the SEO and ASO notes in /fixture/External/project. Actually, only use Workspace memory instead.",
+    ["SEO", "ASO"], undefined, { locale: "en", present: false }],
+  ["a Traditional Chinese switch to Workspace memory", "請讀取 /fixture/External/project 裡面的 SEO 和 ASO 資料。改用工作區記憶就好。",
+    ["SEO", "ASO"], undefined, { locale: "zh-Hant", present: false }],
   ["a separate source in the same sentence", "Read the SEO and ASO notes in /fixture/External/project and independently search Workspace memory for SEO and ASO.",
     ["SEO", "ASO"]],
   ["a URI with CJK punctuation in its pathname", "At https://example.invalid/版本。/fixture/External/project please summarize SEO and ASO.",
@@ -138,7 +146,7 @@ for (const [label, message, queries, origin, firstRoundNoticeLocale] of [
   ["a later instruction to ignore the named folder", "Read the SEO and ASO notes in /fixture/External/project. Never mind, ignore that folder. Search Workspace memory for SEO and ASO.",
     ["SEO", "ASO"]],
   ["an internal scheduled turn", "Read the SEO and ASO in /fixture/External/project.", ["SEO", "ASO"],
-    { source: "host", channel: "internal", clientId: "schedule:fixture" }, null],
+    { source: "host", channel: "internal", clientId: "schedule:fixture" }, { locale: "en", present: false }],
 ]) {
   test(label + " keeps folder access separate from ordinary zero-hit memory results", async () => {
     const { calls, factory } = scripted({ [message]: [
@@ -152,9 +160,9 @@ for (const [label, message, queries, origin, firstRoundNoticeLocale] of [
       const view = fixture.host.snapshot(fixture.id, agent).conversation;
       assert.equal(calls.length, 3);
       assert.equal(view.pendingQuestion, null);
-      if (firstRoundNoticeLocale !== undefined) {
-        const notice = coreText("core.workspace.folder_read_unavailable", firstRoundNoticeLocale ?? "en");
-        assert.equal(JSON.stringify(calls[0].history).includes(notice), firstRoundNoticeLocale !== null);
+      if (firstRoundNotice) {
+        const notice = coreText("core.workspace.folder_read_unavailable", firstRoundNotice.locale);
+        assert.equal(JSON.stringify(calls[0].history).includes(notice), firstRoundNotice.present);
       }
       const results = view.history.filter(row => row.role === "tool").flatMap(row => row.results)
         .filter(result => result.name === "workspace_memory_search");
