@@ -16,9 +16,11 @@ const QUOTED_TEXT = /"[^"\r\n]*"|(?<![\p{L}\p{N}])'[^'\r\n]*'(?![\p{L}\p{N}])|�
 const EMPHASIS = /(\*{1,3}|_{1,3})(\S(?:[^\r\n]*?\S)?)\1/gu;
 const PREVIOUS_FOLDER = /\b(?:that|this|the|original|same)\s+(?:(?:original|same)\s+)?(?:folder|directory|path)\b|(?:原(?:來|来)?的?|該|该|這個|这个|那個|那个)(?:資料夾|文件夹|目錄|目录|路徑|路径)/iu;
 const FOLDER_AS_SOURCE = /\b(?:from|inside|in|through|within|read|review|open|inspect|scan|check|search)\s*$|(?:從|从|在|讀取|读取|讀|读|查看|檢視|检视|掃描|扫描|打開|打开|開啟|开启)\s*$/iu;
+const READ_AFTER_SOURCE = /^\s*(?:[，,:：]\s*)?(?:(?:please\s+)?(?:read|review|inspect|scan|check|search|open|look)\b|(?:請|请)?(?:讀|读|查看|檢視|检视|掃描|扫描|整理|核對|核对|開啟|开启|打開|打开))/iu;
 const PURPOSE_CLAUSE = /\bto\s+(?:verify|check|confirm|see|compare|find|learn|determine|know)\b|\bso\s+(?:that|we|I)\b|以便|用來|用来|為了|为了/iu;
 const MEMORY_AS_SOURCE = /\b(?:from|in|inside|within|via|through|using|use|search|read|check|consult)\s+(?:the\s+)?$|(?:來源|来源|從|从|在|使用|用|尋找|寻找|搜尋|搜索|讀取|读取|查|讀|读|查看)\s*$/iu;
 const MEMORY_SOURCE_FRAMING = /^\s*(?:(?:please|actually)(?:,\s*|\s+))*based\s+(?:solely\s+)?on\s+(?:only\s+)?$|^\s*(?:(?:這次|这次|本次|請|请|只|僅|仅)\s*)*(?:根據|根据|基於|基于)\s*$/iu;
+const MEMORY_FRAME_END = /^\s*(?:(?:alone|only|exclusively)\b\s*|(?:就好|即可)\s*)?(?:[，,:：]|$)/iu;
 const MEMORY_SOURCE_COMPLEMENT = /^\s*(?:作為|作为|為|为)(?:(?:唯一|主要|優先|优先)\s*)?(?:依據|依据|來源|来源|[準准](?=\s*(?:[，,:：]|$)))/u;
 const ENGLISH_MEMORY_ACTION = /^(?:(?:actually|please|instead|just|only)(?:\s*,\s*|\s+)|no,\s*)*(?:use|search|read|check|consult|look (?:in|through))(?:\s+(?:only|the))*$/iu;
 const INSTEAD_OF_FOLDER = /^instead(?:\s+of\s+(?:reading\s+)?(?:it|(?:that|this|the)\s+(?:folder|directory|path)))?$/iu;
@@ -43,18 +45,21 @@ function continuesFolderRead(clause: string): boolean {
   if (folder?.index === undefined || EXCLUSION.test(clause)) return false;
   const beforeFolder = clause.slice(0, folder.index);
   if (!FOLDER_AS_SOURCE.test(beforeFolder) || explicitlyUsesMemory(beforeFolder)) return false;
-  if (!READ_REQUEST.test(beforeFolder) && !/\b(?:open|still\s+(?:need|want))\b/iu.test(beforeFolder)) return false;
   // A memory source can follow the object being read. A memory-related
   // purpose or a named export file does not change the source of the read.
   const [afterFolder] = clause.slice(folder.index + folder[0].length).split(PURPOSE_CLAUSE);
+  if (!READ_REQUEST.test(beforeFolder) && !/\b(?:open|still\s+(?:need|want))\b/iu.test(beforeFolder)
+    && !READ_AFTER_SOURCE.test(afterFolder)) return false;
   return !explicitlyUsesMemory(afterFolder);
 }
 
 function explicitlyUsesMemory(text: string): boolean {
   for (const source of text.matchAll(OTHER_MEMORY_SOURCE)) {
     const prefix = text.slice(0, source.index);
-    if (MEMORY_AS_SOURCE.test(prefix) || MEMORY_SOURCE_FRAMING.test(prefix)) return true;
-    if (/[以把將将]\s*$/u.test(prefix) && MEMORY_SOURCE_COMPLEMENT.test(text.slice(source.index + source[0].length))) return true;
+    const suffix = text.slice(source.index + source[0].length);
+    if (MEMORY_AS_SOURCE.test(prefix)) return true;
+    if (MEMORY_SOURCE_FRAMING.test(prefix) && MEMORY_FRAME_END.test(suffix)) return true;
+    if (/[以把將将]\s*$/u.test(prefix) && MEMORY_SOURCE_COMPLEMENT.test(suffix)) return true;
   }
   return false;
 }
