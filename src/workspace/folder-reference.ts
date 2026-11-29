@@ -2,7 +2,7 @@ import { posix, win32 } from "node:path";
 
 const WINDOWS_ABSOLUTE = /^(?:[a-z]:[\\/]|\\\\[^\\]+\\[^\\]+)/i;
 const POSIX_ABSOLUTE = /^\/(?!\/)/;
-const CLAUSE_BREAK = /[.,;!?，。；！？\r\n]|\b(?:and\s+(?:then|also|find|look up|search)|separately|also)\b|另外|另查|另行/iu;
+const CLAUSE_BREAK = /[.,;!?，。；！？\r\n]|\band\s+(?=(?:(?:then|also|independently|separately)\s+)?(?:find|look up|search|read|check)\b)|\b(?:separately|also)\b|另外|另查|另行/iu;
 const READ_REQUEST = /\b(?:read|review|inspect|scan|check|search|summari[sz]e|look (?:at|in|through))\b|讀|读|查看|檢視|检视|掃描|扫描|整理|核對|核对/iu;
 const CONTENT_LINK = /^(?:inside\b|in (?:it|there|that (?:folder|directory))\b|it contains\b|裡面|里面|內有|内有|其中)/iu;
 const EXCLUSION = /\b(?:leave\b.*\balone|don['’]t|do not|ignore|skip)\b|別|别|不要|不用|無須|无需|略過|略过/iu;
@@ -11,7 +11,7 @@ const OTHER_MEMORY_SOURCE = /\b(?:workspace|hara|shared|private)\s+(?:memory|mem
 
 function outsideFolder(message: string, roots: readonly string[]) {
   const paths: { path: string; start: number; end: number }[] = [];
-  const references = /[a-z][a-z0-9+.-]*:\/\/\S+|\x60([^\x60\r\n]+)\x60|"([^"\r\n]+)"|'([^'\r\n]+)'|「([^」\r\n]+)」|『([^』\r\n]+)』|“([^”\r\n]+)”|‘([^’\r\n]+)’|(?:^|[\s(（[【,:;!?，。；：！？、])((?:[a-z]:[\\/]|\\\\|\/(?!\/))[^\s\x60"'<>|,:;!?()[\]{}，。；：！？、）】「」『』“”‘’]*)/giu;
+  const references = /[a-z][a-z0-9+.-]*:\/\/[^\s。；！？]+|\x60([^\x60\r\n]+)\x60|"([^"\r\n]+)"|'([^'\r\n]+)'|「([^」\r\n]+)」|『([^』\r\n]+)』|“([^”\r\n]+)”|‘([^’\r\n]+)’|(?:^|[\s(（[【,:;!?，。；：！？、])((?:[a-z]:[\\/]|\\\\|\/(?!\/))[^\s\x60"'<>|,:;!?()[\]{}，。；：！？、）】「」『』“”‘’]*)/giu;
   for (const match of message.matchAll(references)) {
     const bare = match[8];
     // A bare path can end a sentence. Quoted paths preserve punctuation verbatim.
@@ -60,7 +60,10 @@ export function workspaceFolderLookup(message: string, roots: readonly string[])
     || (!READ_REQUEST.test(direct) && !linked)) return;
   // With a separate memory source, even the same search words cannot establish that the
   // tool call is about the folder. Leave the ordinary lookup evidence and gate in charge.
-  if (OTHER_MEMORY_SOURCE.test([...before, linked ? "" : following, ...remaining].join(" "))) return;
+  if ([...before, linked ? "" : following, ...remaining].some(clause => {
+    const source = OTHER_MEMORY_SOURCE.exec(clause);
+    return source && !EXCLUSION.test(clause.slice(0, source.index));
+  })) return;
   const scope = (direct + " " + linked).normalize("NFKC").toLowerCase();
   const scopedTerms = new Set(topicTerms(scope));
   return query => {

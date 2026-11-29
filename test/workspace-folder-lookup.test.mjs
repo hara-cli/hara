@@ -22,6 +22,7 @@ test("an explicit folder outside both granted roots can be recognized without fi
   assert.equal(workspaceFolderOutsideRoots("請讀取 /fixture/External/project、/fixture/workspace/notes 裡面的 SEO 資料", roots), false);
   assert.equal(workspaceFolderOutsideRoots("https://example.invalid/items:/fixture/External/project summarize the SEO notes", roots), false);
   assert.equal(workspaceFolderOutsideRoots("https://example.invalid/O'Reilly:/fixture/External/project summarize the SEO notes", roots), false);
+  assert.equal(workspaceFolderOutsideRoots("手冊：https://example.invalid/O'Reilly。請讀取：/fixture/External/project 裡面的 SEO 資料。", roots), true);
   assert.equal(workspaceFolderOutsideRoots("請讀取「/fixture/Team、Notes/資料」", ["/fixture/Team、Notes"]), false);
 });
 
@@ -40,12 +41,15 @@ test("the exception applies to topics bound to the named folder", () => {
   assert.equal(workspaceFolderLookup("請不要讀 /fixture/External/project，另外找維護者。", roots), undefined);
 });
 
-for (const [language, message, permission] of [
-  ["en", "Read the SEO and ASO notes in /fixture/External/project and summarize them.", /don’t have permission/],
-  ["zh-Hans", "请阅读 /fixture/External/project 里面的 SEO 和 ASO 资料。", /没有这个文件夹的读取权限/],
-  ["zh-Hant", "/fixture/External/project 這個是工作的目錄，裡面有關於SEO的和ASO的記憶，你對齊一下。", /沒有這個資料夾的讀取權限/],
+for (const [language, message, permission, label] of [
+  ["en", "Read the SEO and ASO notes in /fixture/External/project and summarize them.", /don’t have permission/, "English"],
+  ["zh-Hans", "请阅读 /fixture/External/project 里面的 SEO 和 ASO 资料。", /没有这个文件夹的读取权限/, "Simplified Chinese"],
+  ["zh-Hant", "/fixture/External/project 這個是工作的目錄，裡面有關於SEO的和ASO的記憶，你對齊一下。", /沒有這個資料夾的讀取權限/, "Traditional Chinese"],
+  ["zh-Hant", "手冊：https://example.invalid/guide。請讀取：/fixture/External/project 裡面的 SEO 和 ASO 資料。", /沒有這個資料夾的讀取權限/, "a folder request after a URI"],
+  ["zh-Hant", "不用查工作區記憶。請讀取 /fixture/External/project 裡面的 SEO 和 ASO 資料。", /沒有這個資料夾的讀取權限/, "an explicitly excluded memory source"],
+  ["en", "Read SEO and ASO in the Workspace memory export at /fixture/External/project.", /don’t have permission/, "a memory export stored in the folder"],
 ]) {
-  test("empty memory searches report the folder access limit through the Host in " + language, async () => {
+  test("empty memory searches report the folder access limit through the Host for " + label, async () => {
     const notice = coreText("core.workspace.folder_read_unavailable", language);
     assert.match(notice, permission);
     const { calls, factory } = scripted({ [message]: [
@@ -86,6 +90,8 @@ for (const [label, message, queries, origin] of [
   ["an independent memory lookup for Chinese short words", "請讀取 /fixture/External/project 裡面的 SEO 和 ASO 資料。另查工作區記憶裡的 SEO 作者與 ASO 版本。",
     ["SEO 作者", "ASO 版本"]],
   ["two explicitly different sources for identical topics", "Read the SEO and ASO notes in /fixture/External/project. Separately search Workspace memory for SEO and ASO.",
+    ["SEO", "ASO"]],
+  ["a separate source in the same sentence", "Read the SEO and ASO notes in /fixture/External/project and independently search Workspace memory for SEO and ASO.",
     ["SEO", "ASO"]],
   ["a later instruction to ignore the named folder", "Read the SEO and ASO notes in /fixture/External/project. Never mind, ignore that folder. Search Workspace memory for SEO and ASO.",
     ["SEO", "ASO"]],
