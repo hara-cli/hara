@@ -78,20 +78,33 @@ test("npm publication waits for admission, reusable CI and the verified pack fro
   }
 });
 
-test("Trusted Publishing stays in publish-npm while reusable verification gets no OIDC permission", () => {
-  assert.match(publishing, /^permissions:\n  contents: read\n\njobs:/m);
-  assert.equal([...publishing.matchAll(/^\s+id-token:\s*write$/gm)].length, 1);
-  const verify = workflowJob(publishing, "verify");
-  assert.match(verify, /^    permissions:\n      contents: read$/m);
-  assert.doesNotMatch(verify, /id-token: write|secrets:\s*inherit/);
+function assertNpmPublishPermissions(workflow) {
+  const permissions = job => /^    permissions:[^\n]*(?:\n      [^\n]+)*/m.exec(workflowJob(workflow, job))?.[0];
+  assert.match(workflow, /^permissions:\n  contents: read\n\njobs:/m);
+  assert.equal([...workflow.matchAll(/^ +id-token:\s*write$/gm)].length, 1);
+  for (const job of ["admit", "pack"]) {
+    assert.equal(permissions(job), undefined, job + " must inherit workflow read-only permissions");
+  }
+  assert.equal(permissions("verify"), "    permissions:\n      contents: read");
+  assert.equal(permissions("publish"), "    permissions:\n      actions: read\n      contents: read\n      id-token: write");
+}
+
+test("Trusted Publishing stays in publish-npm while admission, pack, and reusable verification remain read-only", () => {
+  assertNpmPublishPermissions(publishing);
+  assert.doesNotMatch(workflowJob(publishing, "verify"), /secrets:\s*inherit/);
   const publish = workflowJob(publishing, "publish");
-  assert.match(publish, /^    permissions:\n      actions: read\n      contents: read\n      id-token: write$/m);
   assert.match(publish, /run: python3 -I -B control\/\.github\/scripts\/verify_npm_release\.py publish/);
   assert.match(publisher, /required = \("ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"\)/);
   assert.match(publisher, /"pre-existing npm configuration or credentials"/);
   assert.match(publisher, /REGISTRY = "https:\/\/registry\.npmjs\.org\/"/);
   assert.match(publisher, /npm_command\(command \+ \["publish", str\(tar\), "--ignore-scripts", "--registry", REGISTRY\]/);
   assert.doesNotMatch(ci, /npm publish|id-token:\s*write/);
+});
+
+test("a write-all override in the npm pack job is rejected", () => {
+  const changed = publishing.replace("  pack:\n", "  pack:\n    permissions: write-all\n");
+  assert.notEqual(changed, publishing);
+  assert.throws(() => assertNpmPublishPermissions(changed), /pack must inherit workflow read-only permissions/);
 });
 
 test("Windows verification exercises package isolation and native worktree path contracts", () => {

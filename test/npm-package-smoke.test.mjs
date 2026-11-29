@@ -522,11 +522,20 @@ test("npm CLI lookup is bound to the active Node installation, not npm shims or 
 });
 
 function workflowJob(source, name) {
+  source = source.replace(/\r\n/g, "\n");
   const heading = new RegExp(`^  ${name}:\\s*\\n`, "mu").exec(source);
   assert.ok(heading, `workflow must define ${name}`);
   const body = source.slice(heading.index + heading[0].length);
   const next = body.search(/^  [A-Za-z0-9_-]+:\s*\n/mu);
   return heading[0] + (next < 0 ? body : body.slice(0, next));
+}
+
+function assertOneGuardedPublish(workflow) {
+  const publish = workflowJob(workflow, "publish");
+  const entrypoint = /^        run: python3 -I -B control\/\.github\/scripts\/verify_npm_release\.py publish\r?$/gmu;
+  assert.equal([...workflow.matchAll(entrypoint)].length, 1, "the workflow has exactly one guarded publish entrypoint");
+  assert.equal([...publish.matchAll(entrypoint)].length, 1, "the guarded entrypoint runs in the publish job");
+  assert.doesNotMatch(workflow, /\bnpm(?:\.cmd)?[ \t]+[^;\r\n]*\bpublish(?:\s|$)/mu, "the workflow cannot publish npm packages directly");
 }
 
 function packageSmokeStep(job, packDestination = false) {
@@ -586,10 +595,25 @@ test("npm publication requires the reusable native CI and a successful local art
   assert.match(publish, /^\s+PACK_ARTIFACT_ID: \$\{\{ needs\.pack\.outputs\.artifact_id \}\}\r?$/mu);
   assert.match(publish, /^\s+PACK_ARCHIVE_SHA: \$\{\{ needs\.pack\.outputs\.archive_sha \}\}\r?$/mu);
   assert.match(publish, /^\s+PACK_SHA: \$\{\{ needs\.pack\.outputs\.sha \}\}\r?$/mu);
-  assert.match(publish, /^        run: python3 -I -B control\/\.github\/scripts\/verify_npm_release\.py publish\r?$/mu);
+  assertOneGuardedPublish(workflow);
   const publishJob = guard.slice(guard.indexOf("\ndef publish_job("), guard.indexOf("\ndef main("));
   assert.match(publishJob, /verified_archive\(raw, binding, upstream\)[\s\S]*publish_once\(binding, record,/u);
   assert.match(publishJob, /prepare=lambda: verify_local_tgz\(tar, record\),\s+publish=lambda stamp: publish_prepared_tgz\(command, tar, stamp,/u);
   assert.equal([...guard.matchAll(/npm_command\(command \+ \["publish", str\(tar\), "--ignore-scripts", "--registry", REGISTRY\]/gu)].length, 1);
   assert.doesNotMatch(publish, /npm pack(?:\s|$)/u, "publication must not repack after acceptance");
+});
+
+test("a direct npm publish step before the guard is rejected", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/publish-npm.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const changed = workflow.replace("      - name: Publish the exact verified npm tarball\n",
+    "      - run: npm publish\n      - name: Publish the exact verified npm tarball\n");
+  assert.notEqual(changed, workflow);
+  assert.throws(() => assertOneGuardedPublish(changed), /cannot publish npm packages directly/);
+});
+
+test("the same CI and pack smoke commands are checked for a Windows CRLF checkout", () => {
+  for (const [file, job, packDestination] of [["ci.yml", "windows-runtime", false], ["publish-npm.yml", "pack", true]]) {
+    const workflow = readFileSync(new URL("../.github/workflows/" + file, import.meta.url), "utf8").replace(/\r?\n/g, "\r\n");
+    assert.ok(packageSmokeStep(workflowJob(workflow, job), packDestination) >= 0);
+  }
 });
