@@ -217,7 +217,7 @@ export function redactKnownSecrets(text: string, secrets: readonly (string | und
 /** Structured tool/config data often carries an opaque value that has no recognizable token prefix. In that
  *  case the FIELD name is the evidence (`apiKey`, `access_token`, `FEISHU_APP_SECRET`, …). Keep this narrow
  *  enough not to erase ordinary fields such as `tokenCount` or `secretary`. */
-function sensitiveFieldName(key: string): boolean {
+export function sensitiveFieldName(key: string): boolean {
   if (/^[A-Z][A-Z0-9_]*(?:_KEY|_SECRET|_TOKEN|_PASSWORD|_PASSWD)$/.test(key)) return true;
   const compact = key.replace(/[^a-z0-9]/gi, "").toLowerCase();
   return (

@@ -115,13 +115,14 @@ test("granted reads refuse known credential names before opening and credential 
     "synthetic fine-grained PAT " + "github_pat_" + "a".repeat(22) + "_" + "b".repeat(59),
     duplicate, "\uFEFF" + duplicate,
     String.raw`{"access_\u0074oken":"opaque-fixture"}`,
+    String.raw`{"data":[{"access_\u0074oken" : "opaque-overwritten","access_token":null}]}`,
     '{"listed":["s' + String.raw`\u0079` + 'nthetic-opaque-active-credential"]}']) {
     text = privateText;
     await assert.rejects(read.run({ grantId, path: "notes.txt" }, {}), blocked);
   }
-  text = '{"tokenCount":5,"note":"ordinary\\u0020document","note":"ordinary document"}';
+  text = '{"access_token":null,"note":"ordinary\\u0020document","note":"ordinary document"}';
   assert.equal(JSON.parse(await read.run({ grantId, path: "notes.txt" }, {})).text, text);
-  assert.equal(opened, 8);
+  assert.equal(opened, 9);
   assert.equal(runtimeToolTargetLabel("workspace_read", { grantId, path: apiKey }), undefined);
   assert.equal(runtimeToolTargetLabel("workspace_read", { path: "notes.txt" }), "notes.txt");
 });
