@@ -23,6 +23,7 @@ test("an explicit folder outside both granted roots can be recognized without fi
   assert.equal(workspaceFolderOutsideRoots("https://example.invalid/items:/fixture/External/project summarize the SEO notes", roots), false);
   assert.equal(workspaceFolderOutsideRoots("https://example.invalid/O'Reilly:/fixture/External/project summarize the SEO notes", roots), false);
   assert.equal(workspaceFolderOutsideRoots("手冊：https://example.invalid/O'Reilly。請讀取：/fixture/External/project 裡面的 SEO 資料。", roots), true);
+  assert.equal(workspaceFolderOutsideRoots("At https://example.invalid/版本。/fixture/External/project please summarize SEO and ASO.", roots), false);
   assert.equal(workspaceFolderOutsideRoots("請讀取「/fixture/Team、Notes/資料」", ["/fixture/Team、Notes"]), false);
 });
 
@@ -39,6 +40,8 @@ test("the exception applies to topics bound to the named folder", () => {
   assert.equal(workspaceFolderLookup("Leave /fixture/External/project alone. Read the old onboarding notes.", roots), undefined);
   assert.equal(workspaceFolderLookup("Read the SEO notes in /fixture/External/project. Never mind, ignore that folder.", roots), undefined);
   assert.equal(workspaceFolderLookup("請不要讀 /fixture/External/project，另外找維護者。", roots), undefined);
+  assert.equal(workspaceFolderLookup("Read SEO in /fixture/External/project. Skip shared memory but search Workspace memory for SEO.", roots), undefined);
+  assert.equal(workspaceFolderLookup("Read SEO in /fixture/External/project and then consult Workspace memory for SEO.", roots), undefined);
 });
 
 for (const [language, message, permission, label] of [
@@ -92,6 +95,12 @@ for (const [label, message, queries, origin] of [
   ["two explicitly different sources for identical topics", "Read the SEO and ASO notes in /fixture/External/project. Separately search Workspace memory for SEO and ASO.",
     ["SEO", "ASO"]],
   ["a separate source in the same sentence", "Read the SEO and ASO notes in /fixture/External/project and independently search Workspace memory for SEO and ASO.",
+    ["SEO", "ASO"]],
+  ["a URI with CJK punctuation in its pathname", "At https://example.invalid/版本。/fixture/External/project please summarize SEO and ASO.",
+    ["SEO", "ASO"]],
+  ["a second source with the existing and-then boundary", "Read the SEO and ASO notes in /fixture/External/project and then consult Workspace memory for SEO and ASO.",
+    ["SEO", "ASO"]],
+  ["a positive memory request after an excluded one", "Read the SEO and ASO notes in /fixture/External/project. Skip shared memory but search Workspace memory for SEO and ASO.",
     ["SEO", "ASO"]],
   ["a later instruction to ignore the named folder", "Read the SEO and ASO notes in /fixture/External/project. Never mind, ignore that folder. Search Workspace memory for SEO and ASO.",
     ["SEO", "ASO"]],

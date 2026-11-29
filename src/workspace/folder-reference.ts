@@ -2,16 +2,19 @@ import { posix, win32 } from "node:path";
 
 const WINDOWS_ABSOLUTE = /^(?:[a-z]:[\\/]|\\\\[^\\]+\\[^\\]+)/i;
 const POSIX_ABSOLUTE = /^\/(?!\/)/;
-const CLAUSE_BREAK = /[.,;!?，。；！？\r\n]|\band\s+(?=(?:(?:then|also|independently|separately)\s+)?(?:find|look up|search|read|check)\b)|\b(?:separately|also)\b|另外|另查|另行/iu;
+const CLAUSE_BREAK = /[.,;!?，。；！？\r\n]|\band\s+(?:then|also)\b|\b(?:and|but)\s+(?=(?:(?:independently|separately)\s+)?(?:find|look up|search|read|check|consult)\b)|\b(?:separately|also)\b|另外|另查|另行/iu;
 const READ_REQUEST = /\b(?:read|review|inspect|scan|check|search|summari[sz]e|look (?:at|in|through))\b|讀|读|查看|檢視|检视|掃描|扫描|整理|核對|核对/iu;
 const CONTENT_LINK = /^(?:inside\b|in (?:it|there|that (?:folder|directory))\b|it contains\b|裡面|里面|內有|内有|其中)/iu;
 const EXCLUSION = /\b(?:leave\b.*\balone|don['’]t|do not|ignore|skip)\b|別|别|不要|不用|無須|无需|略過|略过/iu;
 const FOLDER_WITHDRAWAL = /\b(?:(?:do not|don['’]t|stop)\s+(?:read(?:ing)?|open(?:ing)?|inspect(?:ing)?|us(?:e|ing)|access(?:ing)?)|ignore|forget|skip)\s+(?:it|(?:that|this|the)\s+(?:folder|directory|path))\b|(?:不要|不用|別|别|停止|忽略|略過|略过)(?:再)?(?:讀取|读取|讀|读|查看|開啟|打开|存取|访问)?(?:這個|这个|那個|那个|該|该)?(?:資料夾|文件夹|目錄|目录|路徑|路径)/iu;
-const OTHER_MEMORY_SOURCE = /\b(?:workspace|hara|shared|private)\s+(?:memory|memories|notes)\b|(?:工作區|工作区|工作空間|工作空间|共享|私人)(?:的)?(?:記憶|记忆|筆記|笔记)/iu;
+const OTHER_MEMORY_SOURCE = /\b(?:workspace|hara|shared|private)\s+(?:memory|memories|notes)\b|(?:工作區|工作区|工作空間|工作空间|共享|私人)(?:的)?(?:記憶|记忆|筆記|笔记)/giu;
+const EXCLUDED_MEMORY_REQUEST = /^\s*(?:please\s+|請|请)?(?:don['’]t\b|do not\b|ignore\b|skip\b|別|别|不要|不用|無須|无需|略過|略过)/iu;
 
 function outsideFolder(message: string, roots: readonly string[]) {
   const paths: { path: string; start: number; end: number }[] = [];
-  const references = /[a-z][a-z0-9+.-]*:\/\/[^\s。；！？]+|\x60([^\x60\r\n]+)\x60|"([^"\r\n]+)"|'([^'\r\n]+)'|「([^」\r\n]+)」|『([^』\r\n]+)』|“([^”\r\n]+)”|‘([^’\r\n]+)’|(?:^|[\s(（[【,:;!?，。；：！？、])((?:[a-z]:[\\/]|\\\\|\/(?!\/))[^\s\x60"'<>|,:;!?()[\]{}，。；：！？、）】「」『』“”‘’]*)/giu;
+  // A URI may include CJK punctuation. A run-on sentence only ends it when the
+  // punctuation introduces an explicit read instruction with a path label.
+  const references = /[a-z][a-z0-9+.-]*:\/\/(?:(?![。；！？](?:請|请)?(?:讀取|读取|閱讀|阅读|查看|檢視|检视|掃描|扫描|整理|核對|核对)[：:])\S)+|\x60([^\x60\r\n]+)\x60|"([^"\r\n]+)"|'([^'\r\n]+)'|「([^」\r\n]+)」|『([^』\r\n]+)』|“([^”\r\n]+)”|‘([^’\r\n]+)’|(?:^|[\s(（[【,:;!?，。；：！？、])((?:[a-z]:[\\/]|\\\\|\/(?!\/))[^\s\x60"'<>|,:;!?()[\]{}，。；：！？、）】「」『』“”‘’]*)/giu;
   for (const match of message.matchAll(references)) {
     const bare = match[8];
     // A bare path can end a sentence. Quoted paths preserve punctuation verbatim.
@@ -61,8 +64,9 @@ export function workspaceFolderLookup(message: string, roots: readonly string[])
   // With a separate memory source, even the same search words cannot establish that the
   // tool call is about the folder. Leave the ordinary lookup evidence and gate in charge.
   if ([...before, linked ? "" : following, ...remaining].some(clause => {
-    const source = OTHER_MEMORY_SOURCE.exec(clause);
-    return source && !EXCLUSION.test(clause.slice(0, source.index));
+    const sources = [...clause.matchAll(OTHER_MEMORY_SOURCE)];
+    if (sources.length !== 1) return sources.length > 1;
+    return !EXCLUDED_MEMORY_REQUEST.test(clause.slice(0, sources[0].index));
   })) return;
   const scope = (direct + " " + linked).normalize("NFKC").toLowerCase();
   const scopedTerms = new Set(topicTerms(scope));
