@@ -27,6 +27,7 @@ export const LOCALE_REGISTRY = {
       "nativeName": "繁體中文",
       "match": "zh-Hant",
       "fallback": [
+        "zh-Hans",
         "en"
       ],
       "status": "beta",
@@ -70,4 +71,4 @@ export const LOCALE_REGISTRY = {
   ]
 } as const;
 export type Locale = typeof LOCALE_REGISTRY.languages[number]["tag"];
-export const LOCALE_REGISTRY_SHA256 = "7780d1a8e4c7b2959650b94985be6d4f84934f4044afde0abc9df59a4fd4bb90";
+export const LOCALE_REGISTRY_SHA256 = "5fcbf6d9978992524bd4778e5f0133d41a598ca975fc39653a24d873863b0bcf";

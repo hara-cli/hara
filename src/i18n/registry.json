@@ -26,6 +26,7 @@
       "nativeName": "繁體中文",
       "match": "zh-Hant",
       "fallback": [
+        "zh-Hans",
         "en"
       ],
       "status": "beta",

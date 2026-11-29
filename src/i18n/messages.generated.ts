@@ -2129,10 +2129,418 @@ export const CORE_MESSAGES: Record<string, Record<string, readonly unknown[]>> =
     ]
   },
   "zh-Hant": {
+    "core.closeout.action_command": [
+      [
+        "text",
+        "操作命令"
+      ]
+    ],
+    "core.closeout.verification_command": [
+      [
+        "text",
+        "核驗命令"
+      ]
+    ],
+    "core.closeout.the_complete_command_is_not_shown_here_obtain_and": [
+      [
+        "text",
+        "本摘要未展示完整命令，請先取得並核對完整命令後再操作。"
+      ]
+    ],
+    "core.closeout.manual_commands_copy_only_never_executed_automatically": [
+      [
+        "text",
+        "人工操作命令（僅供複製，不會自動執行）："
+      ]
+    ],
+    "core.closeout.after_completing_the_action_reply_with": [
+      [
+        "text",
+        "操作完成後可回覆："
+      ]
+    ],
+    "core.closeout.action_hints": [
+      [
+        "text",
+        "操作提示："
+      ]
+    ],
+    "core.closeout.there_are_unfinished_steps": [
+      [
+        "text",
+        "仍有待處理的步驟。"
+      ]
+    ],
+    "core.closeout.the_task_is_safely_paused_not_fully_complete": [
+      [
+        "text",
+        "任務已安全暫停，尚未全部完成。"
+      ]
+    ],
+    "core.closeout.your_input_is_needed": [
+      [
+        "text",
+        "需要你處理："
+      ]
+    ],
+    "core.closeout.check_the_current_decision_card_or_trusted_sign_in": [
+      [
+        "text",
+        "請查看目前的確認卡片或受保護登入入口。"
+      ]
+    ],
+    "core.closeout.options": [
+      [
+        "text",
+        "可選項："
+      ]
+    ],
+    "core.closeout.recorded_observations": [
+      [
+        "text",
+        "已記錄的情況："
+      ]
+    ],
+    "core.closeout.saved_artifacts": [
+      [
+        "text",
+        "已儲存的產物："
+      ]
+    ],
+    "core.closeout.this_run_has_ended_but_the_task_still_has": [
+      [
+        "text",
+        "本次執行已結束，但任務仍有未完成步驟，尚未全部完成。"
+      ]
+    ],
+    "core.closeout.the_task_is_complete": [
+      [
+        "text",
+        "任務已完成。"
+      ]
+    ],
+    "core.closeout.acceptance_evidence": [
+      [
+        "text",
+        "驗收記錄："
+      ]
+    ],
+    "core.closeout.still_unfinished": [
+      [
+        "text",
+        "尚未完成："
+      ]
+    ],
+    "core.closeout.usage_guard_round_cumulative_model_i_o_tokens_working": [
+      [
+        "text",
+        "耗量保護：第 "
+      ],
+      [
+        "arg",
+        "p1"
+      ],
+      [
+        "text",
+        " 輪，累計模型 I/O "
+      ],
+      [
+        "arg",
+        "p2"
+      ],
+      [
+        "text",
+        " token，連續 "
+      ],
+      [
+        "arg",
+        "p3"
+      ],
+      [
+        "text",
+        " 個工作回合沒有新增可核驗進展。這是引擎停止繼續消耗，不是已判斷缺少你的授權或資訊；模型 I/O 不等於實際帳單或訂閱折抵。"
+      ]
+    ],
+    "core.closeout.the_active_execution_deadline_was_reached": [
+      [
+        "text",
+        "本次執行已達到有效執行時限。"
+      ]
+    ],
+    "core.closeout.the_task_s_cumulative_execution_round_budget_was_reached": [
+      [
+        "text",
+        "任務已達到累計執行回合預算。"
+      ]
+    ],
+    "core.closeout.this_run_reached_its_execution_round_limit": [
+      [
+        "text",
+        "本次執行已達到回合上限。"
+      ]
+    ],
+    "core.closeout.the_current_strategy_stopped_making_verifiable_progress": [
+      [
+        "text",
+        "目前策略沒有繼續取得可核驗進展。"
+      ]
+    ],
+    "core.closeout.recent_work_produced_no_new_verifiable_progress": [
+      [
+        "text",
+        "近期沒有取得新的可核驗進展。"
+      ]
+    ],
+    "core.closeout.repeated_execution_was_detected_and_stopped_to_avoid_repeating": [
+      [
+        "text",
+        "偵測到重複執行，已停止以避免再次操作。"
+      ]
+    ],
+    "core.closeout.the_context_limit_was_reached_open_a_new_session": [
+      [
+        "text",
+        "上下文已達上限，請開新會話。"
+      ]
+    ],
+    "core.closeout.the_engine_finished_this_turn_without_a_verified_action": [
+      [
+        "text",
+        "引擎本輪已結束，尚未取得操作回執。你可以補充說明或繼續執行。"
+      ]
+    ],
+    "core.closeout.loading_the_existing_conversation_timed_out_before_this_message": [
+      [
+        "text",
+        "載入已有對話逾時，本則訊息尚未提交給引擎。原歷史已保留，可重試載入或開新會話。"
+      ]
+    ],
+    "core.closeout.this_run_stopped_after_an_error": [
+      [
+        "text",
+        "本次執行發生錯誤，已停止。"
+      ]
+    ],
+    "core.closeout.the_model_returned_no_usable_response_so_this_run": [
+      [
+        "text",
+        "模型未傳回可用回應，本次執行已停止。"
+      ]
+    ],
+    "core.closeout.a_safety_or_execution_gate_stopped_this_run": [
+      [
+        "text",
+        "安全檢查或執行條件阻止了本次執行。"
+      ]
+    ],
+    "core.closeout.work_produced_a_result_but_its_final_acceptance_record": [
+      [
+        "text",
+        "操作已有結果，但最終驗收記錄不完整。"
+      ]
+    ],
+    "core.closeout.a_safe_stopping_boundary_was_reached": [
+      [
+        "text",
+        "已到達安全停止邊界。"
+      ]
+    ],
+    "core.closeout.the_task_is_blocked_and_execution_has_stopped_full": [
+      [
+        "text",
+        "任務受阻，執行已停止，尚未確認全部完成。"
+      ]
+    ],
+    "core.closeout.the_task_is_paused_full_completion_has_not_been": [
+      [
+        "text",
+        "任務已暫停，尚未確認全部完成。"
+      ]
+    ],
+    "core.closeout.steps_recorded_as_done": [
+      [
+        "text",
+        "已登記完成的步驟："
+      ]
+    ],
+    "core.closeout.saved_artifacts_not_proof_of_full_completion": [
+      [
+        "text",
+        "已儲存的產物（不代表全部驗收通過）："
+      ]
+    ],
+    "core.closeout.still_to_do_or_verify": [
+      [
+        "text",
+        "尚待處理或核驗："
+      ]
+    ],
+    "core.closeout.choose_open_new_session_then_send_a_new_message": [
+      [
+        "text",
+        "\n\n請點選「開新會話」，由你明確重設會話後再傳送新訊息。原會話和已有結果會保留。"
+      ]
+    ],
+    "core.closeout.check_existing_receipts_and_diagnose_and_resolve_the_error": [
+      [
+        "text",
+        "\n\n請先核對已有回執並排查、解決上方錯誤或攔截原因，再請求重試。不要重複上傳或傳送；不能僅靠繼續執行來消除該阻礙。"
+      ]
+    ],
+    "core.closeout.recorded_results_are_retained_check_existing_receipts_and_the": [
+      [
+        "text",
+        "\n\n已記錄的結果會保留。請先核對回執和上方暫停原因，不要重複上傳或傳送；解決阻礙後可在目前對話輸入 /continue 繼續。"
+      ]
+    ],
+    "core.retained.defaultQuestion": [
+      [
+        "text",
+        "需要你的確認後才能繼續。"
+      ]
+    ],
+    "core.retained.defaultHeader": [
+      [
+        "text",
+        "需要你確認"
+      ]
+    ],
+    "core.retained.footer": [
+      [
+        "text",
+        "請直接在目前對話中回覆，Hara 會繼續執行已保留的任務。請勿在這裡傳送憑據；請使用 Hara 設定或登入介面的受保護輸入框。"
+      ]
+    ],
+    "core.retained.blockedStep": [
+      [
+        "text",
+        "回答待確認問題"
+      ]
+    ],
+    "core.retained.nextStep": [
+      [
+        "text",
+        "收到目前對話的下一則回覆後自動繼續"
+      ]
+    ],
+    "core.retained.waitingEvidence": [
+      [
+        "text",
+        "目前保留的任務沒有即時互動回答通道，因此沒有推斷使用者答案。"
+      ]
+    ],
+    "core.retained.dependencyEvidence": [
+      [
+        "text",
+        "模型呼叫 ask_user 時沒有提供明確且確定的預設值。"
+      ]
+    ],
+    "core.created.colleague_named": [
+      [
+        "text",
+        "已建立同事 "
+      ],
+      [
+        "arg",
+        "name"
+      ],
+      [
+        "text",
+        "。"
+      ]
+    ],
+    "core.created.colleague": [
+      [
+        "text",
+        "同事已建立。"
+      ]
+    ],
+    "core.created.group": [
+      [
+        "text",
+        "已建立群組 "
+      ],
+      [
+        "arg",
+        "name"
+      ],
+      [
+        "text",
+        "。"
+      ]
+    ],
+    "core.name.workspace": [
+      [
+        "text",
+        "我的工作空間"
+      ]
+    ],
+    "core.name.orchestrator": [
+      [
+        "text",
+        "總調度"
+      ]
+    ],
+    "core.question.lookup_missing": [
+      [
+        "text",
+        "兩次查找仍未確認目標。你指的是哪位同事或哪項內容？請補充名字、原名或位置。"
+      ]
+    ],
+    "core.question.lookup_ambiguous": [
+      [
+        "text",
+        "找到了多個可能的對象。你指的是哪一個？"
+      ]
+    ],
     "core.question.tool_problem": [
       [
         "text",
         "目前步驟連續遇到問題，進度已保留。你想先處理哪個問題，或補充什麼資訊？"
+      ]
+    ],
+    "core.question.budget_warning": [
+      [
+        "text",
+        "本次任務快到預算上限，已保留目前位置。是否在原剩餘額度內繼續？回答不會重設預算。"
+      ]
+    ],
+    "core.question.runaway_guard": [
+      [
+        "text",
+        "連續執行已達到防死循環熔斷點，進度已保留。請檢查是否仍在推進，再選擇繼續或停止。"
+      ]
+    ],
+    "core.question.explicit": [
+      [
+        "text",
+        "請補充繼續目前步驟所需的資訊。"
+      ]
+    ],
+    "core.question.continue": [
+      [
+        "text",
+        "繼續"
+      ]
+    ],
+    "core.question.stop": [
+      [
+        "text",
+        "停止"
+      ]
+    ],
+    "core.question.rename": [
+      [
+        "text",
+        "有多位同事符合，要把哪一位改名為「"
+      ],
+      [
+        "arg",
+        "name"
+      ],
+      [
+        "text",
+        "」？請選一位。"
       ]
     ],
     "core.location.project": [
@@ -2169,6 +2577,618 @@ export const CORE_MESSAGES: Record<string, Record<string, readonly unknown[]>> =
       [
         "text",
         "在 Windows 上，請使用 Hara Desktop 安全儲存工作區模型金鑰。"
+      ]
+    ],
+    "core.error.request_failed": [
+      [
+        "text",
+        "操作失敗。可展開技術詳情查看原因。"
+      ]
+    ],
+    "core.error.unauthorized": [
+      [
+        "text",
+        "無法驗證本機連線，請重新連線 Hara。"
+      ]
+    ],
+    "core.error.locale_invalid": [
+      [
+        "text",
+        "介面語言資訊無效，請重新連線後再試。"
+      ]
+    ],
+    "core.error.request_invalid": [
+      [
+        "text",
+        "請求無效，請重新整理介面後再試。"
+      ]
+    ],
+    "core.error.parameters_invalid": [
+      [
+        "text",
+        "請求參數無效。"
+      ]
+    ],
+    "core.error.fields_unsupported": [
+      [
+        "text",
+        "請求含不支援的欄位，請重新整理介面。"
+      ]
+    ],
+    "core.error.method_unsupported": [
+      [
+        "text",
+        "目前 Hara 版本不支援此操作。"
+      ]
+    ],
+    "core.error.capabilities_invalid": [
+      [
+        "text",
+        "用戶端能力資訊無效，請重新連線 Hara。"
+      ]
+    ],
+    "core.error.workspace_create_invalid": [
+      [
+        "text",
+        "請檢查工作空間名稱後再試。"
+      ]
+    ],
+    "core.error.workspace_required": [
+      [
+        "text",
+        "請先選擇工作空間。"
+      ]
+    ],
+    "core.error.workspace_select_invalid": [
+      [
+        "text",
+        "請重新整理工作空間列表後重新選擇。"
+      ]
+    ],
+    "core.error.workspace_rename_invalid": [
+      [
+        "text",
+        "請檢查工作空間新名稱並重新整理介面。"
+      ]
+    ],
+    "core.error.workspace_unavailable": [
+      [
+        "text",
+        "此工作空間不可用，請重新整理列表。"
+      ]
+    ],
+    "core.error.workspace_revoked": [
+      [
+        "text",
+        "此工作空間不可用或存取權限已撤銷。"
+      ]
+    ],
+    "core.error.workspace_generation_changed": [
+      [
+        "text",
+        "工作空間資源已變化，請重新整理後繼續。"
+      ]
+    ],
+    "core.error.workspace_catalog_changed": [
+      [
+        "text",
+        "工作空間列表已變化，請重新整理後繼續。"
+      ]
+    ],
+    "core.error.workspace_directory_changed": [
+      [
+        "text",
+        "工作空間目錄已變化，請重新整理介面。"
+      ]
+    ],
+    "core.error.workspace_closing": [
+      [
+        "text",
+        "Hara 正在關閉，請等待重新啟動。"
+      ]
+    ],
+    "core.error.workspace_restarting": [
+      [
+        "text",
+        "Hara 正在準備重新啟動，請在重新連線後再試。"
+      ]
+    ],
+    "core.error.restart_approval_required": [
+      [
+        "text",
+        "請先確認重新啟動操作。"
+      ]
+    ],
+    "core.error.restart_busy": [
+      [
+        "text",
+        "同事正在工作，請等任務結束後再重新啟動。"
+      ]
+    ],
+    "core.error.update_lease_changed": [
+      [
+        "text",
+        "重新啟動預約已變化，請重新核對。"
+      ]
+    ],
+    "core.error.update_lease_invalid": [
+      [
+        "text",
+        "重新啟動預約無效，請重新核對。"
+      ]
+    ],
+    "core.error.agent_select_invalid": [
+      [
+        "text",
+        "請選擇可用的同事後再試。"
+      ]
+    ],
+    "core.error.agent_unavailable": [
+      [
+        "text",
+        "此同事不可用，請重新整理同事列表。"
+      ]
+    ],
+    "core.error.agent_catalog_changed": [
+      [
+        "text",
+        "同事列表已變化，請重新整理後再建立。"
+      ]
+    ],
+    "core.error.agent_username_retained": [
+      [
+        "text",
+        "此使用者名稱由已歸檔同事保留，請恢復該同事或使用其他使用者名稱。"
+      ]
+    ],
+    "core.error.agent_changed": [
+      [
+        "text",
+        "此同事已變化，請重新整理名片後再編輯。"
+      ]
+    ],
+    "core.error.agent_archived": [
+      [
+        "text",
+        "請先恢復此已歸檔同事，再進行編輯。"
+      ]
+    ],
+    "core.error.agent_name_invalid": [
+      [
+        "text",
+        "請輸入有效的同事名稱。"
+      ]
+    ],
+    "core.error.agent_name_unchanged": [
+      [
+        "text",
+        "此同事已使用該名稱。"
+      ]
+    ],
+    "core.error.agent_main_protected": [
+      [
+        "text",
+        "不能歸檔或替換工作空間的主 Hara。"
+      ]
+    ],
+    "core.error.agent_lifecycle_changed": [
+      [
+        "text",
+        "同事歸檔狀態已變化，請重新整理後再編輯。"
+      ]
+    ],
+    "core.error.agent_permission_invalid": [
+      [
+        "text",
+        "權限修改無效，請重新整理同事名片。"
+      ]
+    ],
+    "core.error.agent_form_invalid": [
+      [
+        "text",
+        "引擎表單無效，請重新整理並核對欄位。"
+      ]
+    ],
+    "core.error.agent_runtime_unavailable": [
+      [
+        "text",
+        "此引擎不可用，請在引擎設定中檢查安裝與登入狀態。"
+      ]
+    ],
+    "core.error.agent_lifecycle_busy": [
+      [
+        "text",
+        "此同事歸檔狀態正在變化，請稍後再傳送訊息。"
+      ]
+    ],
+    "core.error.agent_running": [
+      [
+        "text",
+        "此同事仍在工作或清理，請稍後再試。"
+      ]
+    ],
+    "core.error.run_draining": [
+      [
+        "text",
+        "上次執行仍在清理，請稍後繼續。"
+      ]
+    ],
+    "core.error.view_changed": [
+      [
+        "text",
+        "所選同事不屬於目前介面，請重新整理後重新選擇。"
+      ]
+    ],
+    "core.error.question_changed": [
+      [
+        "text",
+        "此問題已變化，請重新整理目前卡片後再回答。"
+      ]
+    ],
+    "core.error.question_pause_changed": [
+      [
+        "text",
+        "此問題已變化，請重新整理目前卡片後再暫停。"
+      ]
+    ],
+    "core.error.question_specific_answer": [
+      [
+        "text",
+        "請先回答目前問題卡片，再繼續執行。"
+      ]
+    ],
+    "core.error.question_answer_missing": [
+      [
+        "text",
+        "答案與目前問題不相符，請重新整理卡片。"
+      ]
+    ],
+    "core.error.question_async_expired": [
+      [
+        "text",
+        "此問題已隨任務結束而關閉，如仍需要請重新提問。"
+      ]
+    ],
+    "core.error.question_async_empty": [
+      [
+        "text",
+        "請先輸入答案再傳送。"
+      ]
+    ],
+    "core.error.question_async_changed": [
+      [
+        "text",
+        "此問題已回答或關閉，請重新整理後再回答。"
+      ]
+    ],
+    "core.error.message_invalid": [
+      [
+        "text",
+        "請輸入有效訊息後再試。"
+      ]
+    ],
+    "core.error.message_duplicate_changed": [
+      [
+        "text",
+        "此請求識別碼已屬於另一則訊息，請重新整理並核對已有回執。"
+      ]
+    ],
+    "core.error.message_outcome_unknown": [
+      [
+        "text",
+        "訊息結果尚未確認，請先核對回執，勿重複傳送。"
+      ]
+    ],
+    "core.error.message_source_invalid": [
+      [
+        "text",
+        "訊息來源無效，請重新整理對話。"
+      ]
+    ],
+    "core.error.resume_unavailable": [
+      [
+        "text",
+        "目前對話沒有可繼續的已暫停任務。"
+      ]
+    ],
+    "core.error.runaway_choice_required": [
+      [
+        "text",
+        "請在防死循環檢查卡片中選擇繼續或停止。"
+      ]
+    ],
+    "core.error.connection_invalid": [
+      [
+        "text",
+        "此模型連接無效，請重新整理連接列表。"
+      ]
+    ],
+    "core.error.connection_select_invalid": [
+      [
+        "text",
+        "模型選擇無效，請核對連接和模型。"
+      ]
+    ],
+    "core.error.connection_models_invalid": [
+      [
+        "text",
+        "模型列表請求無效，請重新整理引擎表單。"
+      ]
+    ],
+    "core.error.connection_unavailable": [
+      [
+        "text",
+        "此模型連接在目前工作空間中不可用。"
+      ]
+    ],
+    "core.error.connection_reauthorization": [
+      [
+        "text",
+        "此模型連接已變化或不可用，請重新核對並授權。"
+      ]
+    ],
+    "core.error.connection_expired": [
+      [
+        "text",
+        "此受管理模型連接已過期，請續授權後再繼續。"
+      ]
+    ],
+    "core.error.connection_delete_approval": [
+      [
+        "text",
+        "請先確認移除模型連接。"
+      ]
+    ],
+    "core.error.credential_cleanup_approval": [
+      [
+        "text",
+        "請先在設定中確認清理憑據。"
+      ]
+    ],
+    "core.error.connection_import_approval": [
+      [
+        "text",
+        "連接匯入確認無效，請重新核對。"
+      ]
+    ],
+    "core.error.connection_migration_approval": [
+      [
+        "text",
+        "請先確認重試連接遷移。"
+      ]
+    ],
+    "core.error.runtime_approval_required": [
+      [
+        "text",
+        "請核對並確認安裝或登入此引擎。"
+      ]
+    ],
+    "core.error.runtime_login_source_invalid": [
+      [
+        "text",
+        "請重新選擇本機登入或隔離登入方式。"
+      ]
+    ],
+    "core.error.runtime_approval_invalid": [
+      [
+        "text",
+        "引擎確認無效，請重新核對。"
+      ]
+    ],
+    "core.error.runtime_operation_invalid": [
+      [
+        "text",
+        "引擎操作不可用，請重新整理狀態。"
+      ]
+    ],
+    "core.error.runtime_form_colleague_invalid": [
+      [
+        "text",
+        "引擎表單中的同事無效，請重新整理名片。"
+      ]
+    ],
+    "core.error.runtime_confirmation_invalid": [
+      [
+        "text",
+        "引擎確認已變化，請核對目前表單。"
+      ]
+    ],
+    "core.error.runtime_model_invalid": [
+      [
+        "text",
+        "請選擇有效的模型和思考強度。"
+      ]
+    ],
+    "core.error.native_reset_approval": [
+      [
+        "text",
+        "請核對並確認開新引擎會話。"
+      ]
+    ],
+    "core.error.native_view_changed": [
+      [
+        "text",
+        "引擎會話介面已變化，請重新整理後再開新會話。"
+      ]
+    ],
+    "core.error.native_reset_busy": [
+      [
+        "text",
+        "請等此同事執行結束後，再開新引擎會話。"
+      ]
+    ],
+    "core.error.native_state_changed": [
+      [
+        "text",
+        "引擎會話已變化，請重新整理後再開新會話。"
+      ]
+    ],
+    "core.error.native_pending_task": [
+      [
+        "text",
+        "請先繼續或停止待處理任務，再開新引擎會話。"
+      ]
+    ],
+    "core.error.native_audit_full": [
+      [
+        "text",
+        "會話重設審計記錄已滿，原歷史已保留。"
+      ]
+    ],
+    "core.error.native_conversation_changed": [
+      [
+        "text",
+        "對話已變化，請重新整理後再開新會話。"
+      ]
+    ],
+    "core.error.media_path_invalid": [
+      [
+        "text",
+        "媒體路徑無效，請重新定位檔案。"
+      ]
+    ],
+    "core.error.media_unavailable": [
+      [
+        "text",
+        "此媒體不可用，請重新定位檔案。"
+      ]
+    ],
+    "core.error.group_members_invalid": [
+      [
+        "text",
+        "請從目前工作空間選擇至少兩位不同的在職同事。"
+      ]
+    ],
+    "core.error.group_roster_changed": [
+      [
+        "text",
+        "群組或同事列表已變化，請核對新的建群卡片。"
+      ]
+    ],
+    "core.error.group_proposal_invalid": [
+      [
+        "text",
+        "請核對群組名稱和成員後再確認。"
+      ]
+    ],
+    "core.error.channel_invalid": [
+      [
+        "text",
+        "此群組無效，請重新整理群組列表。"
+      ]
+    ],
+    "core.error.channel_view_changed": [
+      [
+        "text",
+        "此群組不屬於目前介面，請重新整理後重新選擇。"
+      ]
+    ],
+    "core.error.channel_member_required": [
+      [
+        "text",
+        "此同事不是所選群組的成員。"
+      ]
+    ],
+    "core.error.schedule_invalid": [
+      [
+        "text",
+        "此定時任務無效，請重新整理任務列表。"
+      ]
+    ],
+    "core.error.schedule_colleague_unavailable": [
+      [
+        "text",
+        "此定時任務不適用於所選同事。"
+      ]
+    ],
+    "core.error.schedule_running": [
+      [
+        "text",
+        "此定時執行正在進行或結果未確認，請核對已有回執。"
+      ]
+    ],
+    "core.error.skill_invalid": [
+      [
+        "text",
+        "此技能不可用，請重新整理技能列表。"
+      ]
+    ],
+    "core.error.skill_fork_approval": [
+      [
+        "text",
+        "請先確認建立此技能的私人副本。"
+      ]
+    ],
+    "core.error.extension_source_invalid": [
+      [
+        "text",
+        "此擴充來源無效，請重新整理擴充列表。"
+      ]
+    ],
+    "core.error.extension_colleague_changed": [
+      [
+        "text",
+        "此擴充所綁定同事已變化，請重新整理後再編輯。"
+      ]
+    ],
+    "core.error.extension_view_unavailable": [
+      [
+        "text",
+        "擴充設定介面不可用，請重新開啟。"
+      ]
+    ],
+    "core.error.extension_review_invalid": [
+      [
+        "text",
+        "此擴充審核選擇無效，請重新核對。"
+      ]
+    ],
+    "core.error.state_changed": [
+      [
+        "text",
+        "工作空間狀態已變化，請重新整理後再儲存。"
+      ]
+    ],
+    "core.error.state_full": [
+      [
+        "text",
+        "工作空間狀態儲存已滿，已有資料已保留。"
+      ]
+    ],
+    "core.error.archive_confirmation_required": [
+      [
+        "text",
+        "請核對並確認歸檔此同事。"
+      ]
+    ],
+    "core.error.archive_drain_timeout": [
+      [
+        "text",
+        "同事仍在清理，請先核對狀態後再試。"
+      ]
+    ],
+    "core.error.archive_cleanup_failed": [
+      [
+        "text",
+        "清理結果未確認，同事保持歸檔，請查看技術詳情。"
+      ]
+    ],
+    "core.error.archive_schedule_rollback_failed": [
+      [
+        "text",
+        "定時任務恢復未確認，請逐項核對後再啟用。"
+      ]
+    ],
+    "core.error.permission_tier_unavailable_on_platform": [
+      [
+        "text",
+        "該同事設為全權，需要 macOS 的寫保護，在此平台無法執行。改為受控後才能執行。"
+      ]
+    ],
+    "core.error.native_engine_unsupported_on_platform": [
+      [
+        "text",
+        "此平台暫不支援該引擎，請使用 Pi。"
       ]
     ]
   }

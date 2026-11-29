@@ -26,8 +26,13 @@ export function parseClientLocale(value: unknown): ClientLocale {
   if (Object.keys(row).length !== 2 || !Object.hasOwn(row, "tag") || !Object.hasOwn(row, "fallback")
     || typeof row.tag !== "string" || !Array.isArray(row.fallback)) throw new Error("invalid client locale");
   const expected = LOCALE_REGISTRY.languages.find(item => item.tag === row.tag);
-  if (!expected || row.fallback.length !== expected.fallback.length
-    || row.fallback.some((tag, index) => tag !== expected.fallback[index])) throw new Error("invalid client locale");
+  if (!expected) throw new Error("invalid client locale");
+  const canonical = row.fallback.length === expected.fallback.length
+    && row.fallback.every((tag, index) => tag === expected.fallback[index]);
+  // Desk versions that shipped before the Hant catalogs send the original exact wire descriptor.
+  // The supplied fallback is never used for rendering; use the Host registry for either descriptor.
+  const legacyHant = expected.tag === "zh-Hant" && row.fallback.length === 1 && row.fallback[0] === "en";
+  if (!canonical && !legacyHant) throw new Error("invalid client locale");
   return localeDescriptor(expected.tag);
 }
 export function currentClientLocale(env: NodeJS.ProcessEnv = process.env): ClientLocale {
