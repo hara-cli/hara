@@ -1,5 +1,12 @@
 import { posix, win32 } from "node:path";
 
+export class WorkspaceFolderReadAccessDenied extends Error {
+  readonly code = "HARA_FOLDER_AUTHORIZATION_REQUIRED";
+  constructor() {
+    super("Workspace file path is outside the granted safe project. I don’t have permission to read that folder. To read it, I need authorization for that folder.");
+  }
+}
+
 const WINDOWS_ABSOLUTE = /^(?:[a-z]:[\\/]|\\\\[^\\]+\\[^\\]+)/i;
 const POSIX_ABSOLUTE = /^\/(?!\/)/;
 const CLAUSE_BREAK = /[.,;!?，。；！？\r\n]|\band\s+(?:then|also)\b|\b(?:and|but)\s+(?=(?:(?:independently|separately)\s+)?(?:find|look up|search|read|check|consult|use)\b)|\b(?:separately|also)\b|另外|另查|另行/iu;

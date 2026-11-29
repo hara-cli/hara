@@ -1753,14 +1753,15 @@ export class LocalWorkspaceHost {
   private pendingUserQuestion(context: WorkspaceHostContext, value: WorkspaceConversation) {
     const interaction = this.interactionFor(context, value); if (!interaction) return null;
     interaction.reconcile(value.task?.decisions);
-    if (interaction.isDismissed()) return null;
+    if (interaction.isDismissed() || interaction.retainedQuestion()?.reason === "lookup_missing") return null;
     const completion = value.task?.checkpoint?.completion;
     if (!interaction.question() && value.task?.status === "paused" && completion?.state === "awaiting_user" && completion.dependency?.kind === "material_choice") {
       interaction.request("explicit", completion.dependency.detail, completion.dependency.options);
     }
     const question = interaction.question();
     const failures = question && this.toolQuestionFailures(context, value, question);
-    return question ? { ...question, step: boundWorkspaceText(value.task?.checkpoint?.blockedStep ?? value.task?.checkpoint?.currentStep ?? value.task?.objective ?? "", 600),
+    return question ? { ...question, ...(question.reason === "tool_problem" ? {}
+      : { step: boundWorkspaceText(value.task?.checkpoint?.blockedStep ?? value.task?.checkpoint?.currentStep ?? value.task?.objective ?? "", 600) }),
       ...(failures?.length ? { failures } : {}) } : null;
   }
   pauseUserQuestion(clientId: string, workspaceId: string, agentId: string, questionId: string, channelId?: string) {
@@ -1801,7 +1802,7 @@ export class LocalWorkspaceHost {
   }
   private pendingInteractions(context: WorkspaceHostContext, value: WorkspaceConversation, cards: readonly LocalWorkspaceApproval[]): WorkspaceInteractionRequest[] {
     this.pendingUserQuestion(context, value); // reconcile/materialize the retained sync ask first
-    const asks = this.interactionFor(context, value)?.pendingInteractions() ?? [];
+    const asks = this.interactionFor(context, value)?.pendingInteractions().filter(row => row.metadata.reason !== "lookup_missing") ?? [];
     return [...cards.map(card => workspacePermissionInteraction({ id: card.id, kind: card.kind, runId: card.runId, draft: { displayName: card.kind === "schedule_create" ? (card.draft as { title: string }).title : card.kind === "group_create" ? (card.draft as GroupCreateDraft).name : card.kind === "instruction_update" ? (card.draft as InstructionDraft).file : card.kind === "memory_promote" ? "Shared memory" : (card.draft as { displayName: string }).displayName } })), ...asks];
   }
   private questionCheckpoint(task: TaskExecution, question: WorkspaceUserQuestion): TaskExecution {
@@ -2142,13 +2143,16 @@ export class LocalWorkspaceHost {
       let value = store.read(); // lock BEFORE loading the resumable state
       const pendingQuestion = this.pendingUserQuestion(context, value);
       const savedInteraction = this.interactionFor(context, value);
+      const retainedQuestion = savedInteraction?.retainedQuestion();
+      const obsoleteLookup = retainedQuestion?.reason === "lookup_missing" ? retainedQuestion : null;
       const paused = resume && !channel && !parent && !scheduledConnection && origin.source !== "automatic_retry"
         && value.task?.status === "paused" && savedInteraction?.isDismissed()
-        ? savedInteraction.retainedQuestion() : null;
+        ? retainedQuestion : null;
       if (!startFresh && pendingQuestion && questionId !== pendingQuestion.id) {
         throw new Error("Workspace is waiting for a specific answer; use the current question card");
       }
-      const answerableQuestion = pendingQuestion ?? (paused?.reason === "tool_problem" ? paused : null);
+      const answerableQuestion = pendingQuestion ?? (obsoleteLookup && questionId === obsoleteLookup.id ? obsoleteLookup
+        : paused?.reason === "tool_problem" ? paused : null);
       if (questionId && (!resume || answerableQuestion?.id !== questionId || isContinue)) {
         throw new Error("Workspace question changed or has no answer; refresh before answering");
       }
@@ -2192,6 +2196,14 @@ export class LocalWorkspaceHost {
       if (resume) {
         if (!value.task?.workspaceRunBinding || value.task.status === "completed") throw new Error("no interrupted Workspace task to resume");
         if (parent && value.task.workspaceRunBinding.lineage.parentRunId !== parent.id) throw new Error("delegated resume belongs to another parent run");
+        const checkpoint = value.task.checkpoint;
+        if (obsoleteLookup && !answerQuestion && checkpoint?.blockReason === obsoleteLookup.question
+          && checkpoint.completion?.state === "awaiting_user"
+          && checkpoint.completion.dependency?.kind === "material_choice"
+          && checkpoint.completion.dependency.detail === obsoleteLookup.question) {
+          const { blockedStep: _step, blockReason: _reason, completion: _completion, ...retained } = checkpoint;
+          value.task = { ...value.task, checkpoint: retained };
+        }
         const previousTask = isContinue || answerQuestion ? structuredClone(value.task) : undefined;
         if (answerQuestion) {
           if (value.task.status !== "running" && freshTaskCompletion(value.task)?.state !== "awaiting_user") {
@@ -2311,6 +2323,7 @@ export class LocalWorkspaceHost {
         references: new WorkspaceColleagueReferences(context.storage, () => context.resources.agents.references()).read(), objective: task.objective,
         includeProjectLocations: colleagueCreateIntent(task.objective) });
       interaction.prepared();
+      if (resume && obsoleteLookup && !answeredQuestionId) interaction.supersedeLookupMiss(obsoleteLookup.id);
       if (startContext.initialQuestion && !interaction.hasReferenceAnswer()) {
         const q = startContext.initialQuestion; interaction.request(q.reason, q.question, q.options, q.intent ? { intent: q.intent } : {});
       }
@@ -2438,7 +2451,7 @@ export class LocalWorkspaceHost {
           content: `You are ${configuration.identity.displayName}, a clearly identified Hara AI colleague. ${instructions}${instructionsPolicy}\nUse only this Workspace's supplied tools. Never claim completion without observed evidence.\n` + sharedPolicy
           + `Reply naturally in the user's language. Call AI coworkers 同事, not Pi 同事; pi is only an internal runtime. A greeting needs no tools.\n`
           + `${WORKSPACE_START_CONTEXT_GOVERNANCE}\n${management.policyPrompt}\n`
-          + `When <hara-recent-conversation> is present, read it first: a short follow-up usually continues that same conversation and needs no lookup. Use workspace_context_lookup to resolve names and aliases it does not settle. An empty memory search only means no relevant notes were found. Core pauses after two unresolved reference or file lookups or a recoverable safety checkpoint. Use ask_user for a real problem or material ambiguity; never guess a user answer.\n`
+          + `When <hara-recent-conversation> is present, read it first: a short follow-up usually continues that same conversation and needs no lookup. Use workspace_context_lookup to resolve names and aliases it does not settle. An empty memory search only means no relevant notes were found. When a lookup cannot resolve a reference or file, use another admitted source, explain what is missing, or use ask_user if a real answer is needed. If a requested folder is outside your read access, explain that the folder requires authorization. Never guess a user answer.\n`
           + "For a genuinely ambiguous project/folder, reuse the evidenced projectLocations.options with its otherOption in ask_user. These catalog-only hints do not grant file access; never invent a path or ask for one already identified.\n"
           + `For an explicit new-colleague request, use the bounded startup roster and projectLocations candidates to call agent_create in your FIRST model response. Do not call workspace_skill, agent_list, workspace_receipt_read or ask_user first merely to fill name, role, project or runtime; the human edits missing fields on the card. A project candidate is only a label and does not grant file access. If an existing active colleague clearly matches, suggest reusing that colleague instead. For delegation use agent_contact with an existing exact agentId.\n`
           + `每轮最多建立一位同事。\n`

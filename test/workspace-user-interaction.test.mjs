@@ -11,22 +11,17 @@ import { coreText } from "../dist/i18n/messages.js";
 
 import { storageFixture, gate, emptyUsage, tools, lookup } from "./helpers/workspace-user-interaction.mjs";
 
-test("context preflight is required and unresolved lookup counts survive reopening and changed queries", t => {
+test("context preflight is required and unresolved lookups remain advisory across reopening", t => {
   const a = gate(t), usage = emptyUsage();
   assert.throws(() => a.interaction.check(usage, 0), /preflight/);
-  a.interaction.prepared(); assert.equal(a.interaction.check(usage, 0), null);
+  a.interaction.prepared();
   a.interaction.observe("workspace_context_lookup", JSON.stringify({ status: "missing" }), false);
   const reopened = a.open();
   for (let n = 0; n < 3; n++) reopened.observe("workspace_memory_search", JSON.stringify({ hits: [] }), false);
+  reopened.observe("workspace_context_lookup", JSON.stringify({ status: "unavailable" }), false);
   assert.equal(reopened.question(), null);
-  reopened.observe("workspace_context_lookup", JSON.stringify({ status: "missing" }), false);
-  assert.equal(reopened.question().reason, "lookup_missing");
-  assert.throws(() => reopened.admit("workspace_write"), /waiting/);
-  const id = reopened.question().id;
-  assert.throws(() => reopened.answer(randomUUID()), /changed/);
-  reopened.answer(id); assert.equal(reopened.question(), null);
-  reopened.observe("workspace_context_lookup", JSON.stringify({ status: "missing" }), false);
-  assert.equal(reopened.question(), null, "an accepted answer starts a new bounded lookup window");
+  assert.equal(reopened.check(usage, 0), null);
+  assert.doesNotThrow(() => reopened.admit("workspace_read"));
 });
 
 test("failed memory searches keep the tool-problem gate and do not count as missing references", t => {
@@ -45,7 +40,7 @@ test("missing-target copy tells the user what was checked and how to identify th
 });
 
 for (const reason of ["lookup_missing", "lookup_ambiguous", "tool_problem", "budget_warning", "explicit"]) {
-  test(`answering ${reason} resets only the corresponding failure window`, t => {
+  test(`answering ${reason} preserves the ordinary tool-failure counter behavior`, t => {
     const create = () => {
       const a = gate(t); a.interaction.prepared();
       a.interaction.observe("workspace_context_lookup", JSON.stringify({ status: "missing" }), false);
@@ -54,17 +49,13 @@ for (const reason of ["lookup_missing", "lookup_ambiguous", "tool_problem", "bud
       a.interaction.answer(question.id);
       return a.open();
     };
-    const lookupGate = create();
-    lookupGate.observe("workspace_context_lookup", JSON.stringify({ status: "missing" }), false);
-    assert.equal(lookupGate.question()?.reason ?? null,
-      ["lookup_missing", "lookup_ambiguous"].includes(reason) ? null : "lookup_missing");
     const failureGate = create();
     failureGate.observe("workspace_read", undefined, true);
     assert.equal(failureGate.question()?.reason ?? null, reason === "tool_problem" ? null : "tool_problem");
   });
 }
 
-test("roster enumeration neither counts nor resolves missing references; failed listings still require help", t => {
+test("roster enumeration does not create missing-reference cards and failed listings still require help", t => {
   const a = gate(t); a.interaction.prepared();
   a.interaction.beginBatch(["agent_list", "workspace_write"]);
   a.interaction.admit("agent_list");
@@ -73,7 +64,7 @@ test("roster enumeration neither counts nor resolves missing references; failed 
   for (let n = 0; n < 2; n++) a.interaction.observe("agent_list", JSON.stringify([]), false);
   assert.equal(a.interaction.question(), null, "an empty roster is not a query-specific lookup failure");
   a.open().observe("workspace_context_lookup", JSON.stringify({ status: "missing" }), false);
-  assert.equal(a.interaction.question().reason, "lookup_missing", "enumeration cannot clear an unresolved lookup");
+  assert.equal(a.interaction.question(), null);
   const failed = gate(t); failed.interaction.prepared();
   failed.interaction.observe("agent_list", undefined, true);
   assert.equal(failed.interaction.question(), null);
@@ -180,13 +171,13 @@ test("startup ambiguity is determined by actual indexed identities, even before 
 });
 
 
-test("reconciling an already retained answer is idempotent and cannot clear later lookup failures", t => {
+test("reconciling a legacy answer stays idempotent and subsequent misses remain advisory", t => {
   const a = gate(t); a.interaction.prepared(); const q = a.interaction.request("lookup_missing");
   a.interaction.answer(q.id);
   a.interaction.observe("workspace_context_lookup", JSON.stringify({ status: "missing" }), false);
   a.open().answer(q.id);
   a.interaction.observe("workspace_context_lookup", JSON.stringify({ status: "missing" }), false);
-  assert.equal(a.interaction.question().reason, "lookup_missing");
+  assert.equal(a.interaction.question(), null);
 });
 
 test("a multiline secret in a context source is blocked before records are split", t => {
@@ -198,7 +189,7 @@ test("a multiline secret in a context source is blocked before records are split
 });
 
 
-test("an exact colleague match with no note hits is resolved; missing file reads share the unresolved window", t => {
+test("an exact colleague match with no note hits is resolved and missing files remain advisory", t => {
   const a = gate(t); a.interaction.prepared();
   for (let n = 0; n < 3; n++) a.interaction.observe("workspace_context_lookup", JSON.stringify({ status: "resolved", candidates: [{ name: "Alpha" }], hits: [] }), false);
   assert.equal(a.interaction.question(), null);
@@ -206,7 +197,7 @@ test("an exact colleague match with no note hits is resolved; missing file reads
   a.interaction.observe("workspace_read", JSON.stringify({ exists: true, text: "" }), false);
   assert.equal(a.interaction.question(), null);
   a.open().observe("workspace_read", JSON.stringify({ exists: false }), false);
-  assert.equal(a.interaction.question().reason, "lookup_missing");
+  assert.equal(a.interaction.question(), null);
 });
 
 test("startup lexical context selects a later relevant note and referenced identity before truncating the packet", t => {

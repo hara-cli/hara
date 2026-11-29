@@ -87,7 +87,7 @@ export function workspaceRenameTargetQuestion(newName: string, language: boolean
 }
 
 /** A run-bound gate, independent of model instructions. The caller owns the session lease; the JSON
- * store adds cross-process CAS/identity checks. Only a real answer clears unresolved lookup counts. */
+ * store adds cross-process CAS/identity checks. The legacy miss counter remains readable. */
 export class WorkspaceUserInteraction {
   private readonly state: WorkspaceJsonState<State>;
   private lookupBatch = false;
@@ -197,6 +197,14 @@ export class WorkspaceUserInteraction {
     this.state.update(s.revision, value => ({ ...value, question: null, dismissed: false, failures: 0,
       decisions: [...value.decisions, { id: questionId, outcome: "superseded" as const }].slice(-64) }));
   }
+  supersedeLookupMiss(questionId: string): void {
+    const s = this.state.read();
+    if (s.question?.reason !== "lookup_missing" || s.question.id !== questionId) {
+      throw new Error("Workspace lookup question changed");
+    }
+    this.state.update(s.revision, value => ({ ...value, question: null, dismissed: false, misses: 0,
+      decisions: [...value.decisions, { id: questionId, outcome: "superseded" as const }].slice(-64) }));
+  }
   hasReferenceAnswer(): boolean { return this.state.read().referenceAcknowledged; }
   prepared(): void { const s = this.state.read(); this.state.update(s.revision, value => ({ ...value, prepared: true })); }
   /** Open the one sync ask. An existing gate question (lookup/tool/budget) is never replaced; a newer
@@ -252,32 +260,27 @@ export class WorkspaceUserInteraction {
     if (this.lookupBatch && !LOOKUPS.has(name) && name !== "ask_user") throw new Error("Resolve context in a separate lookup batch before executing other tools");
   }
   observe(name: string, result: unknown, failed: boolean): void {
-    let lookupMissing = false;
-    // Memory searches look for related notes. Even a successful zero-hit search
-    // says nothing about whether the referenced person or file exists.
-    if (!failed && (name === "workspace_context_lookup" || name === "workspace_read")) {
+    if (!failed && name === "workspace_context_lookup") {
       let parsed: Record<string, unknown> = {};
       try { const value: unknown = JSON.parse(typeof result === "string" ? result : ""); if (plain(value)) parsed = value; } catch { /* A malformed lookup is not proof of resolution. */ }
-      if (name === "workspace_context_lookup" && parsed.status === "ambiguous") {
-        const candidates = Array.isArray(parsed.candidates) ? parsed.candidates.filter(plain)
-          .map(row => typeof row.label === "string" ? row.label : typeof row.name === "string" ? row.name : "").filter(Boolean) : [];
+      if (parsed.status === "ambiguous") {
+        const candidates = Array.isArray(parsed.candidates) ? [...new Set(parsed.candidates.filter(plain)
+          .map(row => typeof row.label === "string" ? row.label : typeof row.name === "string" ? row.name : "").filter(Boolean))] : [];
         // A rename whose current colleague matches several people is a choice card, then agent_rename.
         const renameTo = typeof parsed.renameTo === "string" ? parsed.renameTo : "";
-        this.request("lookup_ambiguous", renameTo ? workspaceRenameTargetQuestion(renameTo, this.locale) : undefined, candidates,
-          renameTo ? { intent: "rename_target" } : {}); return;
+        if (candidates.length >= 2) {
+          this.request("lookup_ambiguous", renameTo ? workspaceRenameTargetQuestion(renameTo, this.locale) : undefined, candidates,
+            renameTo ? { intent: "rename_target" } : {}); return;
+        }
       }
-      lookupMissing = name === "workspace_read" ? parsed.exists === false
-        : parsed.status === "missing" || parsed.status === "unavailable";
     }
-    if (!failed && !lookupMissing) {
+    if (!failed) {
       const s = this.state.read();
       if (s.failures && !s.question) this.state.update(s.revision, value => ({ ...value, failures: 0 }));
       return;
     }
     const s = this.state.read(); if (s.question) return;
-    const next = this.state.update(s.revision, value => ({ ...value, misses: Math.min(2, value.misses + Number(lookupMissing)),
-      failures: Math.min(2, value.failures + Number(failed)) }));
-    if (lookupMissing && next.misses >= 2) this.request("lookup_missing");
-    else if (next.failures >= 2) this.request("tool_problem");
+    const next = this.state.update(s.revision, value => ({ ...value, failures: Math.min(2, value.failures + 1) }));
+    if (next.failures >= 2) this.request("tool_problem");
   }
 }

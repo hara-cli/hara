@@ -55,7 +55,7 @@ test("a role shared by several colleagues asks which one instead of a generic mi
   assert.equal(a.interaction.question().options.length, 2);
 });
 
-test("a genuinely unknown name still pauses with lookup_missing after two misses, even in a rename request", t => {
+test("a genuinely unknown name stays unresolved without an automatic question during rename", t => {
   const r = roster(t, [["coder", "Coder", "负责程序开发"]]);
   for (const objective of ["Mori 去哪了", "把 Mori 改名嘉夫"]) {
     const packet = prepareWorkspaceStartContext({ storage: r.storage, workspaceRoots: [], references: r.references(), objective });
@@ -64,7 +64,7 @@ test("a genuinely unknown name still pauses with lookup_missing after two misses
     const a = gate(t); a.interaction.prepared();
     a.interaction.observe("workspace_context_lookup", JSON.stringify(missing), false);
     a.interaction.observe("workspace_context_lookup", JSON.stringify(missing), false);
-    assert.equal(a.interaction.question().reason, "lookup_missing");
+    assert.equal(a.interaction.question(), null);
   }
   const plain = prepareWorkspaceStartContext({ storage: r.storage, workspaceRoots: [], references: r.references(), objective: "Mori 去哪了" });
   assert.notEqual(plain.lookup("嘉夫").status, "rename_new_name", "only an explicit rename request exempts its new name");

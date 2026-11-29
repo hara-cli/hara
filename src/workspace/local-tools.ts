@@ -10,6 +10,7 @@ import { readVerifiedRegularFileSnapshotSync } from "../fs-read.js";
 import type { Tool } from "../tools/registry.js";
 import { exact, plain, text } from "./local-state.js";
 import { assertFolderModelText, containsFolderCredentialValue, folderModelLabel, FolderCredentialBlocked, isFolderCredentialFile } from "./folder-model-safety.js";
+import { WorkspaceFolderReadAccessDenied } from "./folder-reference.js";
 
 /** Transport IDs are easy for a model to miscopy. Repeat the actual host-owned ID inside a successful
  * structured result; this is a citation hint, NOT evidence authority. The engine ledger still checks it. */
@@ -40,8 +41,10 @@ export function localWorkspaceFileTools(project: string, assertCurrent: () => vo
   const target = (value: unknown, root?: unknown, write = false): string => {
     assertLive();
     const project = selectedRoot(root);
-    if (!text(value, 512) || isAbsolute(value)) throw new Error("Workspace file path must be project-relative");
+    if (!text(value, 512)) throw new Error("Workspace file path must be project-relative");
     const path = resolve(project, value), rel = relative(project, path), parts = rel.split(sep);
+    if (!write && (isAbsolute(rel) || rel === ".." || rel.startsWith(".." + sep))) throw new WorkspaceFolderReadAccessDenied();
+    if (isAbsolute(value)) throw new Error("Workspace file path must be project-relative");
     assertAgentBoundaryFileAccess(path, write ? "write" : "read");
     if (!rel || isAbsolute(rel) || parts.some(p => !p || p === ".." || p.startsWith(".") || p === "node_modules" || /[. ]$/.test(p) || p.includes(":"))
       || /(?:^|[\\/])(?:credentials?|secrets?|id_rsa|id_ed25519)(?:\.|[\\/]|$)/i.test(rel)) throw new Error("Workspace file path is outside the granted safe project");

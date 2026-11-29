@@ -65,14 +65,15 @@ test("an explicit question resumes after the saved write instead of repeating it
 });
 
 
-test("answering a startup reference question does not ask the original noun again or create a new run", async t => {
-  const a = hostFixture(t, () => ({ text: "Resolved using the user's answer", toolUses: [], stop: "end" }));
+test("answering a model-selected reference question continues the same run", async t => {
+  const a = hostFixture(t, n => n === 1 ? tools(["ask_user", { question: "Which person did you mean?" }])
+    : { text: "Resolved using the user's answer", toolUses: [], stop: "end" });
   const run = await a.host.start("client", a.workspace.workspaceId, a.workspace.selectedAgentId, "Where is UnknownColleague", randomUUID()); await a.host.wait(run.runId);
-  const before = a.host.snapshot(a.workspace.workspaceId).conversation; assert.equal(a.turns.length, 0);
+  const before = a.host.snapshot(a.workspace.workspaceId).conversation; assert.equal(a.turns.length, 1);
   const reply = await a.host.start("client", a.workspace.workspaceId, a.workspace.selectedAgentId, "I mean Beta in the current roster.", randomUUID(), true, undefined, undefined, undefined, undefined, before.pendingQuestion.id);
   await a.host.wait(reply.runId);
   const after = a.host.snapshot(a.workspace.workspaceId).conversation;
-  assert.equal(a.turns.length, 1); assert.equal(after.taskId, before.taskId); assert.equal(after.runId, before.runId); assert.equal(after.pendingQuestion, null);
+  assert.equal(a.turns.length, 2); assert.equal(after.taskId, before.taskId); assert.equal(after.runId, before.runId); assert.equal(after.pendingQuestion, null);
 });
 
 test("continuing a kept-paused task reopens the original question before any model work", async t => {
@@ -86,8 +87,8 @@ test("continuing a kept-paused task reopens the original question before any mod
 
 test("Vera recovery discards a paused failed-read question durably; /continue reaches Pi on the same run", async t => {
   const a = hostFixture(t, n => n === 1 ? tools(
-    ["workspace_read", { path: "/synthetic/private/absent.txt" }],
-    ["workspace_read", { path: "../ungranted.txt" }],
+    ["workspace_read", { path: ".env" }],
+    ["workspace_read", { path: "credentials.json" }],
   ) : { text: "I can continue from the saved progress", toolUses: [], stop: "end" });
   const ws = a.workspace, agent = ws.selectedAgentId;
   const first = await a.host.start("client", ws.workspaceId, agent, "請協助閱讀這個專案的資料", randomUUID());
@@ -96,7 +97,8 @@ test("Vera recovery discards a paused failed-read question durably; /continue re
   assert.equal(before.pendingQuestion.reason, "tool_problem");
   assert.match(before.pendingQuestion.question, /目前步驟連續遇到問題/);
   assert.deepEqual(before.pendingQuestion.failures.map(row => [row.tool, row.call]), [["workspace_read", 1], ["workspace_read", 2]]);
-  assert.equal(before.pendingQuestion.failures.some(row => JSON.stringify(row).includes("/synthetic/private")), false);
+  assert.equal("step" in before.pendingQuestion, false);
+  assert.equal(before.pendingQuestion.failures.some(row => row.target), false);
   a.host.pauseUserQuestion("client", ws.workspaceId, agent, before.pendingQuestion.id);
   const paused = a.host.snapshot(ws.workspaceId).conversation;
   assert.equal(paused.pendingQuestion, null);

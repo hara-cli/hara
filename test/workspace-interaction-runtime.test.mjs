@@ -85,7 +85,7 @@ test("permission and plan_review are never async; plan_review is a reserved, uni
   assert.throws(() => workspacePlanReviewInteraction(), /not implemented/);
 });
 
-test("an ambiguous rename target becomes a rename choice card; a true double miss still pauses as lookup_missing", t => {
+test("an ambiguous rename target still opens a choice card and a double miss remains advisory", t => {
   const { root, storage } = storageFixture(t), resources = new WorkspaceResources(root, storage.scope); resources.initialize();
   resources.agents.initializeMain();
   for (const [username, displayName, title] of [["coder", "Coder", "负责程序开发"], ["backend", "Backend", "后端程序"]])
@@ -107,7 +107,7 @@ test("an ambiguous rename target becomes a rename choice card; a true double mis
   const b = gate(t); b.interaction.prepared();
   b.interaction.observe("workspace_context_lookup", JSON.stringify(plain.lookup("Mori")), false);
   b.interaction.observe("workspace_context_lookup", JSON.stringify(plain.lookup("Mori")), false);
-  assert.equal(b.interaction.question().reason, "lookup_missing");
+  assert.equal(b.interaction.question(), null);
 });
 
 test("Host: a sync ask_user enters the unified channel with its header and stops dispatch", async t => {
@@ -135,7 +135,6 @@ test("Host: an async ask lets a sibling read run, and a mid-run answer reaches t
     }
     seen.history = args.history; return { text: "Using PDF.", toolUses: [], stop: "end" };
   });
-  // An existing file: two absent reads would (correctly) trip the unrelated lookup_missing gate.
   fs.writeFileSync(join(a.root, "project", a.workspace.workspaceId, "notes.txt"), "synthetic notes\n");
   const run = await a.host.start("client", a.workspace.workspaceId, a.workspace.selectedAgentId, "Prepare the report", randomUUID()); await a.host.wait(run.runId);
   assert.equal(seen.receipt.status, "pending"); assert.equal(seen.receipt.delivery, "async");

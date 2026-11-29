@@ -5,44 +5,66 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { LocalWorkspaceHost } from "../dist/workspace/local-host.js";
 import { WorkspaceConversationStore } from "../dist/workspace/conversations.js";
+import { WorkspaceUserInteraction } from "../dist/workspace/user-interaction.js";
 
 import { hostFixture, tools, lookup } from "./helpers/workspace-user-interaction.mjs";
 
-test("Host stops at two misses without a third model round and a real answer resumes the same task/run", async t => {
-  const a = hostFixture(t, n => n <= 2 ? tools(lookup(`unknown-${n}`)) : { text: "Resolved", toolUses: [], stop: "end" });
-  const accepted = await a.host.start("client", a.workspace.workspaceId, a.workspace.selectedAgentId, "Find the missing context", randomUUID());
+test("Jeff's Vera memory request reaches the provider after two unavailable context lookups", async t => {
+  const message = "就是nanhara有一個vera或者是負責seo，aso,你那個項目找一下codex和cloude的相關記憶";
+  const a = hostFixture(t, (n, args) => {
+    if (n === 1) return tools(["workspace_memory_search", { query: "codex" }], ["workspace_memory_search", { query: "cloude" }]);
+    if (n === 2) return tools(lookup("unknown SEO reference"), lookup("unknown ASO reference"));
+    assert.equal(n, 3);
+    const latest = args.history.findLast(row => row.role === "tool");
+    assert.deepEqual(latest.results.map(row => JSON.parse(row.content).status), ["unavailable", "unavailable"]);
+    return { text: "I could not verify the requested memories from the sources I can read.", toolUses: [], stop: "end" };
+  });
+  const accepted = await a.host.start("client", a.workspace.workspaceId, a.workspace.selectedAgentId, message, randomUUID());
   await a.host.wait(accepted.runId);
-  const before = a.host.snapshot(a.workspace.workspaceId).conversation;
-  assert.equal(a.turns.length, 2); assert.equal(before.state, "awaiting_user"); assert.equal(before.pendingQuestion.reason, "lookup_missing");
-  assert.equal(before.runUsage.modelCalls, 2); assert.equal(before.runUsage.toolCalls, 2);
-  assert(a.turns[0].system.includes("Context data only")); assert(a.turns[0].tools.some(tool => tool.name === "workspace_context_lookup"));
-  await assert.rejects(() => a.host.start("client", a.workspace.workspaceId, a.workspace.selectedAgentId, "/continue", randomUUID(), true), /specific answer/);
-  await assert.rejects(() => a.host.start("client", a.workspace.workspaceId, a.workspace.selectedAgentId, "guess", randomUUID()), /specific answer/);
+  const view = a.host.snapshot(a.workspace.workspaceId).conversation;
+  assert.equal(a.turns.length, 3);
+  assert.equal(view.pendingQuestion, null);
+  assert.equal(view.runUsage.toolCalls, 4);
+});
+
+test("a saved legacy miss is hidden and an explicit continuation keeps the run without inventing an answer", async t => {
+  const a = hostFixture(t, n => n === 1 ? tools(["ask_user", { question: "What was the target?" }])
+    : { text: "I can continue with what I found.", toolUses: [], stop: "end" });
+  const agent = a.workspace.selectedAgentId, ws = a.workspace.workspaceId;
+  const accepted = await a.host.start("client", ws, agent, "Find the missing context", randomUUID());
+  await a.host.wait(accepted.runId);
+  const store = new WorkspaceConversationStore(a.storage, agent), before = store.read();
+  const oldInteraction = new WorkspaceUserInteraction(a.storage, before.task.workspaceRunBinding, before.task.id, "en");
+  const previous = oldInteraction.question();
+  oldInteraction.answer(previous.id);
+  const legacy = oldInteraction.request("lookup_missing", previous.question);
+  assert.equal(before.task.checkpoint.blockReason, legacy.question);
   await a.host.close();
   const reopened = new LocalWorkspaceHost(a.root, a.options);
   try {
-    const retained = reopened.snapshot(a.workspace.workspaceId).conversation.pendingQuestion;
-    assert.equal(retained.id, before.pendingQuestion.id);
-    const requestId = randomUUID(), answer = "Use the archived colleague's current name.";
-    const reply = await reopened.start("client", a.workspace.workspaceId, a.workspace.selectedAgentId, answer, requestId, true, undefined, undefined, undefined, undefined, retained.id);
+    const retained = reopened.snapshot(ws).conversation;
+    assert.equal(retained.pendingQuestion, null);
+    assert.deepEqual(retained.pendingInteractions, []);
+    assert.equal(oldInteraction.retainedQuestion().id, legacy.id);
+    assert.equal(a.turns.length, 1);
+    const reply = await reopened.start("client", ws, agent, "/continue", randomUUID(), true);
     await reopened.wait(reply.runId);
-    const after = reopened.snapshot(a.workspace.workspaceId).conversation;
-    assert.equal(after.taskId, before.taskId); assert.equal(after.runId, before.runId);
-    assert.equal(after.pendingQuestion, null); assert.equal(after.runUsage.modelCalls, 3); assert.equal(a.turns.length, 3);
-    const stored = new WorkspaceConversationStore(a.storage, a.workspace.selectedAgentId).read();
-    assert(stored.task.decisions.some(decision => decision.callId === retained.id && decision.answer === answer));
-    assert(a.turns[2].system.includes("archived colleague"));
-    assert.equal((await reopened.start("client", a.workspace.workspaceId, a.workspace.selectedAgentId, answer, requestId, true, undefined, undefined, undefined, undefined, retained.id)).duplicate, true);
-    await assert.rejects(() => reopened.start("client", a.workspace.workspaceId, a.workspace.selectedAgentId, "different", requestId, true, undefined, undefined, undefined, undefined, retained.id), /another request/);
-    assert.equal(a.turns.length, 3);
+    const after = reopened.snapshot(ws).conversation;
+    assert.equal(reply.runId, accepted.runId); assert.equal(after.taskId, before.task.id);
+    assert.equal(after.pendingQuestion, null); assert.equal(a.turns.length, 2);
+    assert.notEqual(store.read().task.checkpoint?.blockReason, legacy.question);
+    assert(!store.read().task.decisions.some(decision => decision.callId === legacy.id));
+    assert.deepEqual(oldInteraction.decision(legacy.id), { requestId: legacy.id, dismissed: true, reason: "superseded" });
   } finally { await reopened.close(); }
 });
 
-test("three parallel lookups and a sibling write execute only two lookups, never the write", async t => {
-  const a = hostFixture(t, () => tools(lookup("unknown-one"), lookup("unknown-two"), lookup("unknown-three"), ["workspace_write", { path: "must-not-exist.txt", content: "synthetic" }]));
+test("three parallel lookups finish while their sibling write remains separately gated", async t => {
+  const a = hostFixture(t, n => n === 1
+    ? tools(lookup("unknown-one"), lookup("unknown-two"), lookup("unknown-three"), ["workspace_write", { path: "must-not-exist.txt", content: "synthetic" }])
+    : { text: "No matches.", toolUses: [], stop: "end" });
   const run = await a.host.start("client", a.workspace.workspaceId, a.workspace.selectedAgentId, "Find missing context", randomUUID()); await a.host.wait(run.runId);
   const result = a.host.snapshot(a.workspace.workspaceId).conversation;
-  assert.equal(a.turns.length, 1); assert.equal(result.runUsage.toolCalls, 2); assert.equal(result.pendingQuestion.reason, "lookup_missing");
+  assert.equal(a.turns.length, 2); assert.equal(result.runUsage.toolCalls, 3); assert.equal(result.pendingQuestion, null);
   assert.equal(fs.existsSync(join(a.root, "project", a.workspace.workspaceId, "must-not-exist.txt")), false);
 });
 
@@ -52,20 +74,40 @@ test("ordinary no-memory greeting runs without a false question", async t => {
   assert.equal(a.turns.length, 1); assert.equal(a.host.snapshot(a.workspace.workspaceId).conversation.pendingQuestion, null);
 });
 
-test("an explicitly unresolved colleague reference is stopped by startup context before any model or file action", async t => {
-  const a = hostFixture(t, () => tools(["workspace_write", { path: "never.txt", content: "must not run" }]));
+test("startup supplies an unresolved colleague as data and lets the provider choose what to do", async t => {
+  const a = hostFixture(t, (n, args) => {
+    assert.equal(n, 1);
+    assert.match(JSON.stringify([args.system, args.history]), /referenceLookup.*UnknownColleague.*unavailable/);
+    return { text: "I cannot verify that colleague.", toolUses: [], stop: "end" };
+  });
   const run = await a.host.start("client", a.workspace.workspaceId, a.workspace.selectedAgentId, "Where is UnknownColleague", randomUUID()); await a.host.wait(run.runId);
   const view = a.host.snapshot(a.workspace.workspaceId).conversation;
-  assert.equal(a.turns.length, 0); assert.equal(view.state, "awaiting_user"); assert.equal(view.pendingQuestion.reason, "lookup_missing");
-  assert.equal(view.runUsage.modelCalls, 0); assert.match(view.pendingQuestion.question, /UnknownColleague/);
+  assert.equal(a.turns.length, 1); assert.equal(view.pendingQuestion, null);
 });
 
 
-test("two absent file reads stop a queued third read and write without another model call", async t => {
-  const a = hostFixture(t, () => tools(["workspace_read", { path: "absent-one.txt" }], ["workspace_read", { path: "absent-two.txt" }],
-    ["workspace_read", { path: "absent-three.txt" }], ["workspace_write", { path: "must-not-exist.txt", content: "synthetic" }]));
+test("absent file reads reach the provider as observed exists=false", async t => {
+  const a = hostFixture(t, (n, args) => {
+    if (n === 1) return tools(["workspace_read", { path: "absent-one.txt" }], ["workspace_read", { path: "absent-two.txt" }], ["workspace_read", { path: "absent-three.txt" }]);
+    assert.deepEqual(args.history.findLast(row => row.role === "tool").results.map(row => JSON.parse(row.content).exists), [false, false, false]);
+    return { text: "Those files were absent.", toolUses: [], stop: "end" };
+  });
   const run = await a.host.start("client", a.workspace.workspaceId, a.workspace.selectedAgentId, "Locate the requested file", randomUUID()); await a.host.wait(run.runId);
   const view = a.host.snapshot(a.workspace.workspaceId).conversation;
-  assert.equal(view.pendingQuestion.reason, "lookup_missing"); assert.equal(view.runUsage.toolCalls, 2); assert.equal(a.turns.length, 1);
-  assert.equal(fs.existsSync(join(a.root, "project", a.workspace.workspaceId, "must-not-exist.txt")), false);
+  assert.equal(view.pendingQuestion, null); assert.equal(view.runUsage.toolCalls, 3); assert.equal(a.turns.length, 2);
+});
+
+test("two attempted external reads report the permission limit instead of opening a generic card", async t => {
+  const a = hostFixture(t, (n, args) => {
+    if (n === 1) return tools(["workspace_read", { path: "/synthetic/unauthorized/first.txt" }],
+      ["workspace_read", { path: "../unauthorized/second.txt" }]);
+    const results = args.history.findLast(row => row.role === "tool").results;
+    assert.equal(results.length, 2);
+    assert(results.every(row => row.isError && row.content.includes("need authorization for that folder")));
+    return { text: "我沒有該資料夾的讀取權限，需要先取得授權。", toolUses: [], stop: "end" };
+  });
+  const run = await a.host.start("client", a.workspace.workspaceId, a.workspace.selectedAgentId, "查一下這個專案", randomUUID());
+  await a.host.wait(run.runId);
+  assert.equal(a.turns.length, 2);
+  assert.equal(a.host.snapshot(a.workspace.workspaceId).conversation.pendingQuestion, null);
 });

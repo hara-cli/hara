@@ -3,6 +3,7 @@ import { workspaceAgentCommandProtected } from "./agent-command-protection.js";
 import { bindAgentBoundaryExecution, type AgentBoundaryExecutionGate } from "./agent-boundary-execution.js";
 import { WorkspaceNativeSessions, resettableNativeRuntime } from "./native-session-boundary.js";
 import { runtimeToolTargetLabel } from "./runtime-tool-label.js";
+import { WorkspaceFolderReadAccessDenied } from "./folder-reference.js";
 import type { MessageTimingPoint, MessageTimingRecorder } from "./message-timing.js";
 import { runtimeStageErrorKind } from "../agent-runtime/stage-observer.js";
 import { decorateWorkspaceExtensionTool, isWorkspaceExtensionTool } from "./extension-binding.js";
@@ -538,7 +539,7 @@ export function executeWorkspaceTool<T>(permit: WorkspaceRunPermit, name: string
       outcome = failed ? "error" : "completed"; errorKind = failed ? "tool_error" : null; return result;
     } catch (error) {
       failureError = error;
-      state.interaction?.observe(name, undefined, true); throw error;
+      state.interaction?.observe(name, undefined, !(error instanceof WorkspaceFolderReadAccessDenied)); throw error;
     } finally {
       if (state.signal.aborted) { outcome = "cancelled"; errorKind = "cancelled"; }
       const toolFailure = outcome === "error" ? describeWorkspaceToolFailure(observedTool, targetLabel, failureError) : undefined;

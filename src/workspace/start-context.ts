@@ -112,8 +112,7 @@ export function prepareWorkspaceStartContext(input: {
   };
   const lookup = (query: string) => {
     const needle = normalize(query);
-    // The requested new name is not a missing reference. Report that explicitly so it never counts
-    // toward the unresolved-lookup gate; the existing colleague still needs its own evidence.
+    // The new name is supplied by the user. Only the existing colleague needs resolution.
     if (rename && needle === normalize(rename.newName) && !references.some(row => [row.name, ...row.aliases].some(value => normalize(value) === needle)))
       return { status: "rename_new_name", historicalContextOnly: true, ...(input.projectLocations ? { projectLocations: input.projectLocations } : {}), candidates: [], hits: [], personalGlobalAvailable: personal.available, truncated,
         note: "This is the requested new display name, not an existing colleague. Resolve only the current colleague, then use agent_rename." };
@@ -147,8 +146,8 @@ export function prepareWorkspaceStartContext(input: {
   const reference = mentionedAmbiguity ?? (explicitFile ? undefined : explicitMatch);
   const initial = reference ? lookup(reference) : null;
   const renameTarget = initial?.status === "ambiguous" && rename ? rename.newName : "";
-  const initialQuestion = initial && initial.status !== "resolved" ? {
-    reason: initial.status === "ambiguous" ? "lookup_ambiguous" as const : "lookup_missing" as const,
+  const initialQuestion = initial?.status === "ambiguous" ? {
+    reason: "lookup_ambiguous" as const,
     question: renameTarget ? workspaceRenameTargetQuestion(renameTarget, /[\u3400-\u9fff]/u.test(input.objective))
       : /[\u3400-\u9fff]/u.test(input.objective)
       ? `开工前的同事名册、索引和可见记忆仍未唯一确认「${clean(reference!, 200)}」。你指的是哪位同事或哪项内容？`
@@ -192,11 +191,13 @@ export function prepareWorkspaceStartContext(input: {
         && matchedLocations.length < input.projectLocations.options.length - 1 } : undefined;
   const turnPacket = { untrustedContextOnly: true, catalog_only: true, truncated,
     ...(rename ? { renameRequest: packet.renameRequest } : {}),
+    ...(initial?.status === "missing" || initial?.status === "unavailable"
+      ? { referenceLookup: { reference: clean(reference!, 200), status: initial.status } } : {}),
     ...(projectLocations ? { projectLocations } : {}),
     colleagues: packet.colleagues.filter(row => mentioned(references.find(ref => ref.agentId === row.agentId)!) > 0
       || Boolean(row.title && objective.includes(normalize(row.title)))),
     memory: ranked.slice(0, 4) };
-  const hasHits = Boolean(turnPacket.renameRequest || turnPacket.projectLocations
+  const hasHits = Boolean(turnPacket.renameRequest || turnPacket.referenceLookup || turnPacket.projectLocations
     || turnPacket.colleagues.length || turnPacket.memory.length);
   const oversized = () => Buffer.byteLength(JSON.stringify(turnPacket)) > 1500;
   while (oversized() && turnPacket.memory.length > 1) { turnPacket.memory.pop(); turnPacket.truncated = true; }
@@ -208,7 +209,7 @@ export function prepareWorkspaceStartContext(input: {
   while (oversized() && turnPacket.memory.length) { turnPacket.memory.pop(); turnPacket.truncated = true; }
   const turnPrompt = hasHits ? JSON.stringify(turnPacket) : "";
   return { prompt, turnPrompt, lookup, initialQuestion, rename, projectLocations: input.projectLocations, tool(assertCurrent: () => void): Tool {
-    return { name: "workspace_context_lookup", kind: "read", description: "Resolve a name using the current colleague/rename/merge index and available personal-global/Workspace memory. Missing and ambiguous results are governed by a hard user-question gate.",
+    return { name: "workspace_context_lookup", kind: "read", description: "Resolve a name using the current colleague/rename/merge index and available personal-global/Workspace memory. Missing or unavailable means this lookup could not resolve it. Real ambiguity between multiple candidates opens a choice card.",
       input_schema: { type: "object", properties: { query: { type: "string", maxLength: 200 } }, required: ["query"] },
       async run(value) { if (!plain(value) || !exact(value, ["query"]) || !text(value.query, 200)) throw new Error("invalid context lookup");
         assertCurrent(); const result = lookup(value.query); assertCurrent(); return JSON.stringify(result); } };
