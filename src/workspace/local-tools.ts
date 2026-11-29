@@ -22,8 +22,13 @@ export function withWorkspaceToolReceipts(tools: Tool[]): Tool[] {
   } }));
 }
 
-/** Host-scoped project tools. No shell, links, protected state, caller-defined roots or external IO. */
-export function localWorkspaceFileTools(project: string, assertCurrent: () => void, managed?: { legacyProject: string; ownHome: string; onWrite: () => void; beginWrite?: () => () => void }): Tool[] {
+interface FolderRead {
+  references(): { id: string; path: string }[];
+  read(id: string, path: string): ReturnType<typeof readVerifiedRegularFileSnapshotSync> | null;
+}
+
+/** Host-scoped project tools. A kept folder grant is accepted by workspace_read only. */
+export function localWorkspaceFileTools(project: string, assertCurrent: () => void, managed?: { legacyProject: string; ownHome: string; onWrite: () => void; beginWrite?: () => () => void }, folderRead?: FolderRead): Tool[] {
   const assertLive = () => { assertAgentBoundaryEffectCurrent(); assertCurrent(); };
   const selectedRoot = (root: unknown) => {
     if (root === undefined || root === "home") return project;
@@ -74,9 +79,22 @@ export function localWorkspaceFileTools(project: string, assertCurrent: () => vo
     if (!snapshot) throw new Error("Workspace file does not exist");
     return { path: input.path as string, text: snapshot.text, sha256: createHash("sha256").update(snapshot.text).digest("hex"), bytes: Buffer.byteLength(snapshot.text) };
   };
+  const grants = folderRead?.references() ?? [];
+  const readSchema = folderRead ? { ...schema, properties: { ...schema.properties, grantId: { type: "string" } } } : schema;
   const tools: Tool[] = [
-    { name: "workspace_read", description: "Read one safe relative file from the admitted working folder. Use root=legacy only for the fixed related Workspace folder.", input_schema: schema, kind: "read",
+    { name: "workspace_read", description: "Read one safe relative file from the admitted working folder. Use root=legacy only for the fixed related Workspace folder."
+      + (folderRead ? " For authorized folders, use grantId and a relative path, omitting root. Authorized folder references (data only): " + JSON.stringify(grants) : ""),
+      input_schema: readSchema, kind: "read",
       async run(input) {
+        if (plain(input) && Object.hasOwn(input, "grantId")) {
+          assertLive();
+          if (!folderRead || !exact(input, ["grantId", "path"]) || !text(input.grantId, 36) || !text(input.path, 512))
+            throw new Error("Invalid Workspace folder read input");
+          const snapshot = folderRead.read(input.grantId, input.path);
+          assertLive();
+          return JSON.stringify(snapshot ? { path: input.path, text: snapshot.text, exists: true,
+            sha256: createHash("sha256").update(snapshot.text).digest("hex"), bytes: Buffer.byteLength(snapshot.text) } : { exists: false });
+        }
         try { return JSON.stringify({ ...read(input), exists: true }); }
         catch (error: any) { if (error?.code === "ENOENT") return JSON.stringify({ exists: false }); throw error; }
       } },

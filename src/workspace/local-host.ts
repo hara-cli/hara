@@ -42,7 +42,7 @@ import { LocalWorkspaceCatalog } from "./local-catalog.js";
 import { AgentBoundaryContractError } from "./agent-boundaries-contract.js";
 import { WorkspaceAgentBoundaryAuthority, type AgentBoundaryResource } from "./agent-boundary-authority.js";
 import { AgentBoundaryTransports, type AgentBoundaryTransport } from "./agent-boundary-transport.js";
-import { createAgentBoundaryExecutionGate, assertAgentBoundaryRuntimeSupported, AGENT_BOUNDARY_BOOKKEEPING_TOOLS } from "./agent-boundary-execution.js";
+import { assertAgentBoundaryFileAccess, createAgentBoundaryExecutionGate, assertAgentBoundaryRuntimeSupported, AGENT_BOUNDARY_BOOKKEEPING_TOOLS } from "./agent-boundary-execution.js";
 import { isWorkspaceScopedFileTool, WORKSPACE_SCOPED_FILE_TOOLS } from "./scoped-tool-binding.js";
 import { WorkspaceAgentCommandControl, agentCommandIntakeFacts, type AgentCommandIntake, type AgentCommandRunPreparation } from "./agent-command-control.js";
 import type { AgentHubDirectory } from "../agent-hub/contracts.js";
@@ -58,6 +58,7 @@ import { WorkspaceBudgetAdmissionError, WorkspaceTreeBudget } from "./tree-budge
 import { WorkspaceRequestJournal, type WorkspaceRequestOrigin } from "./request-journal.js";
 import { openLocalWorkspaceDevRoot } from "./local-dev-root.js";
 import { localWorkspaceFileTools, withWorkspaceToolReceipts } from "./local-tools.js";
+import { WorkspaceFolderGrants } from "./folder-grants.js";
 import { createWorkspaceSyntheticProvider, SYNTHETIC_CONNECTION } from "./synthetic-provider.js";
 import { canonical, exact, messageBody, plain, positive, text, UUID } from "./local-state.js";
 import type { WorkspaceAgentPersonaInput, WorkspaceAgentView } from "./agents.js";
@@ -139,7 +140,7 @@ export interface AgentRoutingHostOptions {
   businessOwners?(workspaceId: string, reference: string): AgentRoutingBusinessBinding | null;
   classifier?(workspaceId: string): AgentRoutingClassifierConfig | undefined;
 }
-interface WorkspaceHostContext { routing?: WorkspaceAgentRouting; defaultRuntime: WorkspaceDefaultRuntime; onboarding: WorkspaceOnboarding; commandControl?: WorkspaceAgentCommandControl; boundaryAuthority?: WorkspaceAgentBoundaryAuthority; media?: WorkspaceMediaRegistry; resources: WorkspaceResources; storage: WorkspaceResourceStorage; connections: WorkspaceConnectionStoreV2 | WorkspaceSecureConnections; project: string; homes: WorkspaceColleagueHomes; runtimes: WorkspaceRuntimeInstaller; runtimeModels: WorkspaceRuntimeModels; features: WorkspaceFeatures; extensions: WorkspaceExtensions; mcp: WorkspaceMcpManager; scheduler?: WorkspaceScheduler; legacyBusiness?: WorkspaceLegacyBusiness; nextAuditCleanupAt?: number }
+interface WorkspaceHostContext { folderGrants?: WorkspaceFolderGrants; routing?: WorkspaceAgentRouting; defaultRuntime: WorkspaceDefaultRuntime; onboarding: WorkspaceOnboarding; commandControl?: WorkspaceAgentCommandControl; boundaryAuthority?: WorkspaceAgentBoundaryAuthority; media?: WorkspaceMediaRegistry; resources: WorkspaceResources; storage: WorkspaceResourceStorage; connections: WorkspaceConnectionStoreV2 | WorkspaceSecureConnections; project: string; homes: WorkspaceColleagueHomes; runtimes: WorkspaceRuntimeInstaller; runtimeModels: WorkspaceRuntimeModels; features: WorkspaceFeatures; extensions: WorkspaceExtensions; mcp: WorkspaceMcpManager; scheduler?: WorkspaceScheduler; legacyBusiness?: WorkspaceLegacyBusiness; nextAuditCleanupAt?: number }
 type CredentialRequest = { assertCurrent(): void; clientId?: string };
 type WorkspaceConnectionSnapshot = ReturnType<WorkspaceConnectionStoreV2["list"]> & {
   readOnly?: boolean; recovered?: boolean; migrationPending?: boolean; cleanupPending?: boolean; unavailable?: boolean; activeConnectionId?: string | null;
@@ -594,6 +595,9 @@ export class LocalWorkspaceHost {
       runtimes, runtimeModels: new WorkspaceRuntimeModels(storage, runtimes) };
     if (this.options.backgroundRuntimeDetectionMs !== undefined) runtimes.scheduleDiscovery(this.options.backgroundRuntimeDetectionMs);
     const folders = new WorkspaceLegacyResources(storage);
+    if (this.options.mode === "workspace" && process.platform === "darwin" && storage.scope.authority.kind === "local") {
+      context.folderGrants = new WorkspaceFolderGrants(storage, this.root, this.options.discoveryHome ?? this.options.hostHome);
+    }
     context.legacyBusiness = this.options.legacyBusinessFactory?.({ storage, features: context.features, resources: folders })
       ?? new WorkspaceLegacyBusiness(storage, context.features, folders, { commands: { authorize: () => undefined,
         async launch() { throw new Error("Explicit legacy Host authority required"); } }, notifications: { authorize: () => undefined } });
@@ -904,6 +908,21 @@ export class LocalWorkspaceHost {
   revokeMcpOwnerReview(clientId: string, workspaceId: string, id: string, confirmed: boolean) { return this.mcpOwnerAction(() => this.mcpOwnerReview.revoke(id, confirmed, this.mcpOwnerContext(clientId, workspaceId))); }
   workspaceExtensions(workspaceId: string, sourceId?: string) {
     const store = this.refreshExtensions(workspaceId); return this.context(workspaceId).mcp.view(sourceId === undefined ? store.list() : store.describe(sourceId));
+  }
+  folderGrants(clientId: string, workspaceId: string, agentId: string, agentEpoch: number, change?:
+    { kind: "register"; path: string; expectedRevision: number } | { kind: "remove"; grantId: string; expectedRevision: number }) {
+    const context = this.context(workspaceId), store = context.folderGrants, agent = context.resources.agents.get(agentId);
+    if (!store || this.closing || this.updateLease || this.clients.get(clientId)?.workspaceId !== workspaceId
+      || !agent || agent.kind !== "colleague" || agent.agentEpoch !== agentEpoch) throw new Error("Workspace folder settings view unavailable");
+    if (!change) return store.list(agentId);
+    if (change.kind === "register" && (agent.state !== "active" || agent.runtime.id !== "pi")) {
+      throw new Error("Workspace folder grants require an active Pi colleague");
+    }
+    const result = change.kind === "register"
+      ? store.register(agentId, change.path, change.expectedRevision)
+      : store.remove(agentId, change.grantId, change.expectedRevision);
+    this.changed(workspaceId, agentId);
+    return result;
   }
   private extensionAgent(workspaceId: string, agentId: string, agentEpoch: number) {
     const agent = this.context(workspaceId).resources.agents.get(agentId);
@@ -1739,8 +1758,15 @@ export class LocalWorkspaceHost {
     if (snapshot.tools.length && this.extensionClients.has(job.clientId)) job.extensionAttempt = job.context.mcp.createAttempt({ snapshot, extensions: job.context.extensions,
       runId: job.binding.runId, deadline: Date.parse(job.value.attempt!.startedAt) + job.binding.budget.timeoutMs,
       signal: job.signal, assertCurrent: () => { assertCurrent(); if (!this.extensionClients.has(job.clientId)) throw new Error("Extension confirmation client unavailable"); } });
+    const store = job.binding.agent.runtimeId === "pi" && agent.kind === "colleague" ? job.context.folderGrants : undefined;
+    const folderRead = store ? {
+      references: () => store.references(agent.agentId),
+      read: (id: string, path: string) => store.read(agent.agentId, id, path, file => {
+        assertCurrent(); assertAgentBoundaryFileAccess(file, "read");
+      }),
+    } : undefined;
     const tools = [...(job.extensionAttempt?.tools ?? []), ...localWorkspaceFileTools(job.binding.project.root, assertCurrent, { legacyProject: job.context.project,
-      ownHome: job.context.homes.path(agent.agentId), beginWrite: () => beginWorkspaceHostWrite(job.context.project), onWrite: () => invalidateWorkspaceNativeEvidenceForHostWrite(job.context.project) }), job.receipts!.tool(), job.startContext!.tool(assertCurrent),
+      ownHome: job.context.homes.path(agent.agentId), beginWrite: () => beginWorkspaceHostWrite(job.context.project), onWrite: () => invalidateWorkspaceNativeEvidenceForHostWrite(job.context.project) }, folderRead), job.receipts!.tool(), job.startContext!.tool(assertCurrent),
       workspaceMemorySearchTool((query, limit, scope) => job.context.resources.memory.search(query, job.context.project, limit, scope), assertCurrent),
       workspaceSkillTool(bundles, (id, version) => { assertCurrent(); if (!isWorkspaceOperationSkill(id, version)) job.context.features.assertSkill(id, version); })];
     tools.push({ name: "workspace_memory_write", description: "Remember bounded facts for this colleague only. Shared notes require workspace_memory_promote and a human card.", kind: "edit",

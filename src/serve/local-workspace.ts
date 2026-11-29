@@ -1,3 +1,4 @@
+import { FOLDER_GRANTS_CAPABILITY } from "../workspace/folder-grants.js";
 import { withClientLocale } from "../i18n/locale.js";
 import { publicErrorData } from "../i18n/errors.js";
 import { createServer } from "node:http";
@@ -118,7 +119,7 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
         model: mode.budget?.model ?? (input.mode === "workspace" ? "workspace-selected" : "hara-synthetic-v1"), cwd: host.project,
         instanceId: receipt.instanceId,
         ...(input.mode === "workspace" ? { credentialStorage: host.credentialStorageSnapshot() } : {}),
-        runtimePlatform: { writeProtection: runtimeWriteProtection(), permissionTiers: availableRuntimePermissionTiers() }, capabilities: [capability, ...(boundaryTransports ? ["workspace.agent-boundaries.authority.v1"] : []), ...(input.agentBoundaries?.commandControl ? ["workspace.agent-command-control.v1", "workspace.agent-command-receipt-lookup.v1"] : []), ...(input.agentBoundaries?.lifecycleControl ? ["workspace.agent-lifecycle.v1"] : []), ...(input.agentBoundaries?.routing ? ["workspace.agent-routing.v1"] : []), "workspace.extensions.v1", "workspace.extensions.manager.v1", "workspace.extensions.owner-review.v1", "workspace.user-interaction.v1", "workspace.interaction.v2", "workspace.local-channels.v1", "workspace.local-channels.peer.v1", "workspace.channel-pass.v1", "workspace.channel-queue.v1", "workspace.channel-autonomy.v1", "workspace.colleague-schedules.v1", "workspace.runtime-login-effort.v1", "workspace.runtime-form.v1", "workspace.default-runtime.v1", "workspace.onboarding.v1", "workspace.agents.create-batch.v1", "workspace.media.v1", "workspace.media.states.v1", "workspace.media.import.v1", "workspace.i18n.v1", "workspace.agents.archive.v1", "workspace.agents.appearance.v1", "workspace.runtime-proxy.v1", "workspace.runtime-stage-events.v1", "workspace.message-timing.v1", "workspace.assistant-preview.v1","workspace.native-session.v1","workspace.runtime-permissions.v1", ...(input.mode === "workspace" ? ["workspace.connection-models.v1", "workspace.connection-catalog.v1", CREDENTIAL_STORAGE_CAPABILITY] : []), ...(input.realKeyFile ? ["workspace.real-key-slice.v1"] : [])], workspace: host.list(), ...mode };
+        runtimePlatform: { writeProtection: runtimeWriteProtection(), permissionTiers: availableRuntimePermissionTiers() }, capabilities: [capability, ...(boundaryTransports ? ["workspace.agent-boundaries.authority.v1"] : []), ...(input.agentBoundaries?.commandControl ? ["workspace.agent-command-control.v1", "workspace.agent-command-receipt-lookup.v1"] : []), ...(input.agentBoundaries?.lifecycleControl ? ["workspace.agent-lifecycle.v1"] : []), ...(input.agentBoundaries?.routing ? ["workspace.agent-routing.v1"] : []), "workspace.extensions.v1", "workspace.extensions.manager.v1", "workspace.extensions.owner-review.v1", "workspace.user-interaction.v1", "workspace.interaction.v2", "workspace.local-channels.v1", "workspace.local-channels.peer.v1", "workspace.channel-pass.v1", "workspace.channel-queue.v1", "workspace.channel-autonomy.v1", "workspace.colleague-schedules.v1", "workspace.runtime-login-effort.v1", "workspace.runtime-form.v1", "workspace.default-runtime.v1", "workspace.onboarding.v1", "workspace.agents.create-batch.v1", "workspace.media.v1", "workspace.media.states.v1", "workspace.media.import.v1", "workspace.i18n.v1", "workspace.agents.archive.v1", "workspace.agents.appearance.v1", "workspace.runtime-proxy.v1", "workspace.runtime-stage-events.v1", "workspace.message-timing.v1", "workspace.assistant-preview.v1","workspace.native-session.v1","workspace.runtime-permissions.v1", ...(input.mode === "workspace" ? ["workspace.connection-models.v1", "workspace.connection-catalog.v1", CREDENTIAL_STORAGE_CAPABILITY, ...(process.platform === "darwin" && !input.agentBoundaries?.commandControl ? [FOLDER_GRANTS_CAPABILITY] : [])] : []), ...(input.realKeyFile ? ["workspace.real-key-slice.v1"] : [])], workspace: host.list(), ...mode };
     }
     if (!client.initialized) throw new Error("unauthorized");
     if (input.agentBoundaries?.commandControl || host.hasProtectedAgentCommands()) {
@@ -292,6 +293,23 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
       });
     }
     host.assertGeneration(workspaceId, params.expectedGeneration);
+    if (["workspace.folder-grants.list", "workspace.folder-grants.register", "workspace.folder-grants.remove"].includes(method)) {
+      const common = ["workspaceId", "expectedGeneration", "agentId", "agentEpoch"];
+      if (!text(params.agentId) || !positive(params.agentEpoch)) throw new Error("Invalid Workspace folder view");
+      credentialRequest.assertCurrent();
+      if (method === "workspace.folder-grants.list") {
+        fields(common);
+        return host.folderGrants(client.id, workspaceId, params.agentId, params.agentEpoch);
+      }
+      const register = method === "workspace.folder-grants.register";
+      fields([...common, "expectedRevision", "confirmed", register ? "path" : "grantId"]);
+      if (params.confirmed !== true || !positive(params.expectedRevision)) throw new Error("Explicit Workspace folder confirmation required");
+      if (register && text(params.path, 4096)) return host.folderGrants(client.id, workspaceId, params.agentId, params.agentEpoch,
+        { kind: "register", path: params.path, expectedRevision: params.expectedRevision });
+      if (!register && typeof params.grantId === "string" && UUID.test(params.grantId)) return host.folderGrants(client.id, workspaceId, params.agentId,
+        params.agentEpoch, { kind: "remove", grantId: params.grantId, expectedRevision: params.expectedRevision });
+      throw new Error("Invalid Workspace folder selection");
+    }
     if (method === "workspace.rename") { fields(["workspaceId", "expectedGeneration", "label", "expectedRevision"]);
       if (!text(params.label, 80) || !positive(params.expectedRevision)) throw new Error("Invalid Workspace rename");
       return host.renameWorkspace(workspaceId, params.label, params.expectedRevision); }
