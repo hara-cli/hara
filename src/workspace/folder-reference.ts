@@ -17,7 +17,7 @@ const EMPHASIS = /(\*{1,3}|_{1,3})(\S(?:[^\r\n]*?\S)?)\1/gu;
 const PREVIOUS_FOLDER = /\b(?:that|this|the|original|same)\s+(?:(?:original|same)\s+)?(?:folder|directory|path)\b|(?:原(?:來|来)?的?|該|该|這個|这个|那個|那个)(?:資料夾|文件夹|目錄|目录|路徑|路径)/iu;
 const FOLDER_AS_SOURCE = /\b(?:from|inside|in|through|within|read|review|open|inspect|scan|check|search)\s*$|(?:從|从|在|讀取|读取|讀|读|查看|檢視|检视|掃描|扫描|打開|打开|開啟|开启)\s*$/iu;
 const PURPOSE_CLAUSE = /\bto\s+(?:verify|check|confirm|see|compare|find|learn|determine|know)\b|\bso\s+(?:that|we|I)\b|以便|用來|用来|為了|为了/iu;
-const MEMORY_AS_SOURCE = /\b(?:from|in|via|through|using)\s+(?:the\s+)?$|(?:來源|来源|從|从|使用|用|查)\s*$/iu;
+const MEMORY_AS_SOURCE = /\b(?:from|in|via|through|using|use|search|read|check|consult)\s+(?:the\s+)?$|(?:來源|来源|從|从|在|使用|用|尋找|寻找|搜尋|搜索|讀取|读取|查|讀|读|查看)\s*$/iu;
 const ENGLISH_MEMORY_ACTION = /^(?:(?:actually|please|instead|just|only)(?:\s*,\s*|\s+)|no,\s*)*(?:use|search|read|check|consult|look (?:in|through))(?:\s+(?:only|the))*$/iu;
 const INSTEAD_OF_FOLDER = /^instead(?:\s+of\s+(?:reading\s+)?(?:it|(?:that|this|the)\s+(?:folder|directory|path)))?$/iu;
 const ALL_REQUESTED_TOPICS = /^for\s+(?:both(?:\s+(?:of\s+)?(?:the\s+|those\s+|these\s+)?(?:topics|items|questions))?|all\s+(?:(?:the|those|these)\s+)?(?:topics|items|questions))(?:\s+(instead))?$/iu;
@@ -40,12 +40,19 @@ function continuesFolderRead(clause: string): boolean {
   const folder = clause.match(PREVIOUS_FOLDER);
   if (folder?.index === undefined || EXCLUSION.test(clause)) return false;
   const beforeFolder = clause.slice(0, folder.index);
-  if (!FOLDER_AS_SOURCE.test(beforeFolder) || beforeFolder.search(OTHER_MEMORY_SOURCE) >= 0) return false;
+  if (!FOLDER_AS_SOURCE.test(beforeFolder) || explicitlyUsesMemory(beforeFolder)) return false;
   if (!READ_REQUEST.test(beforeFolder) && !/\b(?:open|still\s+(?:need|want))\b/iu.test(beforeFolder)) return false;
   // A memory source can follow the object being read. A memory-related
   // purpose or a named export file does not change the source of the read.
   const [afterFolder] = clause.slice(folder.index + folder[0].length).split(PURPOSE_CLAUSE);
-  return ![...afterFolder.matchAll(OTHER_MEMORY_SOURCE)].some(source => MEMORY_AS_SOURCE.test(afterFolder.slice(0, source.index)));
+  return !explicitlyUsesMemory(afterFolder);
+}
+
+function explicitlyUsesMemory(text: string): boolean {
+  for (const source of text.matchAll(OTHER_MEMORY_SOURCE)) {
+    if (MEMORY_AS_SOURCE.test(text.slice(0, source.index))) return true;
+  }
+  return false;
 }
 
 function preserveSourceName(quoted: string): string {
