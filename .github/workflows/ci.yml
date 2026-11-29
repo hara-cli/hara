@@ -2,6 +2,10 @@ name: ci
 
 on:
   workflow_call:
+    inputs:
+      npm_native_verify:
+        type: boolean
+        default: false
   push:
     branches: [main]
   pull_request:
@@ -184,7 +188,7 @@ jobs:
   standalone-runtime:
     # Intel's full durable-I/O suite is required; heavy fixtures run serially, not skipped.
     # Intel hit 55m before completing the full suite and npm smoke on runs/45661697995.
-    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 75 || (startsWith(matrix.os, 'macos-') && 55 || 30) }}
+    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && (inputs.npm_native_verify && 90 || 75) || (startsWith(matrix.os, 'macos-') && 55 || 30) }}
     strategy:
       matrix:
         include:
@@ -210,7 +214,25 @@ jobs:
       - name: Run the full suite on both real release-class Mac architectures before tag
         if: ${{ startsWith(matrix.os, 'macos-') }}
         shell: bash
-        run: node scripts/native-ci-tests.mjs
+        env:
+          NPM_INTEL_VERIFY: ${{ inputs.npm_native_verify && matrix.os == 'macos-15-intel' }}
+        run: |
+          if [[ "$NPM_INTEL_VERIFY" != true ]]; then
+            exec node scripts/native-ci-tests.mjs
+          fi
+          set +e
+          node scripts/native-ci-tests.mjs --npm-intel-verify 2>&1 | tee "$RUNNER_TEMP/npm-intel-tests.log"
+          codes=("${PIPESTATUS[@]}")
+          if [[ "${codes[0]}" != 0 ]]; then exit "${codes[0]}"; fi
+          exit "${codes[1]}"
+      - name: Retain npm Intel full test diagnostics
+        if: ${{ always() && inputs.npm_native_verify && matrix.os == 'macos-15-intel' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: npm-intel-tests-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/npm-intel-tests.log
+          if-no-files-found: error
+          retention-days: 7
       - name: Compile and execute the native standalone binary
         shell: bash
         run: |

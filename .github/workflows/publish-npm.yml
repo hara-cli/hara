@@ -1,67 +1,134 @@
-# Publish @nanhara/hara to npm. Fires on a version tag push (v*) — so "release to GitHub" (push a tag, or cut a
-# GitHub Release, which creates the tag) also ships to npm — plus a manual "Run workflow" button. Publishing uses
-# npm Trusted Publishing (GitHub OIDC), so the workflow never stores or receives a long-lived npm write token.
-# The @nanhara/hara package must trust hara-cli/hara + publish-npm.yml and allow direct `npm publish`.
-#
-# Idempotent: if package.json's version is already on npm, the run exits green ("nothing to publish") instead of
-# failing — so re-runs and dispatch-tests are safe, and a green run still proves OIDC authentication succeeded.
+# The approved stable tag supplies the workflow and the package source.
+# v1.3.1 remains a GitHub/container release only.
 name: publish-npm
 
 on:
   push:
-    tags: ["v*"]
-  workflow_dispatch:
+    tags: ["v*", "!v1.3.1"]
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
-  # Reuse the same native/Windows/Docker checks that protect main. Keep OIDC publication in this
-  # workflow's publish job so the npm Trusted Publishing identity does not move to the reusable CI.
+  admit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      source_sha: ${{ steps.guard.outputs.source_sha }}
+      source_tree: ${{ steps.guard.outputs.source_tree }}
+      tag_object: ${{ steps.guard.outputs.tag_object }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          persist-credentials: false
+          fetch-depth: 0
+      - id: guard
+        name: Verify event, immutable source and reviewed workflow scope
+        run: python3 -I -B control/.github/scripts/verify_npm_release.py admit
+
   verify:
+    needs: admit
     permissions:
       contents: read
     uses: ./.github/workflows/ci.yml
+    with:
+      npm_native_verify: true
 
-  publish:
-    needs: verify
+  pack:
+    needs: [admit, verify]
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      RELEASE_TAG_OBJECT: ${{ needs.admit.outputs.tag_object }}
+      RELEASE_SOURCE_TREE: ${{ needs.admit.outputs.source_tree }}
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      archive_sha: ${{ steps.upload.outputs.artifact-digest }}
+      sha: ${{ steps.receipt.outputs.sha }}
+      sri: ${{ steps.receipt.outputs.sri }}
+      size: ${{ steps.receipt.outputs.size }}
+      tree: ${{ steps.receipt.outputs.tree }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.admit.outputs.source_sha }}
+          path: source
+          persist-credentials: false
+      - name: Verify exact pack source
+        run: python3 -I -B control/.github/scripts/verify_npm_release.py verify-source
       - uses: actions/setup-node@v7
         with:
           node-version: "24.15.0"
           package-manager-cache: false
-      - name: Use an npm CLI with Trusted Publishing support
-        run: npm install --global npm@12.1.0
-      - name: Verify the token-free OIDC environment
+      - name: Use the pinned npm publication toolchain
         shell: bash
         run: |
-          [[ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]] || { echo "GitHub OIDC is unavailable" >&2; exit 1; }
-          [[ -z "${NODE_AUTH_TOKEN:-}" ]] || { echo "refusing token auth in the Trusted Publishing job" >&2; exit 1; }
-      - name: Verify tag matches the package version
-        if: github.event_name == 'push'
-        shell: bash
-        run: |
-          expected="v$(node -p 'require("./package.json").version')"
-          [[ "$GITHUB_REF_NAME" == "$expected" ]] || { echo "npm tag mismatch: $GITHUB_REF_NAME != $expected" >&2; exit 1; }
+          npm install --global --ignore-scripts --no-audit --no-fund npm@12.1.0
+          npm_version="$(npm --version)"
+          [[ "$npm_version" == "12.1.0" ]]
       - run: npm ci
+        working-directory: source
       - name: Audit production dependencies
         run: bash .github/scripts/audit-production.sh
+        working-directory: source
       - run: npm test
+        working-directory: source
       - name: Smoke the packed npm package before upload
+        working-directory: source
         shell: bash
         run: node scripts/npm-package-smoke.mjs --cache "$(npm config get cache)" --pack-destination "$RUNNER_TEMP/hara-verified-package"
-      - name: Publish to npm (idempotent)
-        run: |
-          verified_tarball="$(node scripts/npm-package-smoke.mjs --verify-retained "$RUNNER_TEMP/hara-verified-package")"
-          set +e
-          out=$(npm publish "$verified_tarball" --ignore-scripts --registry https://registry.npmjs.org/ 2>&1); code=$?
-          echo "$out"
-          if [ $code -eq 0 ]; then echo "✓ published"; exit 0; fi
-          if echo "$out" | grep -qiE "cannot publish over|previously published|EPUBLISHCONFLICT|409 Conflict"; then
-            echo "✓ auth OK — this version is already on npm; nothing to publish"; exit 0
-          fi
-          echo "✗ publish failed (auth or other error above)"; exit 1
+      - id: receipt
+        name: Bind the retained tarball to this run and source
+        run: python3 -I -B control/.github/scripts/verify_npm_release.py pack-receipt
+      - id: upload
+        name: Preserve the verified tarball and binding
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: npm-package-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/hara-publish-artifact
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [admit, verify, pack]
+    if: ${{ success() && github.event_name == 'push' && needs.verify.result == 'success' && needs.pack.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: publish-npm-hara
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24.15.0"
+          package-manager-cache: false
+      - name: Publish the exact verified npm tarball
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG_OBJECT: ${{ needs.admit.outputs.tag_object }}
+          RELEASE_SOURCE_TREE: ${{ needs.admit.outputs.source_tree }}
+          VERIFY_RESULT: ${{ needs.verify.result }}
+          PACK_RESULT: ${{ needs.pack.result }}
+          PACK_ARTIFACT_ID: ${{ needs.pack.outputs.artifact_id }}
+          PACK_ARCHIVE_SHA: ${{ needs.pack.outputs.archive_sha }}
+          PACK_SHA: ${{ needs.pack.outputs.sha }}
+          PACK_SRI: ${{ needs.pack.outputs.sri }}
+          PACK_SIZE: ${{ needs.pack.outputs.size }}
+          PACK_TREE: ${{ needs.pack.outputs.tree }}
+        run: python3 -I -B control/.github/scripts/verify_npm_release.py publish

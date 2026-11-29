@@ -7,6 +7,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url))).version;
+const INTEL_BUDGET_RELEASES = ["1.0.1", "1.0.2", "1.2.0", "1.3.0", "1.3.1", "1.3.2"];
 export const INTEL_SLOW_FILES = Object.freeze([
   "config-live.test.mjs", "cron-route-binding.test.mjs", "gateway-runtime-state.test.mjs", "home-workspace-cli.test.mjs",
   "legacy-copy-roundtrip.test.mjs", "legacy-copy-roundtrip-manual-a.test.mjs", "legacy-copy-roundtrip-manual-b.test.mjs",
@@ -51,8 +52,18 @@ export const NATIVE_CONTENTION_FILES = Object.freeze([
   "workspace-governance-c-lite-native-write.test.mjs",
   "workspace-local-channels-native.test.mjs",
 ]);
+const NPM_INTEL_CONTENTION_FILES = Object.freeze([
+  "agent-boundaries-c13-joint.test.mjs",
+  "dev-keychain-k1-native.test.mjs",
+  "workspace-codex-session-fencing-busy.test.mjs",
+  "workspace-codex-session-fencing.test.mjs",
+  "workspace-codex-session-recovery.test.mjs",
+  "workspace-codex-warm-launcher-warm.test.mjs",
+  "workspace-codex-warm-launcher.test.mjs",
+]);
+
 export function usesIntelBudget({ platform = process.platform, arch = process.arch, env = process.env, release = version } = {}) {
-  return ["1.0.1", "1.0.2", "1.2.0", "1.3.0", "1.3.1"].includes(release) && platform === "darwin" && arch === "x64"
+  return INTEL_BUDGET_RELEASES.includes(release) && platform === "darwin" && arch === "x64"
     && env.GITHUB_ACTIONS === "true" && env.HARA_INTEL_TEST_BUDGET === release;
 }
 export function intelCaseTimeout(normal, intel, options) { return usesIntelBudget(options) ? intel : normal; }
@@ -66,36 +77,62 @@ export function intelTestBatches(files) {
     { timeout: 120000, concurrency: 1, files: files.filter(file => NATIVE_CONTENTION_FILES.includes(file)), slow: false, isolated: true },
   ];
 }
+export function npmIntelTestBatches(files) {
+  const [slow, ordinary, isolated] = intelTestBatches(files);
+  for (const file of NPM_INTEL_CONTENTION_FILES) {
+    assert(ordinary.files.includes(file), `required npm Intel ordinary test missing: ${file}`);
+  }
+  const exclusive = ordinary.files.filter(file => NPM_INTEL_CONTENTION_FILES.includes(file));
+  return [slow, { ...ordinary, files: exclusive, concurrency: 1, isolated: true },
+    { ...ordinary, files: ordinary.files.filter(file => !NPM_INTEL_CONTENTION_FILES.includes(file)), concurrency: 2 },
+    isolated];
+}
+
 export function intelTestGroups(batch) {
   if (batch.slow)
     return ["workspace-production-entry.test.mjs", ...batch.files.filter(file => file !== "workspace-production-entry.test.mjs")].map(file => [file]);
   return batch.isolated ? batch.files.map(file => [file]) : [batch.files];
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  assert(["1.0.1", "1.0.2", "1.2.0", "1.3.0", "1.3.1"].includes(version), "temporary Intel budget needs an explicitly reviewed release");
-  assert(process.platform === "darwin" && process.arch === "x64" && process.env.GITHUB_ACTIONS === "true", "Intel CI only");
-  const run = (args, env = process.env) => {
-    const result = spawnSync(process.execPath, args, { env, stdio: "inherit" });
-    if (result.error) throw result.error;
-    if (result.status !== 0) process.exit(result.status ?? 1);
-  };
-  // Same build, feedback evaluation, isolation and assertions as npm test. Heavy durable migration
-  // fixtures must not contend with each other on Intel's virtual disk. Keep ordinary concurrency4.
-  run(["node_modules/typescript/bin/tsc"]);
-  run(["scripts/normalize-dist-modes.mjs"]); run(["scripts/check-local-bin-link.mjs"]);
-  run(["scripts/evaluate-feedback-traces.mjs"]);
-  const files = readdirSync("test").filter(file => file.endsWith(".test.mjs")).sort();
-  for (const batch of intelTestBatches(files)) {
-    console.log(`Intel ${version} test batch: ${batch.files.length} files, ${batch.timeout}ms, concurrency${batch.concurrency}; no skips`);
-    const env = { ...process.env }; delete env.HARA_INTEL_TEST_BUDGET;
-    if (batch.slow) env.HARA_INTEL_TEST_BUDGET = version;
-    const groups = intelTestGroups(batch);
-    for (const group of groups) {
-      const started = Date.now();
-      console.log(`Intel test start: ${group.length === 1 ? group[0] : `${group.length} ordinary files`}`);
-      run(["--import", "./test/setup-isolated-home.mjs", "--test", `--test-concurrency=${batch.concurrency}`,
-        `--test-timeout=${batch.timeout}`, ...group.map(file => `test/${file}`)], env);
-      console.log(`Intel test completed: ${group.length === 1 ? group[0] : `${group.length} ordinary files`}; ${Date.now() - started}ms`);
+export function runIntelTestBatches(batches, { npmVerify, run, env = process.env, log = console.log, now = Date.now }) {
+  let failed = false;
+  if (npmVerify) log(`npm Intel file inventory: ${JSON.stringify(batches.flatMap(batch => batch.files))}`);
+  for (const batch of batches) {
+    log(`Intel ${version} test batch: ${batch.files.length} files, ${batch.timeout}ms, concurrency${batch.concurrency}; no skips`);
+    const testEnv = { ...env };
+    delete testEnv.HARA_INTEL_TEST_BUDGET;
+    if (batch.slow) testEnv.HARA_INTEL_TEST_BUDGET = version;
+    for (const group of intelTestGroups(batch)) {
+      const started = now(), label = group.length === 1 ? group[0] : `${group.length} ordinary files`;
+      log(`Intel test start: ${label}`);
+      const code = run(["--import", "./test/setup-isolated-home.mjs", "--test", `--test-concurrency=${batch.concurrency}`,
+        `--test-timeout=${batch.timeout}`, ...group.map(file => `test/${file}`)], testEnv);
+      if (code !== 0 && !npmVerify) return code ?? 1;
+      if (code !== 0) failed = true;
+      log(npmVerify ? `Intel test completed: ${label}; ${now() - started}ms; exit ${code ?? 1}`
+        : `Intel test completed: ${label}; ${now() - started}ms`);
     }
   }
+  return failed ? 1 : 0;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  assert(INTEL_BUDGET_RELEASES.includes(version), "temporary Intel budget needs an explicitly reviewed release");
+  assert(process.platform === "darwin" && process.arch === "x64" && process.env.GITHUB_ACTIONS === "true", "Intel CI only");
+  const args = process.argv.slice(2);
+  assert(args.length === 0 || (args.length === 1 && args[0] === "--npm-intel-verify"), "unsupported Intel test mode");
+  const npmVerify = args[0] === "--npm-intel-verify";
+  const run = (args, env, keepGoing = false) => {
+    const result = spawnSync(process.execPath, args, { env, stdio: "inherit" });
+    if (result.error && !keepGoing) throw result.error;
+    return result.status ?? 1;
+  };
+  const preflight = args => { const code = run(args, process.env); if (code !== 0) process.exit(code); };
+  // Same build, feedback evaluation, isolation and assertions as npm test. Heavy durable migration
+  // fixtures must not contend with each other on Intel's virtual disk. Keep ordinary concurrency4.
+  preflight(["node_modules/typescript/bin/tsc"]);
+  preflight(["scripts/normalize-dist-modes.mjs"]); preflight(["scripts/check-local-bin-link.mjs"]);
+  preflight(["scripts/evaluate-feedback-traces.mjs"]);
+  const files = readdirSync("test").filter(file => file.endsWith(".test.mjs")).sort();
+  const batches = npmVerify ? npmIntelTestBatches(files) : intelTestBatches(files);
+  process.exitCode = runIntelTestBatches(batches, { npmVerify, run: (args, env) => run(args, env, npmVerify) });
 }
