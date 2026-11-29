@@ -14,16 +14,20 @@ const COORDINATED_MEMORY_SOURCES = /^\s*(?:(?:and|or|nor)(?:\s+the)?\b|或|和|�
 const REPLACEMENT_BREAK = /[.;!?。；！？\r\n]|\b(?:and|but)\s+(?:then\s+)?(?=(?:instead|only|just|use|search|check|consult)\b)/iu;
 const ENGLISH_MEMORY_ACTION = /^(?:(?:actually|please|instead|just|only)(?:\s*,\s*|\s+)|no,\s*)*(?:use|search|read|check|consult|look (?:in|through))(?:\s+(?:only|the))*$/iu;
 const INSTEAD_OF_FOLDER = /^instead(?:\s+of\s+(?:reading\s+)?(?:it|(?:that|this|the)\s+(?:folder|directory|path)))?$/iu;
+const ALL_REQUESTED_TOPICS = /^for\s+(?:both(?:\s+(?:of\s+)?(?:the\s+|those\s+|these\s+)?(?:topics|items|questions))?|all\s+(?:(?:the|those|these)\s+)?(?:topics|items|questions))(?:\s+(instead))?$/iu;
 const CHINESE_MEMORY_SWITCH = /^(?:(?:其實|其实|還是|还是|那就|這次|这次|請|请)\s*[，,]?\s*)*(?:只)?(?:改(?:用|查|看|讀|读)|換成|换成|只用|只查)$/u;
+const CHINESE_SWITCH_SCOPE = /^(?:(?:查|搜尋|搜索|找|回答|處理|处理)(?:(?:這|这|那)?[兩两][項项]|(?:這|这|那)[些幾几](?:主題|主题|項目|项目)|全部))?(?:就好|即可|就行)?$/u;
 
 function replacesFolderWithMemory(clause: string): boolean {
   const [source] = clause.matchAll(OTHER_MEMORY_SOURCE);
   if (!source) return false;
   const before = clause.slice(0, source.index).trim();
   const after = clause.slice(source.index + source[0].length).trim();
-  if (CHINESE_MEMORY_SWITCH.test(before)) return /^(?:就好|即可|就行)?$/u.test(after);
-  return ENGLISH_MEMORY_ACTION.test(before)
-    && (INSTEAD_OF_FOLDER.test(after) || (!after && /\b(?:instead|just|only)\b/iu.test(before)));
+  if (CHINESE_MEMORY_SWITCH.test(before)) return CHINESE_SWITCH_SCOPE.test(after);
+  if (!ENGLISH_MEMORY_ACTION.test(before)) return false;
+  if (INSTEAD_OF_FOLDER.test(after)) return true;
+  const allTopics = after.match(ALL_REQUESTED_TOPICS);
+  return Boolean(allTopics?.[1] || ((!after || allTopics) && /\b(?:instead|just|only)\b/iu.test(before)));
 }
 
 function outsideFolder(message: string, roots: readonly string[]) {

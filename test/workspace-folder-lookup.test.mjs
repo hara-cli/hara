@@ -50,6 +50,9 @@ test("folder read requests and memory query attribution are independent", () => 
     "Read SEO in /fixture/External/project and then consult Workspace memory for SEO.",
     "Read SEO in /fixture/External/project. Use Workspace memory instead of private notes.",
     "Read SEO in /fixture/External/project. Separately, use Workspace memory instead.",
+    "Read SEO and ASO in /fixture/External/project. Use Workspace memory for both topics instead of private notes.",
+    "Read SEO and ASO in /fixture/External/project. Use only Workspace memory for the ASO revision.",
+    "請讀取 /fixture/External/project 裡面的 SEO 和 ASO 資料。另外用工作區記憶查這兩項。",
   ]) {
     const request = workspaceFolderReadRequest(message, roots);
     assert.ok(request);
@@ -130,6 +133,10 @@ for (const [label, message, queries, origin, firstRoundNotice] of [
   ["a switch to Workspace memory instead of the folder", "Read the SEO and ASO notes in /fixture/External/project. Actually, only use Workspace memory instead.",
     ["SEO", "ASO"], undefined, { locale: "en", present: false }],
   ["a Traditional Chinese switch to Workspace memory", "請讀取 /fixture/External/project 裡面的 SEO 和 ASO 資料。改用工作區記憶就好。",
+    ["SEO", "ASO"], undefined, { locale: "zh-Hant", present: false }],
+  ["an English switch of both topics to Workspace memory", "Read the SEO and ASO notes in /fixture/External/project. Actually, use only Workspace memory for both topics instead.",
+    ["SEO", "ASO"], undefined, { locale: "en", present: false }],
+  ["a Traditional Chinese switch of both topics to Workspace memory", "請讀取 /fixture/External/project 裡面的 SEO 和 ASO 資料。改用工作區記憶查這兩項就好。",
     ["SEO", "ASO"], undefined, { locale: "zh-Hant", present: false }],
   ["a separate source in the same sentence", "Read the SEO and ASO notes in /fixture/External/project and independently search Workspace memory for SEO and ASO.",
     ["SEO", "ASO"]],
