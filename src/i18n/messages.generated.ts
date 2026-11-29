@@ -359,6 +359,12 @@ export const CORE_MESSAGES: Record<string, Record<string, readonly unknown[]>> =
         "Two lookups did not identify the target. Which colleague or item do you mean? Please provide its name, former name or location."
       ]
     ],
+    "core.workspace.folder_read_unavailable": [
+      [
+        "text",
+        "I don’t have permission to read that folder. Share the relevant material here, or use a colleague you’ve already authorized to read that folder."
+      ]
+    ],
     "core.question.lookup_ambiguous": [
       [
         "text",
@@ -1423,6 +1429,12 @@ export const CORE_MESSAGES: Record<string, Record<string, readonly unknown[]>> =
         "两次查找仍未确认目标。你指的是哪位同事或哪项内容？请补充名字、原名或位置。"
       ]
     ],
+    "core.workspace.folder_read_unavailable": [
+      [
+        "text",
+        "我没有这个文件夹的读取权限。请在对话中分享相关资料，或改用你已授权访问该文件夹的同事。"
+      ]
+    ],
     "core.question.lookup_ambiguous": [
       [
         "text",
@@ -2164,6 +2176,12 @@ export const CORE_MESSAGES: Record<string, Record<string, readonly unknown[]>> =
         "text",
         "在 Windows 上，請使用 Hara Desktop 安全儲存工作區模型金鑰。"
       ]
+    ],
+    "core.workspace.folder_read_unavailable": [
+      [
+        "text",
+        "我沒有這個資料夾的讀取權限。請在對話中分享相關資料，或改用你已授權存取該資料夾的同事。"
+      ]
     ]
   }
 };
@@ -2229,6 +2247,7 @@ export const CORE_MESSAGE_PARAMS = {
   "core.name.workspace": [],
   "core.name.orchestrator": [],
   "core.question.lookup_missing": [],
+  "core.workspace.folder_read_unavailable": [],
   "core.question.lookup_ambiguous": [],
   "core.question.tool_problem": [],
   "core.question.budget_warning": [],

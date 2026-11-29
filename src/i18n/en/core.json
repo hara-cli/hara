@@ -52,6 +52,7 @@
   "core.name.workspace": "My workspace",
   "core.name.orchestrator": "Root orchestrator",
   "core.question.lookup_missing": "Two lookups did not identify the target. Which colleague or item do you mean? Please provide its name, former name or location.",
+  "core.workspace.folder_read_unavailable": "I don’t have permission to read that folder. Share the relevant material here, or use a colleague you’ve already authorized to read that folder.",
   "core.question.lookup_ambiguous": "Several evidenced matches remain. Which one do you mean?",
   "core.question.tool_problem": "This step failed twice. Progress is saved. What should be corrected or clarified before continuing?",
   "core.question.budget_warning": "This task is near its budget limit. Continue from the saved point within the original remaining allowance? Your answer will not reset the budget.",
