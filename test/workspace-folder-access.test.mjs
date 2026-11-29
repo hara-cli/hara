@@ -10,7 +10,7 @@ import { startLocalWorkspaceServe } from "../dist/serve/local-workspace.js";
 import { MemoryCredentialVault } from "../dist/workspace/credential-vault.js";
 
 const mac = { skip: process.platform !== "darwin" };
-const cap = "workspace.folder-access.read.v1";
+const cap = "workspace.folder-access.read.v1", liveCap = "workspace.live-trace.v1";
 const usage = { input: 14, output: 4 };
 const tool = (name, input) => ({ text: "", stop: "tool_use", usage, toolUses: [{ id: randomUUID(), name, input }] });
 const done = { text: "Used only material that was available.", stop: "end", usage, toolUses: [] };
@@ -58,7 +58,12 @@ async function fixture(t) {
     sockets.push(socket);
     await once(socket, "open");
     let counter = 0;
-    return (method, params = {}) => new Promise((resolve, reject) => {
+    const traces = [];
+    socket.on("message", raw => {
+      const value = JSON.parse(raw);
+      if (value.method === "workspace.live-trace") traces.push(value.params);
+    });
+    const request = (method, params = {}) => new Promise((resolve, reject) => {
       const id = ++counter;
       const received = raw => {
         const value = JSON.parse(raw);
@@ -70,9 +75,10 @@ async function fixture(t) {
       socket.on("message", received);
       socket.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
     });
+    return Object.assign(request, { traces });
   }
   const rpc = await connect();
-  const init = await rpc("initialize", { token: handle.token, clientCapabilities: [cap] });
+  const init = await rpc("initialize", { token: handle.token, clientCapabilities: [cap, liveCap] });
   assert(init.capabilities.includes(cap));
   const workspace = await rpc("workspace.create", { label: "Local", expectedRevision: init.workspace.revision });
   const scope = { workspaceId: workspace.workspaceId, expectedGeneration: workspace.resourceGeneration };
@@ -109,12 +115,19 @@ test("only the originating view can approve; a new folder requires fresh review 
   assert.equal(card.path, a.first);
   assert.deepEqual(card.choices, ["allow_task", "allow_kept", "change_folder", "decline"]);
   assert.equal(a.observed.length, 1);
+  const waiting = await until(() => a.rpc.traces.find(frame => frame.waitingFor === "folder_access"));
+  assert.equal(waiting.report.runId, a.run.runId);
+  assert.equal(waiting.phase, "waiting");
+  assert.equal(waiting.steps, 1);
+  assert.equal(JSON.stringify(waiting).includes(a.first), false);
   await assert.rejects(a.rpc("workspace.session.send", { ...a.view, requestId: randomUUID(), message: "可以" }), /still running/);
   await assert.rejects(a.respond(card.id, "allow_task", { path: a.second }), /unsupported/);
   const foreign = await a.connect();
-  await foreign("initialize", { token: a.handle.token, clientCapabilities: [cap] });
+  await foreign("initialize", { token: a.handle.token, clientCapabilities: [cap, liveCap] });
   await a.select(foreign, a.agent.agentId);
-  assert.equal((await a.get(foreign, a.agent.agentId)).conversation.folderAccessRequest, undefined);
+  const foreignSnapshot = (await a.get(foreign, a.agent.agentId)).conversation;
+  assert.equal(foreignSnapshot.folderAccessRequest, undefined);
+  assert.equal(foreignSnapshot.liveTrace, undefined);
   await assert.rejects(a.respond(card.id, "allow_kept", {}, foreign), /another view/);
   assert.deepEqual((await a.list()).grants, []);
   assert.deepEqual(await a.respond(card.id, "change_folder", { path: a.second }), { state: "review" });
@@ -126,6 +139,11 @@ test("only the originating view can approve; a new folder requires fresh review 
   await assert.rejects(a.respond(card.id, "allow_task"), /changed/);
   assert.deepEqual(await a.respond(replacement.id, "allow_task"), { state: "granted" });
   await a.settle();
+  const terminal = await until(() => a.rpc.traces.find(frame => frame.phase === "settled"));
+  assert.equal(terminal.report.runId, a.run.runId);
+  assert.equal(terminal.steps, 2);
+  assert.equal(JSON.stringify(terminal).includes("Private synthetic second file"), false);
+  assert.deepEqual(foreign.traces, []);
   assert(a.observed.some(row => JSON.stringify(row.history).includes("Private synthetic second file")));
   assert(a.observed.every(row => !JSON.stringify(row.history).includes("Private synthetic first file")));
   assert.deepEqual((await a.list()).grants, []);

@@ -1,3 +1,4 @@
+import { runtimeToolTargetLabel } from "../workspace/runtime-tool-label.js";
 import { WorkspaceContextCompactions, compactionSourceKey, contextSummaryPrompt } from "../workspace/context-compaction.js";
 import { workspaceCompactionSource, workspaceNativeSessionBoundary } from "../workspace/execution.js";
 import { withWorkspaceModelProxy } from "../network/model-fetch.js";
@@ -152,7 +153,11 @@ export async function runFullProtectedPi(history: NeutralMsg[], options: RunOpts
             }
             if (frame.type === "tool_execution_start" && typeof frame.toolCallId === "string" && typeof frame.toolName === "string") {
               if (tools.size >= 256) throw new Error("Pi native event limit exceeded");
-              const stop = safe(() => stages?.beginEvent("tool_call", { toolName: frame.toolName, source: "native_event" }));
+              const labelTool = frame.toolName === "read" ? "workspace_read"
+                : ["write", "edit"].includes(frame.toolName) ? "workspace_write" : frame.toolName;
+              const targetLabel = runtimeToolTargetLabel(labelTool, frame.args);
+              const stop = safe(() => stages?.beginEvent("tool_call", { toolName: frame.toolName, source: "native_event",
+                ...(targetLabel ? { targetLabel } : {}) }));
               tools.set(frame.toolCallId, failed => { stop?.(failed ? "error" : "completed", failed ? "runtime_failed" : undefined); });
               policy!.observeNativeEvent({ type: frame.toolName === "bash" ? "command" : (PI_NATIVE_TOOL_NAMES as readonly string[]).includes(frame.toolName) ? "file" : "tool", status: "started", id: frame.toolCallId,
                 path: typeof frame.args?.path === "string" ? frame.args.path : undefined, operation: frame.toolName,

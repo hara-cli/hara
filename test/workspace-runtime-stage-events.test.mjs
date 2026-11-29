@@ -249,3 +249,50 @@ test("attempt provenance survives snapshots while legacy records remain unknown 
     assert.throws(() => parseRuntimeStageReport({ ...value.snapshot(), provenance: bad }), /Invalid Runtime stage/);
   }
 });
+
+test("live trace measures 30s model, 60s read and 300s command quiet time without acting on it", () => {
+  const { value, advance } = recorder();
+  const model = value.beginEvent("model_roundtrip");
+  advance(29_999);
+  assert.equal(value.live(null).active[0].quiet, false);
+  advance(1);
+  assert.equal(value.live(null).active[0].quiet, true);
+  value.noteModelActivity();
+  assert.equal(value.live(null).active[0].quiet, false);
+  model();
+  const stopRead = value.beginEvent("tool_call", { call: 1, toolName: "workspace_read", targetLabel: "README.md" });
+  const stopCommand = value.beginEvent("tool_call", { call: 2, toolName: "bash" });
+  advance(60_000);
+  let trace = value.live(null);
+  assert.equal(trace.steps, 2);
+  assert.deepEqual(trace.active.map(row => [row.call, row.quietAfterMs, row.quiet]), [[1, 60_000, true], [2, 300_000, false]]);
+  assert.equal(trace.active[0].targetLabel, "README.md");
+  assert.equal(value.live("folder_access").phase, "waiting");
+  advance(400_000);
+  assert(value.live("folder_access").active.every(row => !row.quiet));
+  assert(value.live(null).active.every(row => !row.quiet));
+  advance(300_000);
+  trace = value.live(null);
+  assert(trace.active.every(row => row.quiet));
+  assert.equal(trace.report.state, "running");
+  stopRead("error", "runtime_permission_denied"); stopCommand();
+  value.finish("completed");
+  assert.deepEqual(value.live(null).active, []);
+  assert.equal(value.live(null).phase, "settled");
+  assert.equal(value.snapshot().events.find(row => row.errorKind)?.errorKind, "runtime_permission_denied");
+});
+
+test("buffered engines do not project synthetic steps while running and return recorded stages at settlement", () => {
+  const { value, advance } = recorder(identity(), { ...runtime(), id: "opencode" });
+  const stop = value.beginEvent("tool_call", { toolName: "workspace_read" });
+  advance(100);
+  assert.deepEqual(value.live(null).report.events, []);
+  assert.equal(value.live(null).steps, 0);
+  assert.equal(value.live(null).delivery, "buffered");
+  stop();
+  value.finish("completed");
+  const done = value.live(null);
+  assert.equal(done.steps, 1);
+  assert.equal(done.report.events.length, 3);
+  assert.equal(done.phase, "settled");
+});

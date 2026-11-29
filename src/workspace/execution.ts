@@ -274,7 +274,9 @@ export function createWorkspaceRunPermit(input: {
           // Drop redundant payload-free watchdog ticks. Every delivered tick still runs the
           // original fresh check; no cached allow is reused for text, tools or side effects.
           if (now - lastActivityAt < 50) return;
-          lastActivityAt = now; forwardActivity();
+          lastActivityAt = now;
+          try { state.runtimeStages?.noteModelActivity(); } catch { /* Observation only. */ }
+          forwardActivity();
         }, onRetry: forward((event: ProviderRetryEvent) => {
           state.audit.retry(auditIndex, event);
           runtimeStageObserve(state, () => state.runtimeStages?.markRetry(event.kind === "rate_limit" ? "runtime_rate_limit" : event.kind === "timeout" ? "timeout" : "runtime_network"));
@@ -520,7 +522,10 @@ export function executeWorkspaceTool<T>(permit: WorkspaceRunPermit, name: string
     publishUsage(state, { toolCalls: 1 });
     const auditIndex = state.audit.start("tool", state.usage.toolCalls, name), callStarted = performance.now();
     const targetLabel = runtimeToolTargetLabel(name, toolInput);
-    const endStage = runtimeStageObserve(state, () => state.runtimeStages?.beginEvent("tool_call", { call: state.usage.toolCalls, toolName: name, ...(targetLabel ? { targetLabel } : {}) }));
+    const observedTool = state.options?.extraTools?.find(tool => tool.name === name);
+    const endStage = runtimeStageObserve(state, () => state.runtimeStages?.beginEvent("tool_call", {
+      call: state.usage.toolCalls, toolName: name, ...(targetLabel ? { targetLabel } : {}), ...(observedTool?.kind === "exec" ? { command: true } : {}),
+    }));
     let outcome: "completed" | "error" | "cancelled" = "error", errorKind: WorkspaceExecutionError = "thrown";
     let failureError: unknown;
     try {
@@ -536,9 +541,9 @@ export function executeWorkspaceTool<T>(permit: WorkspaceRunPermit, name: string
       state.interaction?.observe(name, undefined, true); throw error;
     } finally {
       if (state.signal.aborted) { outcome = "cancelled"; errorKind = "cancelled"; }
-      runtimeStageObserve(state, () => endStage?.(outcome, outcome === "error" ? "runtime_failed" : undefined));
-      const toolFailure = outcome === "error" ? describeWorkspaceToolFailure(
-        state.options?.extraTools?.find(tool => tool.name === name), targetLabel, failureError) : undefined;
+      const toolFailure = outcome === "error" ? describeWorkspaceToolFailure(observedTool, targetLabel, failureError) : undefined;
+      runtimeStageObserve(state, () => endStage?.(outcome, outcome === "error"
+        ? toolFailure?.cause === "permission" ? "runtime_permission_denied" : "runtime_failed" : undefined));
       state.audit.finish(auditIndex, performance.now() - callStarted, outcome, errorKind, null, toolFailure);
     }
   });

@@ -61,6 +61,21 @@ export interface RuntimeStageEvent {
   source: RuntimeStageSource;
   errorKind: RuntimeStageErrorKind | null;
 }
+export type RuntimeStageWaitingFor = "question" | "folder_access" | "permission" | null;
+type ActiveStage = { event: RuntimeStageEvent; lastActivityMs: number; quietAfterMs: number | null };
+export interface WorkspaceLiveTrace {
+  report: RuntimeStageReport;
+  delivery: "live" | "buffered";
+  elapsedMs: number;
+  waitingFor: RuntimeStageWaitingFor;
+  phase: "queued" | "starting" | "thinking" | "tool" | "writing" | "waiting" | "settled" | "working";
+  steps: number;
+  active: { seq: number; call: number | null; kind: RuntimeStageKind; toolName: string | null; targetLabel?: string;
+    startedMs: number; lastActivityMs: number; quietAfterMs: number | null; quiet: boolean }[];
+}
+export const WORKSPACE_LIVE_TRACE_CAPABILITY = "workspace.live-trace.v1";
+const BUFFERED_RUNTIMES = new Set<AgentRuntimeId>(["opencode", "copilot", "cursor", "grok"]);
+const COMMAND_TOOLS = new Set(["bash", "shell", "exec", "powershell", "run_command"]);
 export interface RuntimeStageProvenance { startedAt: string; coreInstanceId: string }
 const validProvenance = (value: unknown): value is RuntimeStageProvenance => plain(value)
   && exact(value, ["startedAt", "coreInstanceId"]) && typeof value.startedAt === "string"
@@ -191,6 +206,9 @@ export class RuntimeStageRecorder {
   private lastOffset = 0;
   private nextSeq = 1;
   private closed = false;
+  private readonly active = new Map<number, ActiveStage>();
+  private steps = 0;
+  private waitingFor: RuntimeStageWaitingFor = null;
   private readonly firstMarks = new Set<"first_token" | "first_output">();
   constructor(identity: RuntimeStageIdentity, runtime: RuntimeStageRuntime, private readonly options: { now?: () => number; provenance?: RuntimeStageProvenance } = {}) {
     if (!plain(identity) || !exact(identity as unknown as Record<string, unknown>, identityKeys) || !validIdentity(identity as unknown as Record<string, unknown>)) invalid();
@@ -207,12 +225,14 @@ export class RuntimeStageRecorder {
     if (Number.isFinite(now)) this.lastOffset = Math.min(MAX_RUNTIME_STAGE_DURATION_MS, Math.max(this.lastOffset, Math.floor(now - this.began)));
     return this.lastOffset;
   }
-  private append(event: Omit<RuntimeStageEvent, "seq">, terminal = false): void {
+  private append(event: Omit<RuntimeStageEvent, "seq">, terminal = false): RuntimeStageEvent | undefined {
     const seq = Math.min(MAX_COUNTER, this.nextSeq++);
     if (!terminal && this.report.events.length >= MAX_RUNTIME_STAGE_EVENTS - 1) {
       this.report.droppedEvents = Math.min(MAX_COUNTER, this.report.droppedEvents + 1); return;
     }
-    this.report.events.push({ seq, ...event });
+    const row = { seq, ...event };
+    this.report.events.push(row);
+    return row;
   }
   setRuntime(input: Partial<RuntimeStageRuntime>): void {
     if (this.closed) return;
@@ -228,31 +248,71 @@ export class RuntimeStageRecorder {
   markRetry(error: RuntimeStageErrorKind): void {
     if (this.closed) return;
     if (!errorKind(error)) return invalid();
+    this.noteModelActivity();
     this.append({ kind: "retry", phase: "mark", offsetMs: this.offset(), durationMs: null, call: null, toolName: null, outcome: null, source: "host", errorKind: error });
   }
-  beginEvent(kind: SpanKind, input: { call?: number; toolName?: string; source?: RuntimeStageSource; targetLabel?: string } = {}):
+  beginEvent(kind: SpanKind, input: { call?: number; toolName?: string; source?: RuntimeStageSource; targetLabel?: string; command?: boolean } = {}):
     (outcome?: RuntimeStageOutcome, error?: RuntimeStageErrorKind | null) => void {
     if (this.closed) return () => {};
-    if (!spanKinds.includes(kind) || !plain(input) || Object.keys(input).some(key => !["call", "toolName", "source", "targetLabel"].includes(key))
+    if (!spanKinds.includes(kind) || !plain(input) || Object.keys(input).some(key => !["call", "toolName", "source", "targetLabel", "command"].includes(key))
       || input.call !== undefined && (!integer(input.call) || input.call === 0)
       || input.toolName !== undefined && !toolName(input.toolName)
       || input.source !== undefined && !source(input.source)
       || input.targetLabel !== undefined && (kind !== "tool_call" || !isSafeRuntimeTargetLabel(input.targetLabel))
+      || input.command !== undefined && (typeof input.command !== "boolean" || kind !== "tool_call")
       || kind === "queued" && (input.call !== undefined || input.toolName !== undefined || input.source !== undefined && input.source !== "host")) return invalid();
     const started = this.offset(), call = input.call ?? null, name = input.toolName ?? null, origin = input.source ?? "host";
     const target = input.targetLabel === undefined ? {} : { targetLabel: input.targetLabel };
-    this.append({ kind, phase: "start", offsetMs: started, durationMs: null, call, toolName: name, ...target,
+    const event = this.append({ kind, phase: "start", offsetMs: started, durationMs: null, call, toolName: name, ...target,
       outcome: null, source: origin, errorKind: null });
+    if (kind === "tool_call") this.steps = Math.min(MAX_COUNTER, this.steps + 1);
+    if (event) {
+      const quietAfterMs = kind === "model_roundtrip" ? 30_000
+        : kind === "tool_call" ? input.command || COMMAND_TOOLS.has(name ?? "") ? 300_000 : 60_000 : null;
+      this.active.set(event.seq, { event, lastActivityMs: started, quietAfterMs });
+    }
     let ended = false;
     return (outcome = "completed", error = null): void => {
       if (ended || this.closed) return;
       if (!outcomes.includes(outcome)) return invalid();
       ended = true;
       const offsetMs = this.offset();
+      if (event) this.active.delete(event.seq);
       this.append({ kind, phase: "end", offsetMs, durationMs: offsetMs - started, call, toolName: name, ...target,
         outcome, source: origin, errorKind: error === null ? null : errorKind(error) ? error : "runtime_failed" });
     };
   }
+  noteModelActivity(): void {
+    if (this.closed) return;
+    const offset = this.offset();
+    for (const span of this.active.values()) if (span.event.kind === "model_roundtrip") span.lastActivityMs = offset;
+  }
+  live(waitingFor: RuntimeStageWaitingFor): WorkspaceLiveTrace {
+    const elapsedMs = this.report.durationMs ?? this.offset(), delivery = BUFFERED_RUNTIMES.has(this.report.runtime.id) ? "buffered" : "live";
+    if (this.waitingFor && !waitingFor) for (const span of this.active.values()) span.lastActivityMs = elapsedMs;
+    this.waitingFor = waitingFor;
+    const active = delivery === "buffered" ? [] : [...this.active.values()].map(({ event, lastActivityMs, quietAfterMs }) => ({
+      seq: event.seq, kind: event.kind, toolName: event.toolName, call: event.call, ...(event.targetLabel ? { targetLabel: event.targetLabel } : {}),
+      startedMs: event.offsetMs, lastActivityMs, quietAfterMs,
+      quiet: !waitingFor && quietAfterMs !== null && elapsedMs - lastActivityMs >= quietAfterMs,
+    }));
+    let phase: WorkspaceLiveTrace["phase"] = "working";
+    if (this.closed) phase = "settled";
+    else if (waitingFor) phase = "waiting";
+    else if (active.some(row => row.kind === "tool_call")) phase = "tool";
+    else if (active.some(row => row.kind === "spawn" || row.kind === "cold_start")) phase = "starting";
+    else if (active.some(row => row.kind === "queued")) phase = "queued";
+    else if (delivery === "live") {
+      const model = active.filter(row => row.kind === "model_roundtrip").at(-1);
+      const output = this.report.events.find(row => row.kind === "first_output");
+      if (output && (model ? output.seq > model.seq : this.report.events.at(-1)?.seq === output.seq)) phase = "writing";
+      else if (model) phase = "thinking";
+    }
+    const report = this.snapshot();
+    if (delivery === "buffered" && !this.closed) report.events = [];
+    return { report, delivery, elapsedMs, waitingFor, phase, steps: delivery === "buffered" && !this.closed ? 0 : this.steps, active };
+  }
+
   mark(kind: "first_token" | "first_output", origin: RuntimeStageSource = "provider_stream"): void {
     if (this.closed) return;
     if (!["first_token", "first_output"].includes(kind) || !source(origin) || kind === "first_token" && origin === "host") return invalid();
@@ -265,6 +325,7 @@ export class RuntimeStageRecorder {
     if (this.closed) return;
     if (!states.includes(state) || state === ("running" as string)) return invalid();
     this.closed = true;
+    this.active.clear();
     this.report.state = state;
     this.report.errorKind = error === null ? null : errorKind(error) ? error : "runtime_failed";
     if (state === "incomplete") return;

@@ -111,7 +111,7 @@ import { WorkspaceLegacyBusiness } from "./legacy-business.js";
 import { WorkspaceLegacyResources } from "./legacy-resources.js";
 import { WorkspaceRuntimeUsageCache, planColleagueUsageDispatch, type WorkspaceUsageAccount, type WorkspaceUsageCollector } from "./runtime-account-usage.js";
 import { executeLegacyPrint } from "./legacy-print.js";
-import { RuntimeStageRecorder, WorkspaceRuntimeStageStore, projectRuntimeStageReports,
+import { RuntimeStageRecorder, WorkspaceRuntimeStageStore, projectRuntimeStageReports, type WorkspaceLiveTrace,
   MAX_RUNTIME_STAGE_REPORTS, type RuntimeStageReport } from "./runtime-stage-events.js";
 import { runtimeStageErrorKind } from "../agent-runtime/stage-observer.js";
 import { RECENT_CONVERSATION, recentConversation, WorkspaceContextCompactions } from "./context-compaction.js";
@@ -189,6 +189,8 @@ interface LocalJob {
   startContext?: ReturnType<typeof prepareWorkspaceStartContext>;
   channelId?: string;
   folderAccess?: WorkspaceFolderAccess;
+  liveTraceTimer?: ReturnType<typeof setInterval>;
+  liveTraceKey?: string;
   folderUserMessage?: { id: string; text: string };
 }
 export type LocalWorkspaceProviderFactory = (connection: ScopedConnection, binding: ScopedRunConnection,
@@ -211,6 +213,7 @@ export class LocalWorkspaceHost {
   private readonly extensionProposals = new Map<string, { clientId: string; workspaceId: string; generation: string; epoch: number; revision: number; expiresAt: number; change: ExtensionChange; catalogLock: string }>();
   private readonly extensionClients = new Set<string>();
   private readonly folderAccessClients = new Set<string>();
+  private readonly liveTraceClients = new Set<string>();
   private readonly previewClients = new Set<string>();
   private readonly ownerReviewClients = new Set<string>();
   private readonly mcpOwnerReview: WorkspaceMcpOwnerReview;
@@ -272,6 +275,7 @@ export class LocalWorkspaceHost {
     /** Test/dev only: shorten agent_create confirmation card lifetime without changing run budget. */
     approvalTimeoutMs?: number;
     onChange?: (event: { workspaceId: string; agentId?: string }) => void;
+    onLiveTrace?: (clientId: string, frame: WorkspaceLiveTrace) => boolean;
     onAssistantPreview?: (clientId: string, frame: WorkspaceAssistantPreview) => boolean;
     /** Trusted native/owner composition only; never supplied by an RPC or imported instructions. */
     legacyBusinessFactory?: (input: { storage: WorkspaceResourceStorage; features: WorkspaceFeatures; resources: WorkspaceLegacyResources }) => WorkspaceLegacyBusiness;
@@ -745,6 +749,10 @@ export class LocalWorkspaceHost {
     if (!selection || selection.workspaceId !== workspaceId || !this.context(workspaceId).resources.agents.get(agentId)) throw new Error("Agent selection belongs to another Workspace view");
     this.clients.set(clientId, { workspaceId, agentId, epoch: selection.epoch + 1 }); this.dismissApprovals(clientId);
   }
+  setLiveTraceCapability(clientId: string, enabled: boolean) {
+    if (enabled) this.liveTraceClients.add(clientId);
+    else this.liveTraceClients.delete(clientId);
+  }
   setFolderAccessCapability(clientId: string, enabled: boolean) {
     for (const job of this.jobs.values()) if (job.clientId === clientId) job.folderAccess?.dismiss();
     if (enabled) this.folderAccessClients.add(clientId);
@@ -763,7 +771,7 @@ export class LocalWorkspaceHost {
   setExtensionOwnerReviewCapability(clientId: string, supported: boolean): void {
     if (supported) this.ownerReviewClients.add(clientId); else { this.ownerReviewClients.delete(clientId); this.mcpOwnerReview.dismiss(clientId); }
   }
-  disconnect(clientId: string): void { this.setFolderAccessCapability(clientId, false); this.previewClients.delete(clientId); this.ownerReviewClients.delete(clientId); this.extensionClients.delete(clientId); this.dismissApprovals(clientId); this.clients.delete(clientId); if (this.updateLease?.clientId === clientId) this.updateLease = null; }
+  disconnect(clientId: string): void { this.setLiveTraceCapability(clientId, false); this.setFolderAccessCapability(clientId, false); this.previewClients.delete(clientId); this.ownerReviewClients.delete(clientId); this.extensionClients.delete(clientId); this.dismissApprovals(clientId); this.clients.delete(clientId); if (this.updateLease?.clientId === clientId) this.updateLease = null; }
   private localChannels(workspaceId: string) {
     const context = this.context(workspaceId);
     let rooms = this.channels.get(workspaceId);
@@ -1478,6 +1486,7 @@ export class LocalWorkspaceHost {
     if (!selected || !catalog.agents.some(agent => agent.agentId === selected)) throw new Error("Workspace Agent unavailable; no legacy roster was selected");
     const value = new WorkspaceConversationStore(context.storage, selected).read();
     const live = [...this.jobs.values()].find(job => !job.closed && job.workspaceId === workspaceId && job.agentId === selected && !job.channelId);
+    const trace = live && clientId === live.clientId ? this.liveTrace(live) : undefined;
     const connections = this.connectionSnapshot(context), selectedAgent = catalog.agents.find(agent => agent.agentId === selected)!;
     const selectedNative = selectedAgent.runtime.id === "codex" ? codexThreadState(context.storage, selected, value.sessionId).read() : null;
     return { workspaceId, resourceGeneration: context.storage.run(() => currentWorkspaceResourceBinding()!.generation),
@@ -1508,6 +1517,7 @@ export class LocalWorkspaceHost {
         usage: value.usage, runUsage: value.runUsage, pastTaskCount: value.pastTasks.length,
         contextCompactions: new WorkspaceContextCompactions(context.storage, selected, value.sessionId).views(),
         runtimeStages: this.runtimeStageReports(context, selected, value.sessionId),
+        ...(trace ? { liveTrace: trace } : {}),
         messageTimings: this.messageTimingReports(context, selected, value.sessionId),
         nativeRisks: new WorkspaceNativeRiskStore(context.storage, selected, value.sessionId).read(),
         ...(selectedAgent.runtime.id === "codex"
@@ -1539,6 +1549,28 @@ export class LocalWorkspaceHost {
       return { recorded };
     }); } catch { return { recorded: false }; }
   }
+  private liveTrace(job: LocalJob): WorkspaceLiveTrace | undefined {
+    const selection = this.clients.get(job.clientId);
+    if (!this.liveTraceClients.has(job.clientId) || !selection || selection.workspaceId !== job.workspaceId
+      || selection.epoch !== job.selectionEpoch || (job.channelId ? selection.channelId !== job.channelId : selection.channelId || selection.agentId !== job.agentId)) return;
+    try {
+      const waitingFor = job.folderAccess?.card() ? "folder_access"
+        : [...this.pending.values()].some(pending => pending.job === job) ? "permission"
+          : job.interaction?.question() ? "question" : null;
+      return job.runtimeStages?.live(waitingFor);
+    } catch { return undefined; }
+  }
+
+  private publishLiveTrace(job: LocalJob) {
+    const trace = this.liveTrace(job);
+    if (!trace) return;
+    const key = JSON.stringify([trace.report.state, trace.phase, trace.waitingFor, trace.steps,
+      trace.report.events.at(-1)?.seq, trace.report.droppedEvents, trace.active.map(stage => [stage.seq, stage.lastActivityMs, stage.quiet])]);
+    if (key === job.liveTraceKey) return;
+    try { if (this.options.onLiveTrace?.(job.clientId, trace)) job.liveTraceKey = key; }
+    catch { /* Optional push; authoritative state stays in the Host. */ }
+  }
+
   private saveRuntimeStages(job: LocalJob, force = false): void {
     if (!job.runtimeStages || !job.stageStore || !force && Date.now() - (job.stageSavedAt ?? 0) < 1000) return;
     if (force && job.stageSavePending) { clearImmediate(job.stageSavePending.handle); job.stageSavePending = undefined; }
@@ -2431,6 +2463,10 @@ export class LocalWorkspaceHost {
         taskIntake: { task, current: () => owned.value.task!, onUpdate: next => { owned.value.task = next; },
           onCheckpoint: next => this.commit(owned, next), onRoundUsage: next => this.commit(owned, next) } });
       this.jobs.set(owned.id, owned); this.kickLifecycleObserver();
+      if (owned.runtimeStages && this.options.onLiveTrace && this.liveTraceClients.has(owned.clientId)) {
+        owned.liveTraceTimer = setInterval(() => this.publishLiveTrace(owned), 250);
+        owned.liveTraceTimer.unref();
+      }
       // Yield the transport ACK before beginning model/tool preparation. The job is already
       // durably accepted and cancellable; the promise still owns/drains the entire execution.
       owned.promise = new Promise<void>(resolve => setImmediate(resolve)).then(() => this.run(owned)); this.changed(workspaceId, agentId);
@@ -2517,6 +2553,10 @@ export class LocalWorkspaceHost {
         job.runtimeStages?.finish(state, state === "error" ? runtimeStageErrorKind(job.outcome?.status === "error" ? job.outcome.error : job.error) : undefined);
         this.saveRuntimeStages(job, true);
       } catch { /* A diagnostic failure never rewrites the task outcome. */ }
+      if (job.liveTraceTimer) {
+        clearInterval(job.liveTraceTimer);
+        this.publishLiveTrace(job);
+      }
       job.folderAccess?.close();
       job.closed = true; for (const pending of [...this.pending.values()]) if (pending.job === job) pending.finish({ approved: false, state: "aborted" });
       if (this.jobs.get(job.id) === job) this.jobs.delete(job.id);
