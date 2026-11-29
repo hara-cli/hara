@@ -12,6 +12,7 @@ import { WorkspaceFolderGrants } from "../dist/workspace/folder-grants.js";
 import { WorkspaceResourceStorage, workspaceStateHome } from "../dist/workspace/resource-context.js";
 import { localWorkspaceFileTools } from "../dist/workspace/local-tools.js";
 import { MemoryCredentialVault } from "../dist/workspace/credential-vault.js";
+import { runtimeToolTargetLabel } from "../dist/workspace/runtime-tool-label.js";
 
 const mac = { skip: process.platform !== "darwin" };
 const dir = path => { mkdirSync(path, { mode: 0o700 }); return path; };
@@ -89,8 +90,45 @@ test("workspace_read can use a kept folder grant while writes, traversal and lin
   await assert.rejects(read.run({ grantId: grant.id, path: "notes/readme.txt" }, {}), /unavailable/);
 });
 
+test("granted reads refuse known credential names before opening and credential values before making a receipt", async () => {
+  const apiKey = "synthetic-opaque-active-credential";
+  const privatePath = "/host/private/sk-SYNTHETICdirectoryCanary01";
+  const grantId = randomUUID();
+  let text = "", opened = 0;
+  const read = localWorkspaceFileTools("/fixture", () => {}, undefined, {
+    apiKey,
+    references: () => [{ id: grantId, path: privatePath }, { id: randomUUID(), path: "/host/private/docs" }],
+    read: () => { opened++; return { text }; },
+  })[0];
+  assert(read.description.includes(grantId));
+  assert(read.description.includes('"label":"docs"'));
+  assert(read.description.includes('"label":"Authorized folder"'));
+  assert(!read.description.includes("/host/private"));
+  assert(!read.description.includes("directoryCanary"));
+  const blocked = { code: "HARA_FOLDER_CREDENTIAL_BLOCKED", message: "Workspace folder read refused because the file may contain credentials" };
+  for (const path of ["configs/auTH.json", "tokens.json", "notes/" + apiKey + ".txt"]) {
+    await assert.rejects(read.run({ grantId, path }, {}), blocked);
+  }
+  assert.equal(opened, 0);
+  for (const privateText of ["prefix sk-SYNTHETICdocumentCanary02 suffix", apiKey,
+    String.raw`{"access_\u0074oken":"opaque-fixture"}`,
+    '{"listed":["s' + String.raw`\u0079` + 'nthetic-opaque-active-credential"]}']) {
+    text = privateText;
+    await assert.rejects(read.run({ grantId, path: "notes.txt" }, {}), blocked);
+  }
+  text = '{"tokenCount":5,"note":"ordinary document"}';
+  assert.equal(JSON.parse(await read.run({ grantId, path: "notes.txt" }, {})).text, text);
+  assert.equal(opened, 5);
+  assert.equal(runtimeToolTargetLabel("workspace_read", { grantId, path: apiKey }), undefined);
+  assert.equal(runtimeToolTargetLabel("workspace_read", { path: "notes.txt" }), "notes.txt");
+});
+
 test("Workspace owner RPC requires a selected view, current colleague, and explicit confirmation", mac, async t => {
   const { root, folder, home } = fixture(t);
+  const chosen = dir(join(folder, "sk-SYNTHETICdirectoryCanary01"));
+  const apiKey = "synthetic-opaque-active-credential";
+  writeFileSync(join(chosen, "memo.txt"), "private document: " + apiKey);
+  writeFileSync(join(chosen, "readme.txt"), "synthetic authorized content");
   const turns = []; let grantInput;
   const handle = await startLocalWorkspaceServe({ port: 0, host: "127.0.0.1" }, { root, mode: "workspace", version: "fixture",
     hostHome: root, discoveryHome: home, legacySourceHome: root, credentialVault: new MemoryCredentialVault(),
@@ -98,7 +136,7 @@ test("Workspace owner RPC requires a selected view, current colleague, and expli
       return { id: "openai", model: binding.model, async turn(args) {
         turns.push(args);
         const usage = { input: 20, output: 12 };
-        if (turns.length === 1) return { text: "", usage, toolUses: [{ id: "fixture-read", name: "workspace_read", input: grantInput }], stop: "tool_use" };
+        if (turns.length === 1 || turns.length === 3) return { text: "", usage, toolUses: [{ id: "fixture-read-" + turns.length, name: "workspace_read", input: grantInput }], stop: "tool_use" };
         return { text: "Read the synthetic file.", usage, toolUses: [], stop: "end" };
       } };
     } });
@@ -131,17 +169,26 @@ test("Workspace owner RPC requires a selected view, current colleague, and expli
     await assert.rejects(rpc("workspace.folder-grants.register", { ...add, agentEpoch: add.agentEpoch + 1 }), /view unavailable/);
     await assert.rejects(rpc("workspace.folder-grants.register", { ...add, expectedGeneration: "stale" }), /generation/);
     await assert.rejects(rpc("workspace.folder-grants.register", { ...add, access: "write" }), /unsupported/);
-    const list = await rpc("workspace.folder-grants.register", add), [grant] = list.grants;
+    const list = await rpc("workspace.folder-grants.register", { ...add, path: chosen }), [grant] = list.grants;
+    assert.equal(grant.path, chosen);
     assert.equal(grant.status, "ready");
     assert.deepEqual(await rpc("workspace.folder-grants.list", args), list);
     await rpc("workspace.connection.add", { ...scope, expectedRevision: 0,
-      input: { label: "Synthetic", provider: "openai", baseURL: "http://127.0.0.1:9/v1", apiKey: "synthetic-only", defaultModel: "synthetic" } });
-    grantInput = { grantId: grant.id, path: "notes/readme.txt" };
+      input: { label: "Synthetic", provider: "openai", baseURL: "http://127.0.0.1:9/v1", apiKey, defaultModel: "synthetic" } });
+    grantInput = { grantId: grant.id, path: "readme.txt" };
     const requestId = randomUUID();
     await rpc("workspace.session.send", { ...scope, agentId: colleague.agentId, requestId, message: "Read notes/readme.txt in the authorized folder." });
     for (let i = 0; i < 100 && turns.length < 2; i++) await new Promise(resolve => setTimeout(resolve, 25));
     assert.match(turns[0]?.tools.find(tool => tool.name === "workspace_read")?.description ?? "", new RegExp(grant.id));
     assert.match(JSON.stringify(turns[1]?.history ?? []), /synthetic authorized content/);
+    grantInput = { grantId: grant.id, path: "memo.txt" };
+    await rpc("workspace.session.send", { ...scope, agentId: colleague.agentId, requestId: randomUUID(), message: "Read memo.txt in the authorized folder." });
+    for (let i = 0; i < 100 && turns.length < 4; i++) await new Promise(resolve => setTimeout(resolve, 25));
+    assert.match(JSON.stringify(turns[3]?.history ?? []), /read refused because the file may contain credentials/);
+    assert(turns.every(({ tools, history }) => {
+      const input = JSON.stringify({ tools, history });
+      return !input.includes("directoryCanary") && !input.includes(apiKey) && !input.includes("private document:");
+    }));
     assert.deepEqual(await rpc("workspace.folder-grants.remove", { ...args, grantId: grant.id, expectedRevision: list.revision, confirmed: true }), { revision: 3, grants: [] });
   } finally {
     socket.terminate();
