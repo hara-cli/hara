@@ -25,10 +25,16 @@ export function folderModelLabel(path: string, apiKey?: string): string {
 
 export function assertFolderModelText(text: string, apiKey?: string): void {
   if (containsFolderCredentialValue(text, apiKey)) throw new FolderCredentialBlocked();
+  const json = text.startsWith("\uFEFF") ? text.slice(1) : text;
   let value: unknown;
-  try { value = JSON.parse(text); } catch { return; }
+  try { value = JSON.parse(json); } catch { return; }
+  // The snapshot returns original bytes. Inspect escaped literals even when a duplicate key hides
+  // their decoded values from JSON.parse's object projection.
+  for (const [literal] of json.matchAll(/"(?:[^"\\]|\\.)*"/gsu)) {
+    if (literal.includes("\\") && containsFolderCredentialValue(JSON.parse(literal), apiKey)) throw new FolderCredentialBlocked();
+  }
   try {
-    // Inspect decoded JSON as well, so escaped names and opaque credential fields cannot evade the text check.
+    // The object projection still identifies credential fields with values of an otherwise ordinary shape.
     if (!containsFolderCredentialValue(JSON.stringify(value), apiKey)
       && !redactSensitiveValue(value, [apiKey]).redactions.length) return;
   } catch { /* Refuse a JSON value that cannot be inspected safely. */ }
