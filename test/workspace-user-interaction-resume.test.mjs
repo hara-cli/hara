@@ -88,7 +88,7 @@ test("continuing a kept-paused task reopens the original question before any mod
 test("Vera recovery discards a paused failed-read question durably; /continue reaches Pi on the same run", async t => {
   const a = hostFixture(t, n => n === 1 ? tools(
     ["workspace_read", { path: ".env" }],
-    ["workspace_read", { path: "credentials.json" }],
+    ["workspace_read", { path: ".env.local" }],
   ) : { text: "I can continue from the saved progress", toolUses: [], stop: "end" });
   const ws = a.workspace, agent = ws.selectedAgentId;
   const first = await a.host.start("client", ws.workspaceId, agent, "請協助閱讀這個專案的資料", randomUUID());

@@ -102,6 +102,8 @@ test("end to end: 把负责程序的同事改名嘉夫 renames the colleague wit
     const workspace = host.createWorkspace("Synthetic", host.list().revision), workspaceId = workspace.workspaceId;
     host.configureSynthetic(workspaceId, 0); host.select("client", workspaceId, host.list().revision);
     const resources = new WorkspaceResources(host.home, host.catalog.resolve(workspaceId).scope); resources.initialize();
+    const main = resources.agents.get(workspace.selectedAgentId);
+    resources.agents.setPermissionTier(main.agentId, "controlled", main.configRevision, main.agentEpoch);
     resources.agents.create({ username: "coder", profile: { displayName: "Coder", title: "负责程序开发" } }, resources.agents.list().revision);
     const run = await host.start("client", workspaceId, workspace.selectedAgentId, RENAME, randomUUID()); await host.wait(run.runId);
     const conversation = host.snapshot(workspaceId, workspace.selectedAgentId, "client").conversation;

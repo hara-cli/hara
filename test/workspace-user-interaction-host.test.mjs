@@ -53,7 +53,7 @@ test("a saved legacy miss is hidden and an explicit continuation keeps the run w
     assert.equal(reply.runId, accepted.runId); assert.equal(after.taskId, before.task.id);
     assert.equal(after.pendingQuestion, null); assert.equal(a.turns.length, 2);
     assert.notEqual(store.read().task.checkpoint?.blockReason, legacy.question);
-    assert(!store.read().task.decisions.some(decision => decision.callId === legacy.id));
+    assert(!(store.read().task.decisions ?? []).some(decision => decision.callId === legacy.id));
     assert.deepEqual(oldInteraction.decision(legacy.id), { requestId: legacy.id, dismissed: true, reason: "superseded" });
   } finally { await reopened.close(); }
 });
