@@ -56,11 +56,10 @@ function projectRuntimeUse(runtimeId: OptionalRuntimeId, facts: UseFacts): { use
   }
   if (facts.probe === "detecting") return { use: "detecting" };
   if (facts.probe === "detection_failed") return unavailable("detection_failed");
-  // A confirmed file that changed in place is usually an update; until a completed round has looked at
-  // it, say "checking" rather than accusing it. After that, a present-but-unlisted file is unsafe.
-  if (facts.hadConfirmation && !facts.missing) return facts.detecting ? { use: "detecting" } : unavailable("unsafe_file");
   if (facts.detecting) return { use: "detecting" };
   if (facts.incomplete) return unavailable("detection_failed");
+  // Only a completed check can classify a present but unverified file as unsafe.
+  if (facts.hadConfirmation && !facts.missing) return unavailable("unsafe_file");
   return unavailable("not_installed");
 }
 /** A vanished confirmed file is "not installed"; anything else that fails inspection is unsafe. */
@@ -669,8 +668,13 @@ export class WorkspaceRuntimeInstaller {
     let verified = false; if (installed && runtimeId !== "kimi") try { verified = Boolean(this.inspect(installed.artifact, installed)); } catch { /* fail closed, no fallback */ }
     const loginSource = locals.loginSources.find(row => row.runtimeId === runtimeId)?.source
       ?? value.loginSources.find(row => row.runtimeId === runtimeId)?.source ?? "isolated";
-    return { state: installed && runtimeId === "kimi" ? "legacy_unsupported" : installed ? verified ? "registered" : "integrity_failed" : (runtimeId === "copilot" ? this.copilotProbe?.state : undefined) ?? "not_installed",
+    return { state: installed && runtimeId === "kimi" ? "legacy_unsupported" : installed ? verified ? "registered" : "integrity_failed" : this.unresolvedProbeState(runtimeId) ?? "not_installed",
       generalAgentDriverAvailable: generalAgentAvailable(runtimeId, verified, loginSource) };
+  }
+  private unresolvedProbeState(runtimeId: OptionalRuntimeId): UseFacts["probe"] {
+    if (runtimeId === "copilot" && this.copilotProbe) return this.copilotProbe.state;
+    if (this.incomplete.has(runtimeId)) return this.discovery || this.scheduledDiscovery ? "detecting" : "detection_failed";
+    return undefined;
   }
   private downloadedUse(runtimeId: OptionalRuntimeId, installed: boolean, verified: boolean, available: boolean, probe?: "detecting" | "detection_failed") {
     return projectRuntimeUse(runtimeId, { registered: verified, available, valid: verified, hadConfirmation: installed,
@@ -725,12 +729,13 @@ export class WorkspaceRuntimeInstaller {
       let verified = false; if (installed && runtimeId !== "kimi") try { verified = Boolean(this.inspect(installed.artifact, installed)); } catch { /* tampering revokes use, never repair or fallback */ }
       const version = verified ? installed!.artifact.version : null;
       const probe = runtimeId === "copilot" ? this.copilotProbe : undefined;
+      const probeState = this.unresolvedProbeState(runtimeId);
       return { runtimeId, ...(probe && !installed ? { path: probe.path, source: probe.source } : {}), label: RUNTIME_LABELS[runtimeId], ...(["kimi", "copilot", "cursor", "grok"].includes(runtimeId) ? { extensionsIsolation: "inherited" as const } : {}), ...(manualRuntimeInstallation(runtimeId) ? { manualInstallation: manualRuntimeInstallation(runtimeId)! } : {}), ...(MANUAL_RUNTIME_INSTALL_URLS[runtimeId] ? { installUrl: MANUAL_RUNTIME_INSTALL_URLS[runtimeId] } : {}), installed: verified, registered: verified, version, fingerprint: verified ? installed!.executableSha256 : null,
         versionStatus: versionStatus(runtimeId, { version, fingerprint: verified ? installed!.executableSha256 : null,
           registered: verified, requiresRetrust: Boolean(installed && !verified) }),
         loginSource, generalAgentDriverAvailable: generalAgentAvailable(runtimeId, verified, loginSource),
-        ...this.downloadedUse(runtimeId, Boolean(installed), verified, generalAgentAvailable(runtimeId, verified, loginSource), installed ? undefined : probe?.state),
-        state: installed && runtimeId === "kimi" ? "legacy_unsupported" : installed ? verified ? "registered" : "integrity_failed" : probe?.state ?? "not_installed", ...(installed && runtimeId === "kimi" ? { compatibilityMessage: KIMI_LEGACY_MESSAGE } : {}) };
+        ...this.downloadedUse(runtimeId, Boolean(installed), verified, generalAgentAvailable(runtimeId, verified, loginSource), installed ? undefined : probeState),
+        state: installed && runtimeId === "kimi" ? "legacy_unsupported" : installed ? verified ? "registered" : "integrity_failed" : probeState ?? "not_installed", ...(installed && runtimeId === "kimi" ? { compatibilityMessage: KIMI_LEGACY_MESSAGE } : {}) };
     }), detection: this.detectionStatus(), operations: [...this.operations.values()].slice(-64).map(({ controller: _c, ...row }) => row) };
   }
   private resolveUnproxied(runtimeId: OptionalRuntimeId, version: string, artifactSha256: string): { command: string; env: NodeJS.ProcessEnv; loginSource: RuntimeLoginSource } {

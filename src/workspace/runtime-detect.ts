@@ -17,8 +17,8 @@ export interface DetectionOptions { home: string; probeHome?: string; shell?: st
   /** The owning installer already has a retry; rescan every other runtime normally. */
   copilotProbeInProgress?: boolean;
   onCopilotProbeTimeout?: (probe: CopilotVersionProbe) => void;
-  /** Keep finished runtimes when the round deadline passes. Without it the historical whole-round
-   * refusal applies. Unfinished runtimes are reported, never treated as confirmed absence. */
+  /** Keep finished runtimes when a version probe or the round deadline leaves discovery incomplete.
+   * Without partial results the whole round refuses to confirm absence. */
   partial?: { roundMs?: number; onIncomplete?: (runtimeId: OptionalRuntimeId) => void };
   systemBins?: string[] }
 const ids: OptionalRuntimeId[] = ["opencode", "codex", "claude", "agy", "gemini", "kimi", "copilot", "cursor", "grok"];
@@ -127,14 +127,16 @@ export async function detectInstalledRuntimes(options: DetectionOptions): Promis
   // Inherited PATH is still useful on CLI/Windows hosts, but never outranks explicit login/nvm sources.
   for (const bin of path.split(":").filter(safePath)) for (const id of ids) for (const command of commands(id)) add(id, join(bin, command), "inherited-path");
   return (await Promise.all(ids.map(async runtimeId => {
-    let legacy: DetectedRuntime | null = null;
+    let legacy: DetectedRuntime | null = null, candidateTimedOut = false;
     if (runtimeId === "copilot" && options.copilotProbeInProgress) return null;
+    const incomplete = (message: string): null => {
+      if (!options.partial) throw new Error(message);
+      try { options.partial.onIncomplete?.(runtimeId); } catch { /* Observer failure cannot widen a result. */ }
+      return null;
+    };
     for (const candidate of candidates.get(runtimeId)!) {
-      if (Date.now() >= deadline) {
-        if (!options.partial) throw new Error("Local runtime discovery deadline reached; absence is not confirmed");
-        try { options.partial.onIncomplete?.(runtimeId); } catch { /* Observer failure cannot widen a result. */ }
-        return null;
-      }
+      if (options.signal?.aborted) return null;
+      if (Date.now() >= deadline) return incomplete("Local runtime discovery deadline reached; absence is not confirmed");
       const inspected = inspectLocalRuntime(candidate.path); if (!inspected) continue;
       const versionEnv = runtimeProbeEnvironment({ home: options.home, probeHome, path }, candidate.path, bins.map(b => b.path));
       const verified = (output: string | null): DetectedRuntime | null => {
@@ -162,12 +164,15 @@ export async function detectInstalledRuntimes(options: DetectionOptions): Promis
         return null;
       }
       if (options.signal?.aborted) return null;
+      if (timedOut) { candidateTimedOut = true; continue; }
       const result = verified(output);
       if (result) {
         if (runtimeId === "kimi" && !isKimiCodeExecutable(candidate.path, result.version)) { legacy ??= result; continue; }
         return result;
       }
     }
-    return legacy;
+    // A verified fallback resolves the runtime. A timeout without one cannot
+    // establish removal or displace a previously verified Kimi Code with a legacy shim.
+    return candidateTimedOut ? incomplete("Local runtime version probe timed out; absence is not confirmed") : legacy;
   }))).filter((row): row is DetectedRuntime => row !== null);
 }

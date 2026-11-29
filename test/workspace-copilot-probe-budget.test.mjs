@@ -165,11 +165,14 @@ test("bounded metadata command distinguishes timeout from exit, output overflow 
   controller.abort(); assert.equal(await running, null); assert.equal(expirations, 0);
 });
 
-test("a different runtime timeout keeps its original behavior and receives no longer budget", async () => {
+test("a different runtime timeout is incomplete without a longer budget or retry", async () => {
   const f = fixture(() => "Copilot 1.0.105", ({ control }) => timeout(control));
   try {
     await f.installer.discover(); await tick();
-    assert.equal(f.installer.list().options.find(row => row.runtimeId === "claude").state, "not_installed");
+    const claude = f.installer.list().options.find(row => row.runtimeId === "claude");
+    assert.equal(claude.state, "detection_failed");
+    assert.equal(claude.unavailableReason, "detection_failed");
+    assert.deepEqual(f.installer.detectionStatus().incomplete, ["claude"]);
     assert.deepEqual(f.calls.filter(row => row.path === f.claude).map(row => row.timeout), [1200]);
     assert.deepEqual(f.copilotCalls().map(row => row.timeout), [1200]);
     assert.equal(f.events.length, 0);
