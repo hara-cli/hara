@@ -546,6 +546,13 @@ function assertOneGuardedPublish(workflow) {
   assert.deepEqual(Object.keys(guard).sort(), ["env", "name", "run"], "the verified publish guard must run unconditionally");
   assert.equal(guard.run, entrypoint);
   assert.equal(Object.values(jobs).flatMap(job => job.steps ?? []).filter(step => step.run?.trim() === entrypoint).length, 1);
+  for (const [name, job] of Object.entries(jobs)) {
+    if (name === "publish") continue;
+    for (const step of job.steps ?? []) {
+      assert.doesNotMatch(step.run ?? "", /\bnpm(?:\.cmd|\.exe|-cli\.js)?['"]?\s+['"]?publish\b/iu,
+        "direct npm publication is forbidden in " + name);
+    }
+  }
 }
 
 function packageSmokeStep(job, packDestination = false) {
@@ -628,6 +635,16 @@ test("extra publish steps and a conditional publish guard are rejected", () => {
   const conditional = workflow.replace(heading, heading + "        if: github.event_name == 'pull_request'\n");
   assert.notEqual(conditional, workflow);
   assert.throws(() => assertOneGuardedPublish(conditional), /guard must run unconditionally/);
+});
+
+test("direct npm publication is rejected outside the guarded publish job", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/publish-npm.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const heading = "      - name: Smoke the packed npm package before upload\n";
+  for (const extra of ["      - run: npm publish\n", "      - run: |\n          'npm' publish\n"]) {
+    const changed = workflow.replace(heading, extra + heading);
+    assert.notEqual(changed, workflow);
+    assert.throws(() => assertOneGuardedPublish(changed), /direct npm publication is forbidden in pack/);
+  }
 });
 
 test("the same CI and pack smoke commands are checked for a Windows CRLF checkout", () => {
