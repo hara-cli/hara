@@ -19,7 +19,7 @@ const FOLDER_AS_SOURCE = /\b(?:from|inside|in|through|within|read|review|open|in
 const FRONTED_FOLDER_SOURCE = /(?:^|[，,:：])\s*(?:(?:please|then|next|now|still|instead)(?:\s*,\s*|\s+)|(?:請|请|還是|还是|然後|然后|接著|接着|再|仍|改)\s*)*(?:from|inside|in|through|within|從|从|在)\s*$/iu;
 const READ_AFTER_SOURCE = /^\s*(?:[，,:：]\s*)?(?:(?:please\s+)?(?:read|review|inspect|scan|check|search|open|look)\b|(?:請|请)?(?:讀|读|查看|檢視|检视|掃描|扫描|整理|核對|核对|開啟|开启|打開|打开))/iu;
 const CURRENT_MESSAGE_ATTACHMENT = /\battached\s+to\s+(?:this|my)\s+message\b|(?:本|此|這|这)(?:則|则|條|条|封)?(?:訊息|信息|消息)(?:裡|里|中)?(?:的附件|(?:所)?附(?:上|帶|带)?的)/iu;
-const PURPOSE_CLAUSE = /\bto\s+(?:verify|check|confirm|see|compare|find|learn|determine|know)\b|\bso\s+(?:that|we|I)\b|以便|用來|用来|為了|为了/iu;
+const PURPOSE_CLAUSE = /\bto\s+(?:verify|check|confirm|see|compare|find|learn|determine|know)\b|\b(?:and|then)\s+(?:compare|cross-check)\b|\b(?:against|for comparison with|so\s+(?:that|we|I))\b|以便|用來|用来|為了|为了|[，,]\s*(?:並|并|再)(?:與|与|和|跟)(?=[^。；]*(?:比對|比对|比較|比较|核對|核对))/iu;
 const MEMORY_AS_SOURCE = /\b(?:from|in|inside|within|via|through|using|use|search|read|check|consult)\s+(?:the\s+)?$|(?:來源|来源|從|从|在|使用|用|尋找|寻找|搜尋|搜索|讀取|读取|查|讀|读|查看)\s*$/iu;
 const MEMORY_SOURCE_FRAMING = /^\s*(?:(?:please|actually)(?:,\s*|\s+))*based\s+(?:solely\s+)?on\s+(?:only\s+)?$|^\s*(?:(?:這次|这次|本次|請|请|只|僅|仅)\s*)*(?:根據|根据|基於|基于)\s*$/iu;
 const MEMORY_FRAME_END = /^\s*(?:(?:alone|only|exclusively)\b\s*|(?:就好|即可)\s*)?(?:[，,:：]|$)/iu;
