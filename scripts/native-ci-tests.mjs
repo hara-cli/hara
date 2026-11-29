@@ -36,7 +36,10 @@ export function runNativeTestGroups(batches, arch, { run, env, log = console.log
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   assert.equal(process.platform, "darwin", "native Mac full-suite runner only");
   const args = process.argv.slice(2);
-  assert(args.length === 0 || (args.length === 1 && args[0] === "--original-deadlines"), "unsupported native test mode");
+  assert(args.length === 0 || (args.length === 1 && ["--original-deadlines", "--npm-intel-verify"].includes(args[0])),
+    "unsupported native test mode");
+  const npmVerify = args[0] === "--npm-intel-verify";
+  assert(!npmVerify || (process.arch === "x64" && process.env.GITHUB_ACTIONS === "true"), "npm Intel CI only");
   const strict = args[0] === "--original-deadlines";
   const execute = (args, env = process.env) => {
     const result = spawnSync(process.execPath, args, { env, stdio: "inherit" });
@@ -45,7 +48,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   };
   const run = args => { const code = execute(args); if (code !== 0) process.exit(code); };
   if (process.arch === "x64" && !strict) {
-    run(["scripts/intel-ci-test-budget.mjs"]);
+    run(npmVerify ? ["scripts/intel-ci-test-budget.mjs", "--npm-intel-verify"] : ["scripts/intel-ci-test-budget.mjs"]);
   } else {
     assert(["arm64", "x64"].includes(process.arch), "do not infer native Mac coverage from emulation");
     run(["node_modules/typescript/bin/tsc"]);

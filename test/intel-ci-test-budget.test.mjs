@@ -1,18 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
-import { INTEL_SLOW_FILES, NATIVE_CONTENTION_FILES, usesIntelBudget, intelCaseTimeout, intelTestBatches, intelTestGroups } from "../scripts/intel-ci-test-budget.mjs";
+import { INTEL_SLOW_FILES, NATIVE_CONTENTION_FILES, usesIntelBudget, intelCaseTimeout, intelTestBatches, intelTestGroups, npmIntelTestBatches, runIntelTestBatches } from "../scripts/intel-ci-test-budget.mjs";
 import { nativeTestBatches, strictNativeTestBatches, runNativeTestGroups } from "../scripts/native-ci-tests.mjs";
 
 test("temporary slow budgets require the exact Intel CI platform, matching flag and reviewed release", () => {
-  for (const release of ["1.0.1", "1.0.2", "1.2.0", "1.3.0", "1.3.1"]) {
+  for (const release of ["1.0.1", "1.0.2", "1.2.0", "1.3.0", "1.3.1", "1.3.2"]) {
     const allowed = { platform: "darwin", arch: "x64", release, env: { GITHUB_ACTIONS: "true", HARA_INTEL_TEST_BUDGET: release } };
     assert.equal(usesIntelBudget(allowed), true, `${release} is an explicitly reviewed Intel budget release`);
     assert.equal(intelCaseTimeout(5000, 30000, allowed), 30000);
   }
   const approved = { platform: "darwin", arch: "x64", release: "1.3.0", env: { GITHUB_ACTIONS: "true", HARA_INTEL_TEST_BUDGET: "1.3.0" } };
   assert.equal(intelCaseTimeout(5000, 30000, approved), 30000);
-  for (const changed of [{ platform: "linux" }, { arch: "arm64" }, { release: "1.0.3" }, { release: "1.0.1" }, { release: "1.3.2" }, { env: {} }, { env: { ...approved.env, GITHUB_ACTIONS: "false" } }]) {
+  const nextUnreviewed = { release: "1.3.3", env: { GITHUB_ACTIONS: "true", HARA_INTEL_TEST_BUDGET: "1.3.3" } };
+  for (const changed of [{ platform: "linux" }, { arch: "arm64" }, { release: "1.0.3" }, { release: "1.0.1" }, nextUnreviewed, { env: {} }, { env: { ...approved.env, GITHUB_ACTIONS: "false" } }]) {
     assert.equal(usesIntelBudget({ ...approved, ...changed }), false);
     assert.equal(intelCaseTimeout(5000, 30000, { ...approved, ...changed }), 5000);
   }
@@ -37,7 +38,15 @@ test("Intel batching runs every original test exactly once and only measured slo
   assert.throws(() => intelTestBatches([...files, files[0]]), /duplicate/);
   for (const name of ["ci.yml", "release.yml"]) {
     const workflow = readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), "utf8");
-    assert.match(workflow, /run: node scripts\/native-ci-tests\.mjs/);
+    if (name === "ci.yml") {
+      assert.match(workflow, /exec node scripts\/native-ci-tests\.mjs\n/);
+      assert.match(workflow, /npm_native_verify:\s+type: boolean\s+default: false/);
+      assert.match(workflow, /NPM_INTEL_VERIFY: .*inputs\.npm_native_verify && matrix\.os == 'macos-15-intel'/);
+      assert.match(workflow, /inputs\.npm_native_verify && 90 \|\| 75/);
+    } else {
+      assert.match(workflow, /run: node scripts\/native-ci-tests\.mjs/);
+      assert.doesNotMatch(workflow, /--npm-intel-verify/);
+    }
     assert.doesNotMatch(workflow, /continue-on-error/);
     assert.match(workflow, /run: npm test/);
   }
@@ -112,4 +121,30 @@ test("partitioned fixtures retain their original CI budget family and native iso
     }
     assert.deepEqual(batches.flatMap(row => row.files).sort(), files);
   }
+});
+
+
+test("npm Intel verify schedules the entire suite once and continues to collect failures without widening deadlines", () => {
+  const files = readdirSync(new URL(".", import.meta.url)).filter(file => file.endsWith(".test.mjs")).sort();
+  const batches = npmIntelTestBatches(files);
+  const [slow, originalOrdinary, isolated] = intelTestBatches(files);
+  assert.deepEqual(batches.map(batch => [batch.files.length, batch.concurrency, batch.timeout]),
+    [[slow.files.length, 1, 300000], [7, 1, 120000], [originalOrdinary.files.length - 7, 2, 120000],
+      [isolated.files.length, 1, 120000]]);
+  assert.ok(batches[1].files.includes("dev-keychain-k1-native.test.mjs"));
+  assert.deepEqual(batches.flatMap(batch => batch.files).sort(), files);
+  const logs = [];
+  const calls = [];
+  const run = (args, env) => {
+    calls.push({ args, extendedBudget: Boolean(env.HARA_INTEL_TEST_BUDGET) });
+    return calls.length === slow.files.length + 1 ? 9 : 0;
+  };
+  const env = { HARA_INTEL_TEST_BUDGET: "stale" };
+  assert.equal(runIntelTestBatches(batches, { npmVerify: true, env, run, log: row => logs.push(row) }), 1);
+  assert.equal(calls.length, slow.files.length + 7 + 1 + isolated.files.length);
+  assert.equal(calls.filter(call => call.extendedBudget).length, slow.files.length);
+  assert.deepEqual(calls.flatMap(call => call.args.filter(arg => arg.startsWith("test/"))).sort(),
+    files.map(file => `test/${file}`));
+  assert(logs.some(row => row.endsWith("; exit 9")));
+  assert.equal(runIntelTestBatches(intelTestBatches(files), { run: () => 9, log: () => {} }), 9);
 });

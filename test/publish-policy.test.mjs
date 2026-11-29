@@ -1,9 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { parseNpmReleaseWorkflow } from "./helpers/npm-release-workflow.mjs";
 
-const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
-const publishing = readFileSync(new URL("../.github/workflows/publish-npm.yml", import.meta.url), "utf8");
+const read = path => readFileSync(new URL(path, import.meta.url), "utf8").replace(/\r\n/g, "\n");
+const ci = read("../.github/workflows/ci.yml");
+const publishing = read("../.github/workflows/publish-npm.yml");
+const publisher = read("../.github/scripts/verify_npm_release.py");
 
 function workflowJob(workflow, name) {
   const lines = workflow.split("\n");
@@ -21,10 +24,16 @@ function commandStep(job, command) {
 }
 
 test("full CI tests and the package smoke cover the exact pinned npm publication toolchain", () => {
-  const build = workflowJob(ci, "build-test"), publish = workflowJob(publishing, "publish");
+  const build = workflowJob(ci, "build-test"), pack = workflowJob(publishing, "pack"), publish = workflowJob(publishing, "publish");
   const nodeVersion = /^          node-version: "(\d+\.\d+\.\d+)"$/m.exec(publish)?.[1];
-  const npmVersion = /^        run: npm install --global npm@(\d+\.\d+\.\d+)$/m.exec(publish)?.[1];
+  const packNode = /^          node-version: "(\d+\.\d+\.\d+)"$/m.exec(pack)?.[1];
+  const npmVersion = /^          npm install --global --ignore-scripts --no-audit --no-fund npm@(\d+\.\d+\.\d+)$/m.exec(pack)?.[1];
   assert.ok(nodeVersion && npmVersion, "publication Node and npm versions must be exact pins");
+  assert.equal(packNode, nodeVersion, "the pack and publishing jobs must use the same Node");
+  assert.ok(pack.includes('[[ "$npm_version" == "' + npmVersion + '" ]]'), "the pack step checks the installed npm version");
+  assert.ok(publisher.includes('node.stdout.strip() == b"v' + nodeVersion + '"'), "the publisher independently checks Node");
+  assert.ok(publisher.includes('"--no-fund", "npm@' + npmVersion + '"'), "the publisher installs the same npm pin in isolation");
+  assert.ok(publisher.includes('result.stdout.strip() == b"' + npmVersion + '"'), "the publisher checks the installed npm version");
   assert.match(nodeVersion, /^24\./u, "the publication-class Node 24 lane remains explicit");
   const matrix = /^        node: (\[[^\n]+\])$/m.exec(build)?.[1];
   assert.ok(matrix, "the complete-suite job must declare its Node matrix");
@@ -50,30 +59,55 @@ test("full CI tests and the package smoke cover the exact pinned npm publication
     "the actual isolated npm artifact gate follows the full suite on the publication toolchain");
 });
 
-test("npm publication waits for the same complete reusable CI on tags and manual dispatch", () => {
+test("npm publication waits for admission, reusable CI and the verified pack from an eligible tag push", () => {
   assert.match(ci, /^on:\n  workflow_call:/m);
-  assert.match(publishing, /^  workflow_dispatch:/m);
+  assert.match(publishing, /^on:\n  push:\n    tags: \["v\*", "!v1\.3\.1"\]\n\npermissions:/m);
+  assert.doesNotMatch(publishing, /^  workflow_dispatch:/m);
   const verify = workflowJob(publishing, "verify");
+  const pack = workflowJob(publishing, "pack");
+  assert.match(verify, /^    needs: admit$/m);
   assert.match(verify, /^    uses: \.\/\.github\/workflows\/ci\.yml$/m);
+  assert.match(verify, /^    with:\n      npm_native_verify: true$/m);
   assert.doesNotMatch(verify, /^    if:|continue-on-error:\s*true/m, "verification cannot be optional");
+  assert.match(pack, /^    needs: \[admit, verify\]$/m);
+  assert.doesNotMatch(pack, /^    if:|continue-on-error:\s*true/m);
   const publish = workflowJob(publishing, "publish");
-  assert.match(publish, /^    needs: verify$/m, "npm upload must depend on successful reusable CI");
-  assert.doesNotMatch(publish, /^    if:/m, "no job status override may bypass a failed dependency");
-  for (const job of ["build-test", "legacy-runtime-message", "windows-runtime", "docker-runtime", "standalone-runtime"]) {
+  assert.match(publish, /^    needs: \[admit, verify, pack\]$/m);
+  assert.match(publish, /^    if: \$\{\{ success\(\) && github\.event_name == 'push' && needs\.verify\.result == 'success' && needs\.pack\.result == 'success' \}\}$/m);
+  for (const job of ["build-test", "legacy-runtime-message", "windows-runtime", "complete-default-suite", "docker-runtime", "standalone-runtime"]) {
     assert.doesNotMatch(workflowJob(ci, job), /^    if:|continue-on-error:\s*true/m, `${job} must remain a required check`);
   }
 });
 
-test("Trusted Publishing stays in publish-npm while reusable verification gets no OIDC permission", () => {
-  assert.match(publishing, /^permissions:\n  contents: read\n  id-token: write$/m);
-  const verify = workflowJob(publishing, "verify");
-  assert.match(verify, /^    permissions:\n      contents: read$/m);
-  assert.doesNotMatch(verify, /id-token: write|secrets:\s*inherit/);
+function assertNpmPublishPermissions(workflow) {
+  const { jobs, permissions } = parseNpmReleaseWorkflow(workflow);
+  assert.deepEqual(permissions, { contents: "read" });
+  assert.deepEqual(Object.keys(jobs).sort(), ["admit", "pack", "publish", "verify"]);
+  for (const job of ["admit", "pack"]) {
+    assert.equal(jobs[job].permissions, undefined, job + " must inherit workflow read-only permissions");
+  }
+  assert.deepEqual(jobs.verify.permissions, { contents: "read" });
+  assert.deepEqual(jobs.publish.permissions, { actions: "read", contents: "read", "id-token": "write" });
+}
+
+test("Trusted Publishing stays in publish-npm while admission, pack, and reusable verification remain read-only", () => {
+  assertNpmPublishPermissions(publishing);
+  assert.doesNotMatch(workflowJob(publishing, "verify"), /secrets:\s*inherit/);
   const publish = workflowJob(publishing, "publish");
-  assert.match(publish, /ACTIONS_ID_TOKEN_REQUEST_URL/);
-  assert.match(publish, /refusing token auth in the Trusted Publishing job/);
-  assert.match(publish, /npm publish "\$verified_tarball" --ignore-scripts --registry https:\/\/registry\.npmjs\.org\//);
+  assert.match(publish, /run: python3 -I -B control\/\.github\/scripts\/verify_npm_release\.py publish/);
+  assert.match(publisher, /required = \("ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"\)/);
+  assert.match(publisher, /"pre-existing npm configuration or credentials"/);
+  assert.match(publisher, /REGISTRY = "https:\/\/registry\.npmjs\.org\/"/);
+  assert.match(publisher, /npm_command\(command \+ \["publish", str\(tar\), "--ignore-scripts", "--registry", REGISTRY\]/);
   assert.doesNotMatch(ci, /npm publish|id-token:\s*write/);
+});
+
+test("a write-all override in the npm pack job is rejected", () => {
+  for (const line of ["permissions: write-all", '"permissions": write-all']) {
+    const changed = publishing.replace("  pack:\n", "  pack:\n    " + line + "\n");
+    assert.notEqual(changed, publishing);
+    assert.throws(() => assertNpmPublishPermissions(changed), /pack must inherit workflow read-only permissions/);
+  }
 });
 
 test("Windows verification exercises package isolation and native worktree path contracts", () => {
