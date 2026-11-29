@@ -50,6 +50,9 @@ for (const [language, message, permission, label] of [
   ["zh-Hant", "/fixture/External/project 這個是工作的目錄，裡面有關於SEO的和ASO的記憶，你對齊一下。", /沒有這個資料夾的讀取權限/, "Traditional Chinese"],
   ["zh-Hant", "手冊：https://example.invalid/guide。請讀取：/fixture/External/project 裡面的 SEO 和 ASO 資料。", /沒有這個資料夾的讀取權限/, "a folder request after a URI"],
   ["zh-Hant", "不用查工作區記憶。請讀取 /fixture/External/project 裡面的 SEO 和 ASO 資料。", /沒有這個資料夾的讀取權限/, "an explicitly excluded memory source"],
+  ["en", "You don't need to search Workspace memory. Read SEO and ASO in /fixture/External/project.", /don’t have permission/, "an exclusion with a subject"],
+  ["zh-Hant", "這次不用查工作區記憶。請讀取 /fixture/External/project 裡面的 SEO 和 ASO 資料。", /沒有這個資料夾的讀取權限/, "an exclusion with a time qualifier"],
+  ["en", "Do not search either Workspace memory or shared notes. Read SEO and ASO in /fixture/External/project.", /don’t have permission/, "an exclusion covering two coordinated sources"],
   ["en", "Read SEO and ASO in the Workspace memory export at /fixture/External/project.", /don’t have permission/, "a memory export stored in the folder"],
 ]) {
   test("empty memory searches report the folder access limit through the Host for " + label, async () => {

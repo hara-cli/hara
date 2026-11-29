@@ -8,7 +8,8 @@ const CONTENT_LINK = /^(?:inside\b|in (?:it|there|that (?:folder|directory))\b|i
 const EXCLUSION = /\b(?:leave\b.*\balone|don['’]t|do not|ignore|skip)\b|別|别|不要|不用|無須|无需|略過|略过/iu;
 const FOLDER_WITHDRAWAL = /\b(?:(?:do not|don['’]t|stop)\s+(?:read(?:ing)?|open(?:ing)?|inspect(?:ing)?|us(?:e|ing)|access(?:ing)?)|ignore|forget|skip)\s+(?:it|(?:that|this|the)\s+(?:folder|directory|path))\b|(?:不要|不用|別|别|停止|忽略|略過|略过)(?:再)?(?:讀取|读取|讀|读|查看|開啟|打开|存取|访问)?(?:這個|这个|那個|那个|該|该)?(?:資料夾|文件夹|目錄|目录|路徑|路径)/iu;
 const OTHER_MEMORY_SOURCE = /\b(?:workspace|hara|shared|private)\s+(?:memory|memories|notes)\b|(?:工作區|工作区|工作空間|工作空间|共享|私人)(?:的)?(?:記憶|记忆|筆記|笔记)/giu;
-const EXCLUDED_MEMORY_REQUEST = /^\s*(?:please\s+|請|请)?(?:don['’]t\b|do not\b|ignore\b|skip\b|別|别|不要|不用|無須|无需|略過|略过)/iu;
+const EXCLUDED_MEMORY_REQUEST = /^\s*(?:(?:please|you|this time)\s+|請|请|這次|这次|本次)*(?:don['’]t\b|do not\b|no need\b|ignore\b|skip\b|別|别|不要|不用|無須|无需|略過|略过)/iu;
+const COORDINATED_MEMORY_SOURCES = /^\s*(?:(?:and|or|nor)(?:\s+the)?\b|或|和|以及|及|與|与)\s*$/iu;
 
 function outsideFolder(message: string, roots: readonly string[]) {
   const paths: { path: string; start: number; end: number }[] = [];
@@ -65,8 +66,14 @@ export function workspaceFolderLookup(message: string, roots: readonly string[])
   // tool call is about the folder. Leave the ordinary lookup evidence and gate in charge.
   if ([...before, linked ? "" : following, ...remaining].some(clause => {
     const sources = [...clause.matchAll(OTHER_MEMORY_SOURCE)];
-    if (sources.length !== 1) return sources.length > 1;
-    return !EXCLUDED_MEMORY_REQUEST.test(clause.slice(0, sources[0].index));
+    if (!sources.length) return false;
+    if (!EXCLUDED_MEMORY_REQUEST.test(clause.slice(0, sources[0].index))) return true;
+    // A single exclusion can cover a list of sources. Any intervening request
+    // or uncertain linkage leaves the ordinary lookup gate in charge.
+    return sources.slice(1).some((source, index) => {
+      const previous = sources[index];
+      return !COORDINATED_MEMORY_SOURCES.test(clause.slice(previous.index + previous[0].length, source.index));
+    });
   })) return;
   const scope = (direct + " " + linked).normalize("NFKC").toLowerCase();
   const scopedTerms = new Set(topicTerms(scope));
