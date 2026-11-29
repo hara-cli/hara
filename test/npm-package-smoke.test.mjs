@@ -529,7 +529,7 @@ function workflowJob(source, name) {
   return heading[0] + (next < 0 ? body : body.slice(0, next));
 }
 
-function packageSmokeStep(job) {
+function packageSmokeStep(job, packDestination = false) {
   const command = "node scripts/npm-package-smoke.mjs";
   const index = job.indexOf(command);
   assert.ok(index >= 0, "the job must execute the actual packed-package smoke");
@@ -539,7 +539,9 @@ function packageSmokeStep(job) {
   const next = job.indexOf("\n      - ", index);
   const step = job.slice(start, next < 0 ? undefined : next);
   assert.match(step, /^        shell: bash\r?$/mu);
-  assert.match(step, /^        run: node scripts\/npm-package-smoke\.mjs --cache "\$\(npm config get cache\)"\r?$/mu,
+  const expectedCommand = '        run: node scripts/npm-package-smoke.mjs --cache "$(npm config get cache)"'
+    + (packDestination ? ' --pack-destination "$RUNNER_TEMP/hara-verified-package"' : "");
+  assert.ok(step.split(/\r?\n/u).includes(expectedCommand),
     "run the gate directly, with cache reuse and no shell failure suppression");
   assert.doesNotMatch(step, /^\s*(?:if|continue-on-error):/mu,
     "package verification must not be conditional or allowed to fail");
@@ -568,29 +570,26 @@ test("CI gates real npm package installation on Node, Windows and every native-p
 test("npm publication requires the reusable native CI and a successful local artifact gate before upload", () => {
   const workflow = readFileSync(new URL("../.github/workflows/publish-npm.yml", import.meta.url), "utf8");
   const verify = workflowJob(workflow, "verify");
+  const pack = workflowJob(workflow, "pack");
   const publish = workflowJob(workflow, "publish");
+  const guard = readFileSync(new URL("../.github/scripts/verify_npm_release.py", import.meta.url), "utf8");
   assert.match(verify, /uses: \.\/\.github\/workflows\/ci\.yml/u);
-  assert.match(publish, /^    needs: verify\r?$/mu);
-  assert.doesNotMatch(publish, /^    (?:if|continue-on-error):/mu);
-  const smoke = publish.indexOf("node scripts/npm-package-smoke.mjs --cache");
-  const retainedCheck = publish.indexOf("node scripts/npm-package-smoke.mjs --verify-retained");
-  const tests = publish.indexOf("run: npm test");
-  const upload = publish.indexOf('npm publish "$verified_tarball" --ignore-scripts --registry');
-  assert.ok(tests >= 0 && smoke > tests, "the packed-package gate follows the full source regression suite");
-  assert.ok(retainedCheck > smoke && upload > retainedCheck,
-    "npm upload must publish the retained archive only after checking its accepted digest");
-  assert.equal(publish.split("npm publish ").length - 1, 1, "there must be no alternate unverified publication path");
-  const gateStart = publish.lastIndexOf("\n      - ", smoke);
-  const gateEnd = publish.indexOf("\n      - ", smoke);
-  assert.ok(gateStart >= 0 && gateEnd > gateStart);
-  const gate = publish.slice(gateStart, gateEnd);
-  assert.match(gate, /^        shell: bash\r?$/mu);
-  assert.match(gate,
-    /^        run: node scripts\/npm-package-smoke\.mjs --cache "\$\(npm config get cache\)" --pack-destination "\$RUNNER_TEMP\/hara-verified-package"\r?$/mu);
-  assert.doesNotMatch(gate, /^\s*(?:if|continue-on-error):/mu);
-  assert.match(publish,
-    /^          verified_tarball="\$\(node scripts\/npm-package-smoke\.mjs --verify-retained "\$RUNNER_TEMP\/hara-verified-package"\)"\r?$/mu);
-  assert.ok(publish.indexOf("set +e") > retainedCheck,
-    "retained artifact verification must fail the step before idempotent npm upload handling begins");
+  assert.match(pack, /^    needs: \[admit, verify\]\r?$/mu);
+  assert.match(publish, /^    needs: \[admit, verify, pack\]\r?$/mu);
+  assert.doesNotMatch(pack + publish, /^\s*continue-on-error:/mu);
+  const smoke = packageSmokeStep(pack, true);
+  const tests = pack.indexOf("run: npm test");
+  const receipt = pack.indexOf("verify_npm_release.py pack-receipt");
+  const artifact = pack.indexOf("uses: actions/upload-artifact@");
+  assert.ok(tests >= 0 && smoke > tests && receipt > smoke && artifact > receipt,
+    "the full suite, package smoke and byte binding must precede the artifact upload");
+  assert.match(publish, /^\s+PACK_ARTIFACT_ID: \$\{\{ needs\.pack\.outputs\.artifact_id \}\}\r?$/mu);
+  assert.match(publish, /^\s+PACK_ARCHIVE_SHA: \$\{\{ needs\.pack\.outputs\.archive_sha \}\}\r?$/mu);
+  assert.match(publish, /^\s+PACK_SHA: \$\{\{ needs\.pack\.outputs\.sha \}\}\r?$/mu);
+  assert.match(publish, /^        run: python3 -I -B control\/\.github\/scripts\/verify_npm_release\.py publish\r?$/mu);
+  const publishJob = guard.slice(guard.indexOf("\ndef publish_job("), guard.indexOf("\ndef main("));
+  assert.match(publishJob, /verified_archive\(raw, binding, upstream\)[\s\S]*publish_once\(binding, record,/u);
+  assert.match(publishJob, /prepare=lambda: verify_local_tgz\(tar, record\),\s+publish=lambda stamp: publish_prepared_tgz\(command, tar, stamp,/u);
+  assert.equal([...guard.matchAll(/npm_command\(command \+ \["publish", str\(tar\), "--ignore-scripts", "--registry", REGISTRY\]/gu)].length, 1);
   assert.doesNotMatch(publish, /npm pack(?:\s|$)/u, "publication must not repack after acceptance");
 });
