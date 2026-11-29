@@ -31,7 +31,7 @@ import { workspaceTaskHistory, workspaceTaskProjection, workspaceWakeData, type 
 import { historyChars } from "../agent/context-budget.js";
 import type { ToolResult } from "../providers/types.js";
 import type { WorkspaceContextObservation } from "./context-audit.js";
-import { WorkspaceExecutionAudit, type WorkspaceExecutionError } from "./execution-audit.js";
+import { describeWorkspaceToolFailure, WorkspaceExecutionAudit, type WorkspaceExecutionError } from "./execution-audit.js";
 import type { RuntimeStageRecorder } from "./runtime-stage-events.js";
 import type { WorkspaceUserInteraction, WorkspaceUserQuestion } from "./user-interaction.js";
 
@@ -522,6 +522,7 @@ export function executeWorkspaceTool<T>(permit: WorkspaceRunPermit, name: string
     const targetLabel = runtimeToolTargetLabel(name, toolInput);
     const endStage = runtimeStageObserve(state, () => state.runtimeStages?.beginEvent("tool_call", { call: state.usage.toolCalls, toolName: name, ...(targetLabel ? { targetLabel } : {}) }));
     let outcome: "completed" | "error" | "cancelled" = "error", errorKind: WorkspaceExecutionError = "thrown";
+    let failureError: unknown;
     try {
       state.assertLive();
       const result = state.boundaryExecution
@@ -531,11 +532,14 @@ export function executeWorkspaceTool<T>(permit: WorkspaceRunPermit, name: string
       state.interaction?.observe(name, result, failed, toolInput);
       outcome = failed ? "error" : "completed"; errorKind = failed ? "tool_error" : null; return result;
     } catch (error) {
+      failureError = error;
       state.interaction?.observe(name, undefined, true); throw error;
     } finally {
       if (state.signal.aborted) { outcome = "cancelled"; errorKind = "cancelled"; }
       runtimeStageObserve(state, () => endStage?.(outcome, outcome === "error" ? "runtime_failed" : undefined));
-      state.audit.finish(auditIndex, performance.now() - callStarted, outcome, errorKind);
+      const toolFailure = outcome === "error" ? describeWorkspaceToolFailure(
+        state.options?.extraTools?.find(tool => tool.name === name), targetLabel, failureError) : undefined;
+      state.audit.finish(auditIndex, performance.now() - callStarted, outcome, errorKind, null, toolFailure);
     }
   });
   state.toolTail = operation.then(() => undefined, () => undefined);

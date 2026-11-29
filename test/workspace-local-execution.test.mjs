@@ -180,6 +180,36 @@ test("each physical tool has a start/end and its own attempt number, including r
   assert.ok(rows.every(row=>row.endedAt>=row.startedAt&&row.durationMs>=0));assert.equal(JSON.stringify(audit.read()).includes(marker),false);
  }finally{await a.close();}
 });
+test("governed tool failures retain safe per-call facts without retrying side effects or saving raw errors", async () => {
+ const make = (name, kind, extra = {}) => ({ name, kind, description: "Synthetic", input_schema: { type: "object" }, async run() {}, ...extra });
+ const read = make("workspace_read", "read"), write = make("workspace_write", "edit");
+ const external = make("external_read_fixture", "read", { trustBoundary: "external" });
+ const a = fixture(async () => reply("unused"), [read, write, external]);
+ const privateText = "SYNTHETIC_EXCEPTION_WITH_PRIVATE_PATH_AND_SECRET";
+ try {
+  beginWorkspaceGovernedRun(a.permit, a.options, "pi");
+  const fail = (tool, path, code) => executeWorkspaceTool(a.permit, tool.name, async () => {
+   throw Object.assign(new Error(privateText), { code });
+  }, undefined, { path });
+  await assert.rejects(fail(read, "/private/example/README.md", "ETIMEDOUT"), new RegExp(privateText));
+  await assert.rejects(fail(read, "/private/example/.env", "EACCES"), new RegExp(privateText));
+  await assert.rejects(fail(write, "/private/example/file.txt", "ETIMEDOUT"), new RegExp(privateText));
+  await assert.rejects(fail(external, "/private/example/file.txt", "ECONNRESET"), new RegExp(privateText));
+  assert.equal(await executeWorkspaceTool(a.permit, read.name, async () => "Error: EACCES raw tool reply"), "Error: EACCES raw tool reply");
+  const persisted = new WorkspaceExecutionAudit(a.storage, a.binding.runId, a.binding.agent.agentId).read();
+  assert.deepEqual(persisted.operations.map(({ name, call, toolFailure }) => [name, call, toolFailure]), [
+   ["workspace_read", 1, { action: "read", target: "README.md", cause: "transient", outcome: "failed", retryable: true }],
+   ["workspace_read", 2, { action: "read", cause: "permission", outcome: "failed", retryable: false }],
+   ["workspace_write", 3, { action: "edit", target: "file.txt", cause: "unknown_outcome", outcome: "unknown", retryable: false }],
+   ["external_read_fixture", 4, { action: "read", cause: "unknown_outcome", outcome: "unknown", retryable: false }],
+   ["workspace_read", 5, { action: "read", cause: "unclassified", outcome: "failed", retryable: false }],
+  ]);
+  assert(persisted.operations.every(operation => Number.isSafeInteger(operation.endedAt)));
+  const raw = JSON.stringify(persisted);
+  for (const forbidden of ["/private/example", ".env", privateText, "raw tool reply"]) assert(!raw.includes(forbidden));
+ } finally { await a.close(); }
+});
+
 test("an existing frozen 32k run still stops at its original ceiling and records the failed call",async()=>{
  const a=fixture(async()=>({...reply("over budget"),usage:{input:32000,output:1}}));
  try{

@@ -50,6 +50,12 @@ function safeComponents(parts: string[]): boolean {
     && !/[:\\]/.test(part) && !/^(?:node_modules|library|keychains?|credentials?|secrets?|id_rsa|id_ed25519)(?:\.|$)/i.test(part));
 }
 
+class FolderAuthorizationRequired extends Error {
+  readonly code = "HARA_FOLDER_AUTHORIZATION_REQUIRED";
+
+  constructor() { super("Workspace folder is unavailable; check the folder authorization"); }
+}
+
 function folderUnavailable(): Error {
   return new Error("Workspace folder is unavailable; check the folder authorization");
 }
@@ -126,7 +132,7 @@ export class WorkspaceFolderGrants {
     if (isAbsolute(relativePath) || !safeComponents(parts)) throw folderUnavailable();
     return this.state.withReadLock(() => {
       const grant = this.state.read().grants.find(row => row.id === grantId && row.agentId === agentId);
-      if (!grant) throw folderUnavailable();
+      if (!grant) throw new FolderAuthorizationRequired();
       try {
         const root = this.assertRoot(grant), target = join(root.path, relativePath);
         if (lexicalSensitiveFileReason(target)) throw folderUnavailable();

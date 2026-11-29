@@ -3,16 +3,55 @@ import { withPrivateStateLockSync } from "../security/private-state.js";
 import { readdirSync, rmSync } from "./resource-fs.js";
 import { currentWorkspaceResourceBinding, inspectWorkspaceResourceFile, workspaceResourceDirectory, workspaceStateHome } from "./resource-context.js";
 import type { ProviderRetryEvent } from "../providers/types.js";
+import type { Tool } from "../tools/registry.js";
 import { exact, plain, text, UUID, WorkspaceJsonState } from "./local-state.js";
 import { sameWorkspaceResourceBinding, type WorkspaceResourceBinding, type WorkspaceResourceStorage } from "./resource-context.js";
+import { isSafeRuntimeTargetLabel } from "./runtime-tool-label.js";
 
 type Outcome = "running" | "completed" | "error" | "cancelled";
 export type WorkspaceExecutionError = "provider_error" | "tool_error" | "thrown" | "cancelled" | "budget_exhausted" | null;
+const TOOL_ACTIONS = ["read", "edit", "exec", "computer", "other"] as const;
+const TOOL_FAILURE_CAUSES = ["transient", "permanent", "unknown_outcome", "permission", "auth", "unclassified"] as const;
+export interface WorkspaceToolFailure {
+  action: typeof TOOL_ACTIONS[number];
+  cause: typeof TOOL_FAILURE_CAUSES[number];
+  target?: string;
+  outcome: "failed" | "unknown";
+  retryable: boolean;
+}
+
+export function describeWorkspaceToolFailure(tool: Tool | undefined, target: string | undefined, error: unknown): WorkspaceToolFailure {
+  const action = tool?.kind ?? "other";
+  const visible = isSafeRuntimeTargetLabel(target) ? { target } : {};
+  if (action !== "read" || tool?.trustBoundary === "external" || tool?.classify) {
+    return { action, ...visible, cause: "unknown_outcome", outcome: "unknown", retryable: false };
+  }
+  // Only classify a registered read's fixed error code. Never interpret raw tool replies.
+  let code: unknown;
+  try { if (error instanceof Error) code = Object.getOwnPropertyDescriptor(error, "code")?.value; }
+  catch { /* Uninspectable errors stay unclassified. */ }
+  let cause: WorkspaceToolFailure["cause"] = "unclassified";
+  if (code === "EACCES" || code === "EPERM" || code === "HARA_FOLDER_AUTHORIZATION_REQUIRED") cause = "permission";
+  else if (code === "ETIMEDOUT" || code === "ECONNRESET" || code === "EAGAIN" || code === "EAI_AGAIN") cause = "transient";
+  else if (code === "ENOENT" || code === "ENOTDIR" || code === "HARA_INVALID_UTF8"
+    || code === "HARA_NOT_REGULAR_FILE" || code === "HARA_FILE_TOO_LARGE") cause = "permanent";
+  return { action, ...visible, cause, outcome: "failed", retryable: cause === "transient" };
+}
+
+function validToolFailure(row: unknown): boolean {
+  return plain(row) && exact(row, ["action", "cause", "outcome", "retryable", ...(Object.hasOwn(row, "target") ? ["target"] : [])])
+    && TOOL_ACTIONS.some(action => action === row.action) && TOOL_FAILURE_CAUSES.some(cause => cause === row.cause)
+    && (row.outcome === "unknown" ? row.cause === "unknown_outcome" : row.outcome === "failed" && row.action === "read" && row.cause !== "unknown_outcome")
+    && row.retryable === (row.outcome === "failed" && row.cause === "transient")
+    && (!Object.hasOwn(row, "target") || isSafeRuntimeTargetLabel(row.target));
+}
+
 type Retry = Pick<ProviderRetryEvent, "attempt" | "nextAttempt" | "kind" | "delayMs" | "elapsedMs"> & { status: number | null };
 export interface WorkspaceExecutionObservation {
   kind: "model" | "tool"; call: number; name: string; startedAt: number; endedAt: number | null;
   durationMs: number | null; outcome: Outcome; error: WorkspaceExecutionError;
   status: number | null; retryCount: number; retries: Retry[];
+  toolFailure?: WorkspaceToolFailure;
 }
 interface Audit { revision: number; resourceBinding: WorkspaceResourceBinding; runId: string; agentId: string; operations: WorkspaceExecutionObservation[] }
 const nonnegative = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
@@ -21,7 +60,9 @@ const nullableNumber = (value: unknown) => value === null || nonnegative(value);
 const keys = ["kind", "call", "name", "startedAt", "endedAt", "durationMs", "outcome", "error", "status", "retryCount", "retries"];
 const retryKeys = ["attempt", "nextAttempt", "kind", "delayMs", "elapsedMs", "status"];
 function valid(row: unknown): boolean {
-  return plain(row) && exact(row, keys) && ["model", "tool"].includes(String(row.kind))
+  return plain(row) && exact(row, Object.hasOwn(row, "toolFailure") ? [...keys, "toolFailure"] : keys)
+    && (!Object.hasOwn(row, "toolFailure") || row.kind === "tool" && row.outcome === "error" && validToolFailure(row.toolFailure))
+    && ["model", "tool"].includes(String(row.kind))
     && nonnegative(row.call) && row.call > 0 && typeof row.name === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(row.name)
     && nonnegative(row.startedAt) && nullableNumber(row.endedAt) && nullableNumber(row.durationMs)
     && ["running", "completed", "error", "cancelled"].includes(String(row.outcome))
@@ -75,7 +116,7 @@ export function pruneWorkspaceExecutionAudits(storage: WorkspaceResourceStorage,
 }
 
 /** Persist the start before dispatch and the end after physical settlement, including late cancellation.
- * Never retain arguments, output, prompt, reasoning, model names, paths or raw exception messages.
+ * Never retain arguments, output, prompt, reasoning, model names, full paths or raw exceptions.
  * Repeated tool executions are separate call rows; tools are never automatically retried here. */
 export class WorkspaceExecutionAudit {
   private readonly state: WorkspaceJsonState<Audit>;
@@ -100,8 +141,9 @@ export class WorkspaceExecutionAudit {
       elapsedMs: event.elapsedMs, status: event.status ?? null,
     }] }));
   }
-  finish(index: number, durationMs: number, outcome: Exclude<Outcome, "running">, error: WorkspaceExecutionError, status: number | null = null): void {
-    this.update(index, row => ({ ...row, endedAt: Math.max(row.startedAt, Date.now()), durationMs: Math.max(0, Math.round(durationMs)), outcome, error, status }));
+  finish(index: number, durationMs: number, outcome: Exclude<Outcome, "running">, error: WorkspaceExecutionError, status: number | null = null, toolFailure?: WorkspaceToolFailure): void {
+    this.update(index, row => ({ ...row, endedAt: Math.max(row.startedAt, Date.now()), durationMs: Math.max(0, Math.round(durationMs)),
+      outcome, error, status, ...(toolFailure ? { toolFailure } : {}) }));
   }
   private update(index: number, change: (row: WorkspaceExecutionObservation) => WorkspaceExecutionObservation): void {
     const before = this.state.read(), row = before.operations[index];
