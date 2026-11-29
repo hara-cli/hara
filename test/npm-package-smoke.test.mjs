@@ -546,12 +546,28 @@ function assertOneGuardedPublish(workflow) {
   assert.deepEqual(Object.keys(guard).sort(), ["env", "name", "run"], "the verified publish guard must run unconditionally");
   assert.equal(guard.run, entrypoint);
   assert.equal(Object.values(jobs).flatMap(job => job.steps ?? []).filter(step => step.run?.trim() === entrypoint).length, 1);
-  for (const [name, job] of Object.entries(jobs)) {
-    if (name === "publish") continue;
-    for (const step of job.steps ?? []) {
-      assert.doesNotMatch(step.run ?? "", /\bnpm(?:\.cmd|\.exe|-cli\.js)?['"]?\s+['"]?publish\b/iu,
-        "direct npm publication is forbidden in " + name);
-    }
+  // Freeze the shell entry points outside publish. The syntax of a second
+  // publication command must not determine whether the workflow is accepted.
+  const approvedRuns = {
+    admit: ["python3 -I -B control/.github/scripts/verify_npm_release.py admit"],
+    verify: [],
+    pack: [
+      "python3 -I -B control/.github/scripts/verify_npm_release.py verify-source",
+      [
+        "npm install --global --ignore-scripts --no-audit --no-fund npm@12.1.0",
+        'npm_version="$(npm --version)"',
+        '[[ "$npm_version" == "12.1.0" ]]',
+      ].join("\n"),
+      "npm ci",
+      "bash .github/scripts/audit-production.sh",
+      "npm test",
+      'node scripts/npm-package-smoke.mjs --cache "$(npm config get cache)" --pack-destination "$RUNNER_TEMP/hara-verified-package"',
+      "python3 -I -B control/.github/scripts/verify_npm_release.py pack-receipt",
+    ],
+  };
+  for (const [name, runs] of Object.entries(approvedRuns)) {
+    const actual = (jobs[name].steps ?? []).filter(step => step.run !== undefined).map(step => step.run.trim());
+    assert.deepEqual(actual, runs, "unexpected shell command in non-publishing job " + name);
   }
 }
 
@@ -640,10 +656,14 @@ test("extra publish steps and a conditional publish guard are rejected", () => {
 test("direct npm publication is rejected outside the guarded publish job", () => {
   const workflow = readFileSync(new URL("../.github/workflows/publish-npm.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
   const heading = "      - name: Smoke the packed npm package before upload\n";
-  for (const extra of ["      - run: npm publish\n", "      - run: |\n          'npm' publish\n"]) {
+  for (const extra of [
+    "      - run: npm publish\n",
+    "      - run: |\n          'npm' publish\n",
+    "      - run: npm --ignore-scripts publish ./fixture.tgz\n",
+  ]) {
     const changed = workflow.replace(heading, extra + heading);
     assert.notEqual(changed, workflow);
-    assert.throws(() => assertOneGuardedPublish(changed), /direct npm publication is forbidden in pack/);
+    assert.throws(() => assertOneGuardedPublish(changed), /unexpected shell command in non-publishing job pack/);
   }
 });
 
