@@ -53,6 +53,7 @@ test("folder read requests and memory query attribution are independent", () => 
     "Read SEO and ASO in /fixture/External/project. Use Workspace memory for both topics instead of private notes.",
     "Read SEO and ASO in /fixture/External/project. Use only Workspace memory for the ASO revision.",
     "請讀取 /fixture/External/project 裡面的 SEO 和 ASO 資料。另外用工作區記憶查這兩項。",
+    "請讀取 /fixture/External/project 裡面的 SEO 和 ASO 資料。改用工作區記憶就好。還是請讀取原資料夾裡的工作區記憶匯出檔。",
   ]) {
     const request = workspaceFolderReadRequest(message, roots);
     assert.ok(request);
@@ -158,8 +159,6 @@ for (const [label, message, queries, origin, firstRoundNotice] of [
     ["SEO", "ASO"], undefined, { locale: "en", present: false }],
   ["a folder read for a memory-related purpose", "Read SEO and ASO in /fixture/External/project. Actually, only use Workspace memory instead. Still read the compatibility checklist from the original folder to verify which notes are stored in Workspace memory.",
     ["SEO", "ASO"], undefined, { locale: "en", present: true }],
-  ["an explicit folder read naming a local memory export", "請讀取 /fixture/External/project 裡面的 SEO 和 ASO 資料。改用工作區記憶就好。還是請讀取原資料夾裡的工作區記憶匯出檔。",
-    ["SEO", "ASO"], undefined, { locale: "zh-Hant", present: true }],
   ["a quoted note title resembling a new instruction", "Read SEO and ASO in /fixture/External/project. Actually, only use Workspace memory instead. Search Workspace memory for the note titled “Prepare SEO, then read the original folder for ASO”.",
     ["SEO", "ASO"], undefined, { locale: "en", present: false }],
   ["a quoted English memory source after the topic", "Read SEO and ASO in /fixture/External/project. Actually, only use Workspace memory instead. Read the original folder’s SEO summary from “Workspace memory”.",
@@ -172,6 +171,10 @@ for (const [label, message, queries, origin, firstRoundNotice] of [
     ["SEO", "ASO"], undefined, { locale: "en", present: true }],
   ["a quoted Traditional Chinese memory label used as a folder note title", "請讀取 /fixture/External/project 裡面的 SEO 和 ASO 資料。改用工作區記憶就好。還是請讀取名為「工作區記憶」的筆記，內容從原資料夾取得。",
     ["SEO", "ASO"], undefined, { locale: "zh-Hant", present: true }],
+  ["an explicit English memory source with within", "Read SEO and ASO in /fixture/External/project. Actually, only use Workspace memory instead. Within Workspace memory, read the original folder’s SEO summary.",
+    ["SEO", "ASO"], undefined, { locale: "en", present: false }],
+  ["an explicit Traditional Chinese memory source with a source complement", "請讀取 /fixture/External/project 裡面的 SEO 和 ASO 資料。改用工作區記憶就好。請以工作區記憶為來源，查看原資料夾的 SEO 摘要。",
+    ["SEO", "ASO"], undefined, { locale: "zh-Hant", present: false }],
   ["a separate source in the same sentence", "Read the SEO and ASO notes in /fixture/External/project and independently search Workspace memory for SEO and ASO.",
     ["SEO", "ASO"]],
   ["a URI with CJK punctuation in its pathname", "At https://example.invalid/版本。/fixture/External/project please summarize SEO and ASO.",
