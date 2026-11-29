@@ -2092,6 +2092,8 @@ export class LocalWorkspaceHost {
     scheduledConnection?: ScopedRunConnection, timing?: { receivedAt: number; client?: MessageTimingInput },
     commandExecution?: { control: WorkspaceAgentCommandControl; intake: AgentCommandIntake }, assertTransport?: () => void, startFresh = false) {
     if (this.closing || this.updateLease || !messageBody(message) || !UUID.test(requestId)) throw new Error("invalid Workspace message or closing/updating Host");
+    // The request keeps its original view while credentials are resolved and the run is admitted.
+    const selectionEpoch = this.clients.get(clientId)?.epoch;
     if (this.lifecycleChanges.has(JSON.stringify([workspaceId, agentId]))) throw new Error("Colleague lifecycle is changing; no new attempt admitted");
     if (this.options.boundaryCommandControl && !commandExecution) throw new AgentBoundaryContractError("AUTHORITY_UNVERIFIED", "control.commandRequired");
     const commandFacts = commandExecution && agentCommandIntakeFacts(commandExecution.intake, commandExecution.control);
@@ -2339,13 +2341,13 @@ export class LocalWorkspaceHost {
         if (discardPaused) interaction.discardPausedToolQuestion(answeredQuestionId);
         else interaction.answer(answeredQuestionId, new WorkspaceTreeBudget(context.storage, binding.lineage.rootRunId ?? binding.runId, binding.budget, binding.lineage.depth === 1).read().usage.modelCalls);
       }
-      job = { id: binding.runId, workspaceId, agentId, clientId, context, store, value, lease, controller, ...(channel ? { channelId: channel.id } : {}),
+      job = { id: binding.runId, workspaceId, agentId, clientId, selectionEpoch, context, store, value, lease, controller, ...(channel ? { channelId: channel.id } : {}),
         signal: parent ? AbortSignal.any([controller.signal, parent.signal, ...(parentSignal ? [parentSignal] : [])]) : controller.signal, binding, promise: Promise.resolve(), closed: false };
       const owned = job, tree = new WorkspaceTreeBudget(context.storage, binding.lineage.rootRunId ?? binding.runId, binding.budget, binding.lineage.depth === 1);
       const needsLegacyProject = !binding.project.volumeId || binding.agent.runtimeId === "codex";
       const observedProject = needsLegacyProject ? captureWorkspaceProjectIdentity(binding.project.root) : binding.project;
       const legacyProjectDev = needsLegacyProject && observedProject.volumeId ? context.homes.legacyDeviceForProject(agentId, observedProject) : undefined;
-      owned.messageTiming = messageTiming; owned.requestId = requestId; owned.selectionEpoch = this.clients.get(clientId)?.epoch;
+      owned.messageTiming = messageTiming; owned.requestId = requestId;
       if (!parent && !channel && !scheduledConnection && origin.channel === "rpc"
         && (origin.source === "ui" || origin.source === "legacy_rpc" || origin.source === "cli")) {
         owned.folderUserMessage = { id: requestId, text: message };

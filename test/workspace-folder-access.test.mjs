@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { WebSocket } from "ws";
 import { startLocalWorkspaceServe } from "../dist/serve/local-workspace.js";
 import { MemoryCredentialVault } from "../dist/workspace/credential-vault.js";
+import { adaptCredentialVault } from "../dist/workspace/credential-vault-host.js";
 
 const mac = { skip: process.platform !== "darwin" };
 const cap = "workspace.folder-access.read.v1", liveCap = "workspace.live-trace.v1";
@@ -23,7 +24,7 @@ async function until(callback) {
   throw new Error("Folder access fixture did not settle");
 }
 
-async function fixture(t) {
+async function fixture(t, { beforeAdmission, firstTurnGate } = {}) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), "hara-folder-access-")));
   const create = (name, contents) => {
     const path = join(home, name);
@@ -36,11 +37,26 @@ async function fixture(t) {
   const first = create("first", "Private synthetic first file");
   const second = create("second", "Private synthetic second file");
   const observed = [];
+  const vault = adaptCredentialVault(new MemoryCredentialVault());
+  const releaseVault = Promise.withResolvers();
+  let pauseVault = false;
+  let enteredVault = false;
+  const asyncCredentialVault = { ...vault, async get(ref, call) {
+    if (pauseVault) {
+      enteredVault = true;
+      await releaseVault.promise;
+    }
+    return vault.get(ref, call);
+  } };
   const handle = await startLocalWorkspaceServe({ host: "127.0.0.1", port: 0 }, { root, mode: "workspace", version: "fixture",
-    hostHome: root, discoveryHome: home, legacySourceHome: root, credentialVault: new MemoryCredentialVault(),
+    hostHome: root, discoveryHome: home, legacySourceHome: root, asyncCredentialVault,
     providerFactory(_connection, binding) {
       return { id: "openai", model: binding.model, async turn(args) {
         observed.push(args);
+        if (firstTurnGate) {
+          await firstTurnGate;
+          return done;
+        }
         if (observed.length === 1) return tool("workspace_folder_request", { path: first });
         const frame = args.history.findLast(row => row.role === "tool");
         const response = frame?.results?.find(row => row.name === "workspace_folder_request");
@@ -98,7 +114,21 @@ async function fixture(t) {
   } });
   await select(rpc, agent.agentId);
   const messageId = randomUUID();
-  const run = await rpc("workspace.session.send", { ...view, requestId: messageId, source: "ui", message: `Read the folder "${first}".` });
+  pauseVault = Boolean(beforeAdmission);
+  const send = rpc("workspace.session.send", { ...view, requestId: messageId, source: "ui", message: `Read the folder "${first}".` });
+  if (beforeAdmission) {
+    try {
+      await until(() => enteredVault);
+      await beforeAdmission({ rpc, view, mainId: workspace.selectedAgentId });
+    } catch (error) {
+      releaseVault.resolve();
+      await send.catch(() => {});
+      throw error;
+    } finally {
+      releaseVault.resolve();
+    }
+  }
+  const run = await send;
   const card = () => get(rpc, agent.agentId).then(row => row.conversation.folderAccessRequest);
   const respond = (id, decision, extra = {}, client = rpc) => client("workspace.folder-access.respond", {
     ...view, runId: run.runId, requestId: id, decision, ...extra,
@@ -120,6 +150,7 @@ test("only the originating view can approve; a new folder requires fresh review 
   assert.equal(waiting.phase, "waiting");
   assert.equal(waiting.steps, 1);
   assert.equal(JSON.stringify(waiting).includes(a.first), false);
+  assert.equal((await a.get(a.rpc, a.agent.agentId)).conversation.liveTrace?.report.runId, a.run.runId);
   await assert.rejects(a.rpc("workspace.session.send", { ...a.view, requestId: randomUUID(), message: "可以" }), /still running/);
   await assert.rejects(a.respond(card.id, "allow_task", { path: a.second }), /unsupported/);
   const foreign = await a.connect();
@@ -163,6 +194,34 @@ test("only the originating view can approve; a new folder requires fresh review 
   assert.equal(JSON.parse(choice.content).label, "second");
   assert.deepEqual((await a.list()).grants, []);
   await assert.rejects(a.respond(replacement.id, "allow_kept"), /another view|changed/);
+});
+
+test("a pending send keeps live trace bound to the view before credential resolution", mac, async t => {
+  const firstTurn = Promise.withResolvers();
+  let a;
+  let running;
+  try {
+    a = await fixture(t, {
+      firstTurnGate: firstTurn.promise,
+      async beforeAdmission({ rpc, view, mainId }) {
+        await rpc("workspace.agent.select", { ...view, agentId: mainId });
+        await rpc("workspace.agent.select", view);
+      },
+    });
+    await until(() => a.observed.length > 0);
+    running = (await a.get(a.rpc, a.agent.agentId)).conversation;
+  } finally {
+    firstTurn.resolve();
+  }
+  await a.settle();
+  const settled = (await a.get(a.rpc, a.agent.agentId)).conversation;
+  assert.equal(running.state, "running");
+  assert.equal(settled.runId, a.run.runId);
+  assert.deepEqual({
+    snapshot: running.liveTrace?.report.runId,
+    notifications: a.rpc.traces.filter(trace => trace.report.runId === a.run.runId).map(trace => trace.phase),
+  }, { snapshot: undefined, notifications: [] });
+  assert(settled.history.some(row => row.role === "assistant" && row.text === done.text));
 });
 
 test("a replaced folder issues a new review and a checked remembered grant survives the attempt", mac, async t => {
