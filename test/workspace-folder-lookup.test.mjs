@@ -21,6 +21,7 @@ test("an explicit folder outside both granted roots can be recognized without fi
   assert.equal(workspaceFolderOutsideRoots("請比較 /fixture/External/project，另查：/fixture/workspace/notes", roots), false);
   assert.equal(workspaceFolderOutsideRoots("請讀取 /fixture/External/project、/fixture/workspace/notes 裡面的 SEO 資料", roots), false);
   assert.equal(workspaceFolderOutsideRoots("https://example.invalid/items:/fixture/External/project summarize the SEO notes", roots), false);
+  assert.equal(workspaceFolderOutsideRoots("https://example.invalid/O'Reilly:/fixture/External/project summarize the SEO notes", roots), false);
   assert.equal(workspaceFolderOutsideRoots("請讀取「/fixture/Team、Notes/資料」", ["/fixture/Team、Notes"]), false);
 });
 
@@ -31,7 +32,11 @@ test("the exception applies to topics bound to the named folder", () => {
   assert.equal(explicit?.("/fixture/External/project"), true);
   assert.equal(explicit?.("maintainer"), false);
   assert.equal(explicit?.("project"), false);
+  assert.equal(explicit?.("SEO 作者"), false);
+  assert.equal(explicit?.("SEO 版本"), false);
+  assert.equal(workspaceFolderLookup("請讀取 /fixture/External/project 裡面的 SEO 作者。", roots)?.("SEO 作者"), true);
   assert.equal(workspaceFolderLookup("Leave /fixture/External/project alone. Read the old onboarding notes.", roots), undefined);
+  assert.equal(workspaceFolderLookup("Read the SEO notes in /fixture/External/project. Never mind, ignore that folder.", roots), undefined);
   assert.equal(workspaceFolderLookup("請不要讀 /fixture/External/project，另外找維護者。", roots), undefined);
 });
 
@@ -78,11 +83,17 @@ for (const [label, message, queries, origin] of [
     ["SEO handbook maintainer", "ASO handbook revision"]],
   ["an explicit withdrawal after the folder request", "Read the SEO and ASO notes in /fixture/External/project. Actually, do not read that folder. Find SEO and ASO in Workspace memory.",
     ["SEO", "ASO"]],
+  ["an independent memory lookup for Chinese short words", "請讀取 /fixture/External/project 裡面的 SEO 和 ASO 資料。另查工作區記憶裡的 SEO 作者與 ASO 版本。",
+    ["SEO 作者", "ASO 版本"]],
+  ["two explicitly different sources for identical topics", "Read the SEO and ASO notes in /fixture/External/project. Separately search Workspace memory for SEO and ASO.",
+    ["SEO", "ASO"]],
+  ["a later instruction to ignore the named folder", "Read the SEO and ASO notes in /fixture/External/project. Never mind, ignore that folder. Search Workspace memory for SEO and ASO.",
+    ["SEO", "ASO"]],
   ["an internal scheduled turn", "Read the SEO and ASO in /fixture/External/project.", ["SEO", "ASO"],
     { source: "host", channel: "internal", clientId: "schedule:fixture" }],
 ]) {
   test(label + " keeps the original lookup gate", async () => {
-    const { calls, factory } = scripted({ [message]: queries.map(query => call("workspace_memory_search", { query })) });
+    const { calls, factory } = scripted({ [message]: queries.map(query => call("workspace_memory_search", { query, scope: "workspace" })) });
     const fixture = await setup(1, factory, "controlled");
     const agent = fixture.members[0];
     try {

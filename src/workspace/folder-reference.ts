@@ -6,11 +6,12 @@ const CLAUSE_BREAK = /[.,;!?，。；！？\r\n]|\b(?:and\s+(?:then|also|find|lo
 const READ_REQUEST = /\b(?:read|review|inspect|scan|check|search|summari[sz]e|look (?:at|in|through))\b|讀|读|查看|檢視|检视|掃描|扫描|整理|核對|核对/iu;
 const CONTENT_LINK = /^(?:inside\b|in (?:it|there|that (?:folder|directory))\b|it contains\b|裡面|里面|內有|内有|其中)/iu;
 const EXCLUSION = /\b(?:leave\b.*\balone|don['’]t|do not|ignore|skip)\b|別|别|不要|不用|無須|无需|略過|略过/iu;
-const FOLDER_WITHDRAWAL = /\b(?:do not|don['’]t|stop)\s+(?:read(?:ing)?|open(?:ing)?|inspect(?:ing)?|us(?:e|ing)|access(?:ing)?)\s+(?:it|(?:that|this|the)\s+(?:folder|directory|path))\b|(?:不要|不用|別|别|停止)(?:再)?(?:讀取|读取|讀|读|查看|開啟|打开|存取|访问)(?:這個|这个|那個|那个|該|该)?(?:資料夾|文件夹|目錄|目录|路徑|路径)/iu;
+const FOLDER_WITHDRAWAL = /\b(?:(?:do not|don['’]t|stop)\s+(?:read(?:ing)?|open(?:ing)?|inspect(?:ing)?|us(?:e|ing)|access(?:ing)?)|ignore|forget|skip)\s+(?:it|(?:that|this|the)\s+(?:folder|directory|path))\b|(?:不要|不用|別|别|停止|忽略|略過|略过)(?:再)?(?:讀取|读取|讀|读|查看|開啟|打开|存取|访问)?(?:這個|这个|那個|那个|該|该)?(?:資料夾|文件夹|目錄|目录|路徑|路径)/iu;
+const OTHER_MEMORY_SOURCE = /\b(?:workspace|hara|shared|private)\s+(?:memory|memories|notes)\b|(?:工作區|工作区|工作空間|工作空间|共享|私人)(?:的)?(?:記憶|记忆|筆記|笔记)/iu;
 
 function outsideFolder(message: string, roots: readonly string[]) {
   const paths: { path: string; start: number; end: number }[] = [];
-  const references = /[a-z][a-z0-9+.-]*:\/\/[^\s\x60"'<>，。；！？、）】「」『』“”‘’]+|\x60([^\x60\r\n]+)\x60|"([^"\r\n]+)"|'([^'\r\n]+)'|「([^」\r\n]+)」|『([^』\r\n]+)』|“([^”\r\n]+)”|‘([^’\r\n]+)’|(?:^|[\s(（[【,:;!?，。；：！？、])((?:[a-z]:[\\/]|\\\\|\/(?!\/))[^\s\x60"'<>|,:;!?()[\]{}，。；：！？、）】「」『』“”‘’]*)/giu;
+  const references = /[a-z][a-z0-9+.-]*:\/\/\S+|\x60([^\x60\r\n]+)\x60|"([^"\r\n]+)"|'([^'\r\n]+)'|「([^」\r\n]+)」|『([^』\r\n]+)』|“([^”\r\n]+)”|‘([^’\r\n]+)’|(?:^|[\s(（[【,:;!?，。；：！？、])((?:[a-z]:[\\/]|\\\\|\/(?!\/))[^\s\x60"'<>|,:;!?()[\]{}，。；：！？、）】「」『』“”‘’]*)/giu;
   for (const match of message.matchAll(references)) {
     const bare = match[8];
     // A bare path can end a sentence. Quoted paths preserve punctuation verbatim.
@@ -41,21 +42,25 @@ export function workspaceFolderOutsideRoots(message: string, roots: readonly str
 }
 
 const topicTerms = (text: string) => text.normalize("NFKC").toLowerCase()
-  .match(/[a-z0-9][a-z0-9_-]{2,}|\p{Script=Han}{3,}/gu) ?? [];
+  .match(/[a-z0-9][a-z0-9_-]{2,}|\p{Script=Han}{2,}/gu) ?? [];
 const GENERIC_TOPICS = new Set(["and", "the", "for", "with", "from", "about", "read", "file", "files", "folder",
-  "directory", "project", "work", "memory", "notes", "note", "資料夾", "文件夹", "工作目錄", "工作目录"]);
+  "directory", "project", "work", "memory", "notes", "note", "資料夾", "文件夹", "工作目錄", "工作目录",
+  "記憶", "记忆", "筆記", "笔记", "資料", "资料"]);
 
 /** Only questions about the named folder get the exception. A later independent clause and an
  * instruction to leave the folder alone supply no topics for the exception. */
 export function workspaceFolderLookup(message: string, roots: readonly string[]): ((query: string) => boolean) | undefined {
   const reference = outsideFolder(message, roots);
   if (!reference) return;
-  const before = message.slice(0, reference.start).split(CLAUSE_BREAK).at(-1) ?? "";
-  const [after, following = ""] = message.slice(reference.end).split(CLAUSE_BREAK, 2);
-  const direct = before + " " + after;
+  const before = message.slice(0, reference.start).split(CLAUSE_BREAK);
+  const [after, following = "", ...remaining] = message.slice(reference.end).split(CLAUSE_BREAK);
+  const direct = (before.pop() ?? "") + " " + after;
   const linked = CONTENT_LINK.test(following.trimStart()) ? following : "";
   if (EXCLUSION.test(direct) || EXCLUSION.test(linked) || FOLDER_WITHDRAWAL.test(message.slice(reference.end))
     || (!READ_REQUEST.test(direct) && !linked)) return;
+  // With a separate memory source, even the same search words cannot establish that the
+  // tool call is about the folder. Leave the ordinary lookup evidence and gate in charge.
+  if (OTHER_MEMORY_SOURCE.test([...before, linked ? "" : following, ...remaining].join(" "))) return;
   const scope = (direct + " " + linked).normalize("NFKC").toLowerCase();
   const scopedTerms = new Set(topicTerms(scope));
   return query => {
