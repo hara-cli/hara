@@ -529,7 +529,7 @@ export function executeWorkspaceTool<T>(permit: WorkspaceRunPermit, name: string
         ? await state.boundaryExecution.runTool(name, toolInput, toolCallId, input => execute(input), toolFailed)
         : await execute(toolInput);
       const failed = Boolean(toolFailed?.(result) || (typeof result === "string" && /^Error:/i.test(result)));
-      state.interaction?.observe(name, result, failed, toolInput);
+      state.interaction?.observe(name, result, failed);
       outcome = failed ? "error" : "completed"; errorKind = failed ? "tool_error" : null; return result;
     } catch (error) {
       failureError = error;

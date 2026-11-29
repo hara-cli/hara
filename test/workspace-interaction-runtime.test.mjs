@@ -106,7 +106,7 @@ test("an ambiguous rename target becomes a rename choice card; a true double mis
   assert.equal(plain.lookup("Mori").renameTo, undefined);
   const b = gate(t); b.interaction.prepared();
   b.interaction.observe("workspace_context_lookup", JSON.stringify(plain.lookup("Mori")), false);
-  b.interaction.observe("workspace_memory_search", JSON.stringify({ hits: [] }), false);
+  b.interaction.observe("workspace_context_lookup", JSON.stringify(plain.lookup("Mori")), false);
   assert.equal(b.interaction.question().reason, "lookup_missing");
 });
 

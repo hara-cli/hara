@@ -4,6 +4,7 @@ import type { AgentRoutingClassifierConfig } from "./agent-routing-classificatio
 import { workspaceAgentCommandProtected } from "./agent-command-protection.js";
 import { publicErrorData } from "../i18n/errors.js";
 import { replyCopyLanguage } from "../i18n/reply-language.js";
+import { coreText } from "../i18n/messages.js";
 import { WorkspaceColleagueHomes, WorkspacePrimaryDirectoryError } from "./colleague-homes.js";
 import { WorkspaceColleagueInstructions, COLLEAGUE_INSTRUCTION_FILES, type InstructionDraft, type ColleagueInstructionFile } from "./colleague-instructions.js";
 import { WorkspaceNativeSessions, resettableNativeRuntime } from "./native-session-boundary.js";
@@ -103,6 +104,7 @@ import { parseChatScheduleTime } from "./chat-schedule.js";
 import type { WorkspaceSchedule } from "./features.js";
 import { legacyPolicyAllowsTool } from "./legacy-role-policy.js";
 import { workspaceMemorySearchTool } from "./memory-tool.js";
+import { workspaceFolderReadRequest } from "./folder-reference.js";
 import { WorkspaceLegacyStartup, hasLegacyStartupSource, noLegacyStartup, type LegacyStartupStatus } from "./legacy-startup.js";
 import { WorkspaceLegacyBusiness } from "./legacy-business.js";
 import { WorkspaceLegacyResources } from "./legacy-resources.js";
@@ -1772,7 +1774,7 @@ export class LocalWorkspaceHost {
     job.value.history = liveHistory; // governor owns this mutable transcript; persistence returns a redacted copy
     this.changed(job.workspaceId, job.agentId);
   }
-  private jobTools(job: LocalJob, agent: WorkspaceAgentView): Tool[] {
+  private jobTools(job: LocalJob, agent: WorkspaceAgentView, folderAccessNotice?: (query: string) => string | undefined): Tool[] {
     const assertCurrent = () => { assertWorkspaceRunAdmission(job.permit, job.options!, job.binding.agent.runtimeId); };
     let agentCreateAttempts = 0;
     const bundles = job.context.features.enabledSkills();
@@ -1795,7 +1797,7 @@ export class LocalWorkspaceHost {
     } : undefined;
     const tools = [...(job.extensionAttempt?.tools ?? []), ...localWorkspaceFileTools(job.binding.project.root, assertCurrent, { legacyProject: job.context.project,
       ownHome: job.context.homes.path(agent.agentId), beginWrite: () => beginWorkspaceHostWrite(job.context.project), onWrite: () => invalidateWorkspaceNativeEvidenceForHostWrite(job.context.project) }, folderRead), job.receipts!.tool(), job.startContext!.tool(assertCurrent),
-      workspaceMemorySearchTool((query, limit, scope) => job.context.resources.memory.search(query, job.context.project, limit, scope), assertCurrent),
+      workspaceMemorySearchTool((query, limit, scope) => job.context.resources.memory.search(query, job.context.project, limit, scope), assertCurrent, folderAccessNotice),
       workspaceSkillTool(bundles, (id, version) => { assertCurrent(); if (!isWorkspaceOperationSkill(id, version)) job.context.features.assertSkill(id, version); })];
     tools.push({ name: "workspace_memory_write", description: "Remember bounded facts for this colleague only. Shared notes require workspace_memory_promote and a human card.", kind: "edit",
       input_schema: { type: "object", properties: { content: { type: "string" } }, required: ["content"] }, async run(input, ctx) {
@@ -2206,6 +2208,12 @@ export class LocalWorkspaceHost {
       const provider = new WorkspaceProviderRecovery(context.storage, agentId, channel?.id).observe(selectedProvider, binding.runId);
       // Ordinary C3 prepares dependencies before acceptance. C6 first binds the exclusive claim;
       // any later dependency failure uses the original C4 pre-issuance settlement, never another owner.
+      const directRequest = (origin.source === "ui" && origin.channel === "rpc") || (origin.source === "cli" && origin.channel === "cli");
+      const folderRequest = directRequest && agent.kind === "colleague" && binding.agent.runtimeId === "pi" && !parent && !channel
+        ? workspaceFolderReadRequest(message, [binding.project.root, context.project]) : undefined;
+      const folderNotice = folderRequest ? coreText("core.workspace.folder_read_unavailable", replyCopyLanguage(message)) : undefined;
+      const matchesMemoryQuery = folderRequest?.matchesMemoryQuery;
+      const folderAccessNotice = matchesMemoryQuery ? (query: string) => matchesMemoryQuery(query) ? folderNotice : undefined : undefined;
       const interaction = new WorkspaceUserInteraction(context.storage, binding, task.id, replyCopyLanguage(task.objective));
       // A new task in a human's private conversation sees a bounded view of the same conversation
       // (see recentConversationEligible for each exclusion and its reason).
@@ -2216,7 +2224,6 @@ export class LocalWorkspaceHost {
       const resetStart = recentEligible && resettableNativeRuntime(binding.agent.runtimeId)
         ? new WorkspaceNativeSessions(context.storage, agentId, store.sessionId).latest(binding.agent.runtimeId, value.history.length)?.historyStart ?? 0 : 0;
       const recent = recentEligible ? recentConversation(value.history.slice(resetStart), RECENT_CONVERSATION) : [];
-      interaction.useRecentConversation(recent.map(row => row.text));
       const startContext = prepareWorkspaceStartContext({ storage: context.storage, conversation: recent,
         personalHome: this.options.mode === "workspace" ? this.options.hostHome : undefined,
         workspaceRoots: withWorkspaceAgentMemory(context.storage, agentId, context.project, () => context.resources.memory.roots(context.project)),
@@ -2270,7 +2277,7 @@ export class LocalWorkspaceHost {
       const audit = new WorkspaceContextAudit(context.storage, binding.runId, agentId);
       const configuration = context.resources.agents.resolveTask(binding.agent);
       const tools = (commandExecution ? localWorkspaceFileTools(binding.project.root, () => { assertWorkspaceRunAdmission(owned.permit, owned.options!, binding.agent.runtimeId); },
-        { legacyProject: context.project, ownHome: context.homes.path(agentId), beginWrite: () => beginWorkspaceHostWrite(context.project), onWrite: () => invalidateWorkspaceNativeEvidenceForHostWrite(context.project) }) : this.jobTools(owned, agent))
+        { legacyProject: context.project, ownHome: context.homes.path(agentId), beginWrite: () => beginWorkspaceHostWrite(context.project), onWrite: () => invalidateWorkspaceNativeEvidenceForHostWrite(context.project) }) : this.jobTools(owned, agent, folderAccessNotice))
         .filter(tool => (!commandExecution || isWorkspaceScopedFileTool(tool))
         && legacyPolicyAllowsTool(configuration.toolPolicy, tool.name, tool.kind));
       const agentBoundary = commandExecution ? createAgentBoundaryExecutionGate({ binding, authority: this.authorityForContext(context),
@@ -2347,7 +2354,7 @@ export class LocalWorkspaceHost {
           content: `You are ${configuration.identity.displayName}, a clearly identified Hara AI colleague. ${instructions}${instructionsPolicy}\nUse only this Workspace's supplied tools. Never claim completion without observed evidence.\n` + sharedPolicy
           + `Reply naturally in the user's language. Call AI coworkers 同事, not Pi 同事; pi is only an internal runtime. A greeting needs no tools.\n`
           + `${WORKSPACE_START_CONTEXT_GOVERNANCE}\n${management.policyPrompt}\n`
-          + `When <hara-recent-conversation> is present, read it first: a short follow-up usually continues that same conversation and needs no lookup. Use workspace_context_lookup to resolve names and aliases it does not settle. Core pauses after two unresolved lookups or a recoverable safety checkpoint. Use ask_user for a real problem or material ambiguity; never guess a user answer.\n`
+          + `When <hara-recent-conversation> is present, read it first: a short follow-up usually continues that same conversation and needs no lookup. Use workspace_context_lookup to resolve names and aliases it does not settle. An empty memory search only means no relevant notes were found. Core pauses after two unresolved reference or file lookups or a recoverable safety checkpoint. Use ask_user for a real problem or material ambiguity; never guess a user answer.\n`
           + "For a genuinely ambiguous project/folder, reuse the evidenced projectLocations.options with its otherOption in ask_user. These catalog-only hints do not grant file access; never invent a path or ask for one already identified.\n"
           + `For an explicit new-colleague request, use the bounded startup roster and projectLocations candidates to call agent_create in your FIRST model response. Do not call workspace_skill, agent_list, workspace_receipt_read or ask_user first merely to fill name, role, project or runtime; the human edits missing fields on the card. A project candidate is only a label and does not grant file access. If an existing active colleague clearly matches, suggest reusing that colleague instead. For delegation use agent_contact with an existing exact agentId.\n`
           + `每轮最多建立一位同事。\n`
@@ -2364,6 +2371,7 @@ export class LocalWorkspaceHost {
             content: new WorkspaceColleagueInstructions(context.homes, agentId).prompt(binding.agent.runtimeId) }] : []),
           { id: "workspace-turn", stability: "turn", source: "task", content: [
             owned.startContext.turnPrompt, instructionsReference, sharedTurn,
+            ...(folderNotice ? [`The request identifies a folder outside your admitted read roots. Explain the access limit in your reply, even if no tools are needed: ${folderNotice} Do not ask the user to identify the folder or claim to have read it. Continue any independent work that the available evidence supports.`] : []),
             ...(preloadedCreationSkill ? [`Complete code-shipped help already loaded for this request: ${preloadedCreationSkill.id}@${preloadedCreationSkill.version}, cards/create-colleague.md.\n${management.preloadedNotice}\n${preloadedCreationSkill.files["cards/create-colleague.md"]}`] : []),
           ].filter(Boolean).join("\n\n") }],
         continuationSession: false, // Workspace recovery has its own bounded, fresh-observation wake brief.
