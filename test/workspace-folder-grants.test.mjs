@@ -9,7 +9,7 @@ import { WebSocket } from "ws";
 import { startLocalWorkspaceServe } from "../dist/serve/local-workspace.js";
 import { LocalWorkspaceCatalog } from "../dist/workspace/local-catalog.js";
 import { WorkspaceFolderGrants } from "../dist/workspace/folder-grants.js";
-import { WorkspaceResourceStorage } from "../dist/workspace/resource-context.js";
+import { WorkspaceResourceStorage, workspaceStateHome } from "../dist/workspace/resource-context.js";
 import { localWorkspaceFileTools } from "../dist/workspace/local-tools.js";
 import { MemoryCredentialVault } from "../dist/workspace/credential-vault.js";
 
@@ -147,4 +147,47 @@ test("Workspace owner RPC requires a selected view, current colleague, and expli
     socket.terminate();
     await handle.close();
   }
+});
+
+const externalFixtureParent = process.env.HARA_TEST_EXTERNAL_APFS_FIXTURE_PARENT;
+test("a mounted APFS project grant keeps its volume binding and rejects a replacement folder", {
+  skip: process.platform !== "darwin" || !externalFixtureParent,
+}, t => {
+  const { root, home } = fixture(t);
+  const parent = realpathSync.native(externalFixtureParent);
+  const mount = /^\/Volumes\/[^/]+/u.exec(parent)?.[0];
+  assert(mount && parent.startsWith(mount + "/"), "external fixture parent must be below an existing volume");
+  const external = realpathSync.native(mkdtempSync(join(parent, "hara-grant-test-")));
+  t.after(() => rmSync(external, { recursive: true, force: true }));
+  const folder = dir(join(external, "selected"));
+  writeFileSync(join(folder, "fixture.txt"), "synthetic mounted project");
+  const scope = new LocalWorkspaceCatalog(root).create("First", 1).scope;
+  const store = openStore(root, scope, home);
+  assert.throws(() => store.register("reader", mount, 1), /unavailable/);
+  const alias = join(home, "external-alias");
+  symlinkSync(folder, alias, "dir");
+  const added = store.register("reader", alias, 1), [grant] = added.grants;
+  assert.equal(grant.path, folder);
+  assert.equal(grant.status, "ready");
+  assert.deepEqual(openStore(root, scope, home).list("reader"), added);
+  assert.equal(store.read("reader", grant.id, "fixture.txt", () => {}).text, "synthetic mounted project");
+  const stateStorage = new WorkspaceResourceStorage(root, scope);
+  stateStorage.initialize();
+  const stateFile = stateStorage.run(() => join(workspaceStateHome(), ".hara", "folder-grants.json"));
+  const original = readFileSync(stateFile, "utf8");
+  for (const field of ["volumeId", "hostVolumeId"]) {
+    const different = JSON.parse(original);
+    assert.match(different.grants[0][field], /^apfs:/);
+    different.grants[0][field] = "apfs:00000000-0000-4000-8000-000000000000";
+    writeFileSync(stateFile, JSON.stringify(different));
+    assert.equal(store.list("reader").grants[0].status, "unavailable");
+    assert.throws(() => store.read("reader", grant.id, "fixture.txt", () => {}), /unavailable/);
+  }
+  writeFileSync(stateFile, original);
+  renameSync(folder, join(external, "retired"));
+  dir(folder);
+  writeFileSync(join(folder, "fixture.txt"), "different identity");
+  assert.equal(store.list("reader").grants[0].status, "unavailable");
+  assert.throws(() => store.read("reader", grant.id, "fixture.txt", () => {}), /unavailable/);
+  assert.deepEqual(store.remove("reader", grant.id, added.revision), { revision: 3, grants: [] });
 });

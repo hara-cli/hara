@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { lstatSync, realpathSync } from "node:fs";
+import { accessSync, constants, lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { homedir } from "node:os";
 import { readVerifiedRegularFileSnapshotSync } from "../fs-read.js";
 import { isPersistentFileId, serializePersistentFileId, type PersistentFileId } from "../fs-identity.js";
-import { isProjectVolumeId, projectVolumeId } from "../security/project-volume.js";
+import { isProjectVolumeId, mountedProjectVolumeId, projectVolumeId, startupProjectVolumeId } from "../security/project-volume.js";
 import { lexicalSensitiveFileReason } from "../security/sensitive-files.js";
 import { exact, plain, positive, text, UUID, WorkspaceJsonState } from "./local-state.js";
 import type { WorkspaceResourceStorage } from "./resource-context.js";
@@ -19,6 +19,7 @@ interface FolderGrant {
   agentId: string;
   path: string;
   volumeId: string;
+  hostVolumeId?: string;
   inode: PersistentFileId;
   createdAt: string;
 }
@@ -29,9 +30,10 @@ function parseGrants(value: unknown): GrantState {
     || !Array.isArray(value.grants) || value.grants.length > MAX_GRANTS) throw new Error("Invalid Workspace folder grants");
   const ids = new Set<string>();
   for (const row of value.grants) {
-    if (!plain(row) || !exact(row, ["id", "agentId", "path", "volumeId", "inode", "createdAt"])
+    if (!plain(row) || !exact(row, ["id", "agentId", "path", "volumeId", "inode", "createdAt", ...(Object.hasOwn(row, "hostVolumeId") ? ["hostVolumeId"] : [])])
       || !text(row.id) || !UUID.test(row.id) || ids.has(row.id) || !text(row.agentId)
       || !text(row.path, MAX_PATH) || !isAbsolute(row.path) || !isProjectVolumeId(row.volumeId)
+      || (Object.hasOwn(row, "hostVolumeId") && !isProjectVolumeId(row.hostVolumeId))
       || !isPersistentFileId(row.inode) || !text(row.createdAt, 40) || !Number.isFinite(Date.parse(row.createdAt))) {
       throw new Error("Invalid Workspace folder grant");
     }
@@ -60,7 +62,7 @@ function folderUnavailable(): Error {
   return new Error("Workspace folder is unavailable; check the folder authorization");
 }
 
-/** First local slice: stable UUIDs on the macOS startup Data volume. Unknown volumes are refused. */
+/** Persist only a checked macOS startup or mounted APFS folder identity. */
 export class WorkspaceFolderGrants {
   private readonly state: WorkspaceJsonState<GrantState>;
 
@@ -72,20 +74,25 @@ export class WorkspaceFolderGrants {
     if (process.platform !== "darwin") throw folderUnavailable();
     const home = realpathSync.native(this.accountHome);
     const path = realpathSync.native(candidate);
-    if (path === home || !contains(home, path) || !safeComponents(relative(home, path).split(sep))
+    const external = /^\/Volumes\/([^/]+)\/(.+)$/u.exec(path);
+    const selected = external ? external[2]!.split(sep) : relative(home, path).split(sep);
+    if ((!external && !contains(home, path)) || !safeComponents(selected)
+      || (external && (!safeComponents([external[1]!]) || /^(?:Users|System|private|Applications)$/i.test(selected[0]!)))
       || contains(this.hostRoot, path) || contains(path, this.hostRoot) || lexicalSensitiveFileReason(path)) throw folderUnavailable();
+    accessSync(path, constants.R_OK | constants.X_OK);
     const before = lstatSync(path, { bigint: true });
     if (!before.isDirectory() || before.isSymbolicLink()) throw folderUnavailable();
-    const volumeId = projectVolumeId(before.dev);
+    const volumeId = external ? mountedProjectVolumeId(join("/Volumes", external[1]!), before.dev) : projectVolumeId(before.dev);
+    const hostVolumeId = external ? startupProjectVolumeId() : undefined;
     const after = lstatSync(path, { bigint: true });
-    if (!volumeId || !after.isDirectory() || after.isSymbolicLink() || before.dev !== after.dev
+    if (!volumeId || (external && !hostVolumeId) || !after.isDirectory() || after.isSymbolicLink() || before.dev !== after.dev
       || before.ino !== after.ino || realpathSync.native(path) !== path) throw folderUnavailable();
-    return { path, volumeId, inode: serializePersistentFileId(after.ino), dev: after.dev };
+    return { path, volumeId, ...(hostVolumeId ? { hostVolumeId } : {}), inode: serializePersistentFileId(after.ino), dev: after.dev };
   }
 
   private assertRoot(grant: FolderGrant) {
     const current = this.rootIdentity(grant.path);
-    if (current.path !== grant.path || current.volumeId !== grant.volumeId || current.inode !== grant.inode) throw folderUnavailable();
+    if (current.path !== grant.path || current.volumeId !== grant.volumeId || current.hostVolumeId !== grant.hostVolumeId || current.inode !== grant.inode) throw folderUnavailable();
     return current;
   }
 
@@ -109,8 +116,8 @@ export class WorkspaceFolderGrants {
     let identity: ReturnType<WorkspaceFolderGrants["rootIdentity"]>;
     try { identity = this.rootIdentity(path); } catch { throw folderUnavailable(); }
     this.state.update(expectedRevision, state => {
-      const { path, volumeId, inode } = identity;
-      const grant = { id: randomUUID(), agentId, path, volumeId, inode, createdAt: new Date().toISOString() };
+      const { dev: _currentDevice, ...persistentIdentity } = identity;
+      const grant = { id: randomUUID(), agentId, ...persistentIdentity, createdAt: new Date().toISOString() };
       try { this.assertRoot(grant); } catch { throw folderUnavailable(); }
       if (state.grants.some(row => row.agentId === agentId && contains(row.path, path))) throw new Error("Workspace folder is already covered");
       if (state.grants.length >= MAX_GRANTS) throw new Error("Workspace folder grant limit reached");
