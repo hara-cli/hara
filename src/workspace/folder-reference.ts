@@ -2,26 +2,63 @@ import { posix, win32 } from "node:path";
 
 const WINDOWS_ABSOLUTE = /^(?:[a-z]:[\\/]|\\\\[^\\]+\\[^\\]+)/i;
 const POSIX_ABSOLUTE = /^\/(?!\/)/;
+const CLAUSE_BREAK = /[.,;!?，。；！？\r\n]|\b(?:and\s+(?:then|also|find|look up|search)|separately|also)\b|另外|另查|另行/iu;
+const READ_REQUEST = /\b(?:read|review|inspect|scan|check|search|summari[sz]e|look (?:at|in|through))\b|讀|读|查看|檢視|检视|掃描|扫描|整理|核對|核对/iu;
+const CONTENT_LINK = /^(?:inside\b|in (?:it|there|that (?:folder|directory))\b|it contains\b|裡面|里面|內有|内有|其中)/iu;
+const EXCLUSION = /\b(?:leave\b.*\balone|don['’]t|do not|ignore|skip)\b|別|别|不要|不用|無須|无需|略過|略过/iu;
 
-/** Recognize one unambiguous absolute path. Containment is lexical only: there is no
- * filesystem probe and this check cannot make any file or directory readable. */
-export function workspaceFolderOutsideRoots(message: string, roots: readonly string[]): boolean {
-  const paths = new Set<string>();
-  const references = /(?:^|[\s(（[「])(?:\x60([^\x60\r\n]+)\x60|"([^"\r\n]+)"|'([^'\r\n]+)'|((?:[a-z]:[\\/]|\\\\|\/(?!\/))[^\s\x60"'<>|,:;!?()[\]{}，。；：！？）】」]*))/gi;
+function outsideFolder(message: string, roots: readonly string[]) {
+  const paths: { path: string; start: number; end: number }[] = [];
+  const references = /\x60([^\x60\r\n]+)\x60|"([^"\r\n]+)"|'([^'\r\n]+)'|「([^」\r\n]+)」|『([^』\r\n]+)』|“([^”\r\n]+)”|‘([^’\r\n]+)’|(?:^|[\s(（[【,:;!?，。；：！？])((?:[a-z]:[\\/]|\\\\|\/(?!\/))[^\s\x60"'<>|,:;!?()[\]{}，。；：！？）】「」『』“”‘’]*)/giu;
   for (const match of message.matchAll(references)) {
-    const path = match[1] ?? match[2] ?? match[3] ?? match[4];
+    const bare = match[8];
+    // A bare path can end a sentence. Quoted paths preserve punctuation verbatim.
+    const path = bare ? bare.replace(/(?<=[^./\\])\.+$/u, "") : match.slice(1, 8).find(Boolean);
     if (!path || (!WINDOWS_ABSOLUTE.test(path) && !POSIX_ABSOLUTE.test(path))) continue;
     // An unquoted /word can be a Hara command or a flag.
-    if (match[4] && path.startsWith("/") && !path.slice(1).includes("/")) continue;
-    paths.add(path);
+    if (bare && path.startsWith("/") && !path.slice(1).includes("/")) continue;
+    if (paths.length) return;
+    const start = match.index + (bare ? match[0].length - bare.length : 0);
+    paths.push({ path, start, end: start + (bare ? path.length : match[0].length) });
   }
-  if (paths.size !== 1) return false;
-  const [path] = paths;
+  const [reference] = paths;
+  if (!reference) return;
+  const { path } = reference;
   const absolute = WINDOWS_ABSOLUTE.test(path) ? WINDOWS_ABSOLUTE : POSIX_ABSOLUTE;
   const pathsForPlatform = absolute === WINDOWS_ABSOLUTE ? win32 : posix;
-  return !roots.some(root => {
+  const inScope = roots.some(root => {
     if (!absolute.test(root)) return false;
     const tail = pathsForPlatform.relative(root, path);
     return !pathsForPlatform.isAbsolute(tail) && tail !== ".." && !tail.startsWith(".." + pathsForPlatform.sep);
   });
+  if (!inScope) return reference;
+}
+
+/** Lexical only. This check neither accesses the path nor grants access. */
+export function workspaceFolderOutsideRoots(message: string, roots: readonly string[]): boolean {
+  return Boolean(outsideFolder(message, roots));
+}
+
+const topicTerms = (text: string) => text.normalize("NFKC").toLowerCase()
+  .match(/[a-z0-9][a-z0-9_-]{2,}|\p{Script=Han}{3,}/gu) ?? [];
+const GENERIC_TOPICS = new Set(["and", "the", "for", "with", "from", "about", "read", "file", "files", "folder",
+  "directory", "project", "work", "memory", "notes", "note", "資料夾", "文件夹", "工作目錄", "工作目录"]);
+
+/** Only questions about the named folder get the exception. A later independent clause and an
+ * instruction to leave the folder alone supply no topics for the exception. */
+export function workspaceFolderLookup(message: string, roots: readonly string[]): ((query: string) => boolean) | undefined {
+  const reference = outsideFolder(message, roots);
+  if (!reference) return;
+  const before = message.slice(0, reference.start).split(CLAUSE_BREAK).at(-1) ?? "";
+  const [after, following = ""] = message.slice(reference.end).split(CLAUSE_BREAK, 2);
+  const direct = before + " " + after;
+  const linked = CONTENT_LINK.test(following.trimStart()) ? following : "";
+  if (EXCLUSION.test(direct) || EXCLUSION.test(linked) || (!READ_REQUEST.test(direct) && !linked)) return;
+  const scope = (direct + " " + linked).normalize("NFKC").toLowerCase();
+  const scopedTerms = new Set(topicTerms(scope));
+  return query => {
+    if (query.trim() === reference.path) return true;
+    return topicTerms(query).some(term => !GENERIC_TOPICS.has(term)
+      && (scopedTerms.has(term) || (/\p{Script=Han}/u.test(term) && scope.includes(term))));
+  };
 }

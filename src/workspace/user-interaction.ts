@@ -95,7 +95,8 @@ export class WorkspaceUserInteraction {
   private recentConversation: readonly string[] = [];
   private readonly locale: Locale;
   constructor(storage: WorkspaceResourceStorage, private readonly binding: Readonly<WorkspaceRunBinding>,
-    private readonly taskId: string, language: boolean | Locale, private readonly folderOutsideScope = false) {
+    private readonly taskId: string, language: boolean | Locale,
+    private readonly folderAccessNotice?: (query: string) => string | undefined) {
     this.locale = typeof language === "boolean" ? language ? "zh-Hans" : "en" : language;
     const validQuestion = (q: unknown, delivery: "sync" | "async"): boolean => plain(q)
       && Object.keys(q).every(key => QUESTION_KEYS.includes(key) || QUESTION_OPTIONAL.includes(key)) && QUESTION_KEYS.every(key => Object.hasOwn(q, key))
@@ -262,13 +263,13 @@ export class WorkspaceUserInteraction {
         // rename_new_name: the user-supplied new display name is not an unresolved reference.
         : failed || (name === "workspace_context_lookup" ? parsed.status !== "resolved" && parsed.status !== "rename_new_name"
           : !Array.isArray(parsed.hits) || parsed.hits.length === 0);
-      // A successful search of Hara notes cannot establish that an ungranted folder is missing.
-      if (this.folderOutsideScope && name === "workspace_memory_search" && !failed
-        && Array.isArray(parsed.hits) && parsed.hits.length === 0) lookupMissing = false;
       // No remembered note is not an unresolved target when the exact query is part of the recent
       // private conversation this run already sees (workspace_context_lookup reports those hits itself).
-      const query = name === "workspace_memory_search" && plain(input) && typeof input.query === "string"
-        ? input.query.normalize("NFKC").toLocaleLowerCase().trim() : "";
+      const rawQuery = name === "workspace_memory_search" && plain(input) && typeof input.query === "string" ? input.query : "";
+      // A successful search of Hara notes cannot establish that an ungranted folder is missing.
+      if (rawQuery && !failed && Array.isArray(parsed.hits) && parsed.hits.length === 0
+        && this.folderAccessNotice?.(rawQuery)) lookupMissing = false;
+      const query = rawQuery.normalize("NFKC").toLocaleLowerCase().trim();
       if (lookupMissing && !failed && distinctiveConversationTerm(query) && this.recentConversation.some(text => text.includes(query))) lookupMissing = false;
     }
     if (!failed && !lookupMissing) {

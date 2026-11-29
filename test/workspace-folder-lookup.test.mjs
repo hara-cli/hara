@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { coreText } from "../dist/i18n/messages.js";
-import { workspaceFolderOutsideRoots } from "../dist/workspace/folder-reference.js";
+import { workspaceFolderLookup, workspaceFolderOutsideRoots } from "../dist/workspace/folder-reference.js";
 import { call, reply, scripted, send, setup } from "./helpers/recent-conversation.mjs";
 
 test("an explicit folder outside both granted roots can be recognized without filesystem access", () => {
@@ -16,19 +16,33 @@ test("an explicit folder outside both granted roots can be recognized without fi
   assert.equal(workspaceFolderOutsideRoots("Read https://example.com/notes", roots), false);
   assert.equal(workspaceFolderOutsideRoots("/continue", roots), false);
   assert.equal(workspaceFolderOutsideRoots("Read ../outside/notes", roots), false);
+  assert.equal(workspaceFolderOutsideRoots("請讀取「/fixture/Team Notes/notes」", ["/fixture/Team Notes"]), false);
+  assert.equal(workspaceFolderOutsideRoots("請讀取資料夾：/fixture/External/project", roots), true);
+  assert.equal(workspaceFolderOutsideRoots("請比較 /fixture/External/project，另查：/fixture/workspace/notes", roots), false);
+});
+
+test("the exception applies to topics bound to the named folder", () => {
+  const roots = ["/fixture/home"];
+  const explicit = workspaceFolderLookup("Read the SEO notes from /fixture/External/project. Find the maintainer separately.", roots);
+  assert.equal(explicit?.("SEO"), true);
+  assert.equal(explicit?.("/fixture/External/project"), true);
+  assert.equal(explicit?.("maintainer"), false);
+  assert.equal(explicit?.("project"), false);
+  assert.equal(workspaceFolderLookup("Leave /fixture/External/project alone. Read the old onboarding notes.", roots), undefined);
+  assert.equal(workspaceFolderLookup("請不要讀 /fixture/External/project，另外找維護者。", roots), undefined);
 });
 
 for (const [language, message, permission] of [
-  ["en", "Read the notes in /fixture/External/project and summarize them.", /don’t have permission/],
-  ["zh-Hans", "请阅读 /fixture/External/project 里面的资料，整理项目记录。", /没有这个文件夹的读取权限/],
-  ["zh-Hant", "請讀取 /fixture/External/project 裡面的資料，彙整專案記錄。", /沒有這個資料夾的讀取權限/],
+  ["en", "Read the SEO and ASO notes in /fixture/External/project and summarize them.", /don’t have permission/],
+  ["zh-Hans", "请阅读 /fixture/External/project 里面的 SEO 和 ASO 资料。", /没有这个文件夹的读取权限/],
+  ["zh-Hant", "/fixture/External/project 這個是工作的目錄，裡面有關於SEO的和ASO的記憶，你對齊一下。", /沒有這個資料夾的讀取權限/],
 ]) {
   test("empty memory searches report the folder access limit through the Host in " + language, async () => {
     const notice = coreText("core.workspace.folder_read_unavailable", language);
     assert.match(notice, permission);
     const { calls, factory } = scripted({ [message]: [
-      call("workspace_memory_search", { query: "SyntheticMissOne" }),
-      call("workspace_memory_search", { query: "SyntheticMissTwo" }),
+      call("workspace_memory_search", { query: "SEO" }),
+      call("workspace_memory_search", { query: "ASO" }),
       reply(notice),
     ] });
     const fixture = await setup(1, factory, "controlled");
@@ -48,6 +62,31 @@ for (const [language, message, permission] of [
         assert.equal(payload.folderAccessNotice, notice);
       }
       assert.ok(view.history.some(row => row.role === "assistant" && row.text === notice));
+    } finally { await fixture.host.close(); }
+  });
+}
+
+for (const [label, message, queries, origin] of [
+  ["an incidental path", "Leave /fixture/External/project alone. Find the maintainer and revision of the onboarding notes.",
+    ["maintainer", "revision"]],
+  ["an independent lookup in a folder request", "Read the SEO and ASO notes in /fixture/External/project, and find the reviewer and maintainer separately.",
+    ["reviewer", "maintainer"]],
+  ["an internal scheduled turn", "Read the SEO and ASO in /fixture/External/project.", ["SEO", "ASO"],
+    { source: "host", channel: "internal", clientId: "schedule:fixture" }],
+]) {
+  test(label + " keeps the original lookup gate", async () => {
+    const { calls, factory } = scripted({ [message]: queries.map(query => call("workspace_memory_search", { query })) });
+    const fixture = await setup(1, factory, "controlled");
+    const agent = fixture.members[0];
+    try {
+      await send(fixture, agent, message, origin);
+      const view = fixture.host.snapshot(fixture.id, agent).conversation;
+      assert.equal(calls.length, 2);
+      assert.equal(view.pendingQuestion?.reason, "lookup_missing");
+      const results = view.history.filter(row => row.role === "tool").flatMap(row => row.results)
+        .filter(result => result.name === "workspace_memory_search");
+      assert.equal(results.length, 2);
+      for (const result of results) assert.ok(!result.content.includes('"folderAccessNotice"'));
     } finally { await fixture.host.close(); }
   });
 }
