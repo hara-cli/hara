@@ -12,8 +12,11 @@ const ENGLISH_MEMORY_EXCLUSION = /^\s*(?:(?:please|you|this time)\s+)*(?:skip|ig
 const CHINESE_MEMORY_EXCLUSION = /^\s*(?:請|请|這次|这次|本次)*(?:略過|略过|忽略|(?:別|别|不要|不用|無須|无需|不必)(?:去)?(?:查找|搜尋|搜索|讀取|读取|查看|檢視|检视|使用|參考|参考|查|讀|读))\s*$/u;
 const COORDINATED_MEMORY_SOURCES = /^\s*(?:(?:and|or|nor)(?:\s+the)?\b|或|和|以及|及|與|与)\s*$/iu;
 const REPLACEMENT_BREAK = /[.;!?。；！？\r\n]|(?:\b(?:and|but)\s+(?:(?:then|still|also)\s+)?|,\s*(?:then|still|also)\s+)(?=(?:instead|only|just|use|search|check|consult|read|open|inspect)\b)|[，,]\s*(?:再|仍要|還要|还要|並且?|并且?|也)(?=讀|读|查看|檢視|检视|從|从)/iu;
+const QUOTED_TEXT = /"[^"\r\n]*"|(?<![\p{L}\p{N}])'[^'\r\n]*'(?![\p{L}\p{N}])|“[^”\r\n]*”|‘[^’\r\n]*’|「[^」\r\n]*」|『[^』\r\n]*』|\x60[^\x60\r\n]*\x60/gu;
 const PREVIOUS_FOLDER = /\b(?:that|this|the|original|same)\s+(?:(?:original|same)\s+)?(?:folder|directory|path)\b|(?:原(?:來|来)?的?|該|该|這個|这个|那個|那个)(?:資料夾|文件夹|目錄|目录|路徑|路径)/iu;
 const FOLDER_AS_SOURCE = /\b(?:from|inside|in|through|within|read|review|open|inspect|scan|check|search)\s*$|(?:從|从|在|讀取|读取|讀|读|查看|檢視|检视|掃描|扫描|打開|打开|開啟|开启)\s*$/iu;
+const PURPOSE_CLAUSE = /\bto\s+(?:verify|check|confirm|see|compare|find|learn|determine|know)\b|\bso\s+(?:that|we|I)\b|以便|用來|用来|為了|为了/iu;
+const MEMORY_AS_SOURCE = /\b(?:from|in|via|through|using)\s+(?:the\s+)?$|(?:來源|来源|從|从|使用|用|查)\s*$/iu;
 const ENGLISH_MEMORY_ACTION = /^(?:(?:actually|please|instead|just|only)(?:\s*,\s*|\s+)|no,\s*)*(?:use|search|read|check|consult|look (?:in|through))(?:\s+(?:only|the))*$/iu;
 const INSTEAD_OF_FOLDER = /^instead(?:\s+of\s+(?:reading\s+)?(?:it|(?:that|this|the)\s+(?:folder|directory|path)))?$/iu;
 const ALL_REQUESTED_TOPICS = /^for\s+(?:both(?:\s+(?:of\s+)?(?:the\s+|those\s+|these\s+)?(?:topics|items|questions))?|all\s+(?:(?:the|those|these)\s+)?(?:topics|items|questions))(?:\s+(instead))?$/iu;
@@ -34,12 +37,14 @@ function replacesFolderWithMemory(clause: string): boolean {
 
 function continuesFolderRead(clause: string): boolean {
   const folder = clause.match(PREVIOUS_FOLDER);
-  // Notes about the folder can still come from memory. Require the folder to
-  // be the source selected by this read, rather than the subject of a search.
-  if (folder?.index === undefined || EXCLUSION.test(clause) || clause.search(OTHER_MEMORY_SOURCE) >= 0) return false;
+  if (folder?.index === undefined || EXCLUSION.test(clause)) return false;
   const beforeFolder = clause.slice(0, folder.index);
-  return FOLDER_AS_SOURCE.test(beforeFolder)
-    && (READ_REQUEST.test(beforeFolder) || /\b(?:open|still\s+(?:need|want))\b/iu.test(beforeFolder));
+  if (!FOLDER_AS_SOURCE.test(beforeFolder) || beforeFolder.search(OTHER_MEMORY_SOURCE) >= 0) return false;
+  if (!READ_REQUEST.test(beforeFolder) && !/\b(?:open|still\s+(?:need|want))\b/iu.test(beforeFolder)) return false;
+  // A memory source can follow the object being read. A memory-related
+  // purpose or a named export file does not change the source of the read.
+  const [afterFolder] = clause.slice(folder.index + folder[0].length).split(PURPOSE_CLAUSE);
+  return ![...afterFolder.matchAll(OTHER_MEMORY_SOURCE)].some(source => MEMORY_AS_SOURCE.test(afterFolder.slice(0, source.index)));
 }
 
 function outsideFolder(message: string, roots: readonly string[]) {
@@ -100,7 +105,7 @@ export function workspaceFolderReadRequest(message: string, roots: readonly stri
   // An explicit instruction to finish work from the original folder takes
   // precedence over an earlier change of source for some topics.
   let withdrawn = false;
-  for (const [index, clause] of afterPath.split(REPLACEMENT_BREAK).entries()) {
+  for (const [index, clause] of afterPath.replace(QUOTED_TEXT, " ").split(REPLACEMENT_BREAK).entries()) {
     if (FOLDER_WITHDRAWAL.test(clause) || (index > 0 && replacesFolderWithMemory(clause))) withdrawn = true;
     else if (index > 0 && continuesFolderRead(clause)) withdrawn = false;
   }
