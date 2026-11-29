@@ -3,13 +3,14 @@ import {
   WorkspaceFolderChangedError, type WorkspaceFolderGrant, type WorkspaceFolderGrants, type WorkspaceFolderIdentity,
 } from "./folder-grants.js";
 import { workspaceFolderPathMentioned } from "./folder-reference.js";
+import { containsFolderCredentialValue, folderModelLabel } from "./folder-model-safety.js";
 
 export const FOLDER_ACCESS_CAPABILITY = "workspace.folder-access.read.v1";
 export const FOLDER_ACCESS_DECISIONS = ["allow_task", "allow_kept", "change_folder", "decline"] as const;
 export type FolderAccessDecision = typeof FOLDER_ACCESS_DECISIONS[number];
 type Source = { kind: "user_message"; messageId: string } | { kind: "unverified_context" | "folder_picker" };
 type Result = (
-  | { state: "granted"; grantId: string; path: string; lifetime: "task" | "kept" }
+  | { state: "granted"; grantId: string; label: string; lifetime: "task" | "kept" }
   | { state: "declined" | "closed" | "unavailable" }
 ) & { requestId?: string };
 interface FolderAccessCard {
@@ -41,6 +42,7 @@ export class WorkspaceFolderAccess {
     assertController(): void;
     changed(): void;
     userMessage?: { id: string; text: string };
+    apiKey?: string;
   }) {}
 
   card() { return this.pending && !this.input.signal.aborted ? structuredClone(this.pending.card) : null; }
@@ -67,12 +69,22 @@ export class WorkspaceFolderAccess {
   dismiss() { this.finish({ state: "closed" }); }
   close() { this.grants.clear(); this.dismiss(); }
 
+  private prepare(path: string): WorkspaceFolderIdentity {
+    const assertDisplayable = (candidate: string) => {
+      if (containsFolderCredentialValue(candidate, this.input.apiKey)) throw new Error("Workspace folder selection may expose credentials");
+    };
+    assertDisplayable(path);
+    const identity = this.input.store.prepare(path);
+    assertDisplayable(identity.path);
+    return identity;
+  }
+
   ask(path: string): Promise<Result> {
     let folder: WorkspaceFolderIdentity;
     try {
       this.input.assertController();
       if (this.pending || this.requestCount >= 8) return Promise.resolve({ state: "unavailable" });
-      folder = this.input.store.prepare(path);
+      folder = this.prepare(path);
     } catch { return Promise.resolve({ state: "unavailable" }); }
     if (this.declined.has(folder.path)) return Promise.resolve({ state: "declined" });
     const user = this.input.userMessage;
@@ -94,7 +106,7 @@ export class WorkspaceFolderAccess {
     if (!pending || pending.card.id !== id) throw new Error("Workspace folder request changed; refresh before answering");
     if (decision === "change_folder") {
       if (this.requestCount >= 8) throw new Error("Workspace folder request limit reached");
-      const identity = this.input.store.prepare(path!);
+      const identity = this.prepare(path!);
       this.requestCount++;
       this.pending = { ...pending, identity, card: this.offer(identity, { kind: "folder_picker" }) };
       this.input.changed();
@@ -111,13 +123,13 @@ export class WorkspaceFolderAccess {
       this.input.assertController();
       if (lifetime === "kept") this.input.store.remember(grant);
       else this.grants.set(grant.id, grant);
-      this.finish({ state: "granted", grantId: grant.id, path: grant.path, lifetime });
+      this.finish({ state: "granted", grantId: grant.id, label: folderModelLabel(grant.path, this.input.apiKey), lifetime });
       return { state: "granted" };
     } catch (error) {
       if (!(error instanceof WorkspaceFolderChangedError)) throw error;
       if (this.requestCount < 8) {
         let identity: WorkspaceFolderIdentity | undefined;
-        try { identity = this.input.store.prepare(pending.card.path); } catch { /* Removed or unsafe. */ }
+        try { identity = this.prepare(pending.card.path); } catch { /* Removed or unsafe. */ }
         if (identity) {
           this.requestCount++;
           this.pending = { ...pending, identity, card: this.offer(identity, pending.card.source) };

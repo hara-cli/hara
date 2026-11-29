@@ -1846,7 +1846,7 @@ export class LocalWorkspaceHost {
       signal: job.signal, assertCurrent: () => { assertCurrent(); if (!this.extensionClients.has(job.clientId)) throw new Error("Extension confirmation client unavailable"); } });
     const store = job.binding.agent.runtimeId === "pi" && agent.kind === "colleague" ? job.context.folderGrants : undefined;
     const access = store && !job.channelId && this.folderAccessClients.has(job.clientId) ? new WorkspaceFolderAccess({
-      store, agentId: agent.agentId, signal: job.signal, userMessage: job.folderUserMessage,
+      store, agentId: agent.agentId, signal: job.signal, userMessage: job.folderUserMessage, apiKey,
       assertController: () => {
         assertCurrent();
         const selection = this.clients.get(job.clientId);

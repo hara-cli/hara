@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocket } from "ws";
@@ -130,6 +130,17 @@ test("only the originating view can approve; a new folder requires fresh review 
   assert.equal(foreignSnapshot.liveTrace, undefined);
   await assert.rejects(a.respond(card.id, "allow_kept", {}, foreign), /another view/);
   assert.deepEqual((await a.list()).grants, []);
+  const credentialFolder = join(a.home, "fixture-only");
+  const alias = join(a.home, "selected-alias");
+  mkdirSync(credentialFolder, { mode: 0o700 });
+  symlinkSync(credentialFolder, alias, "dir");
+  for (const path of [credentialFolder, alias]) {
+    await assert.rejects(a.respond(card.id, "change_folder", { path }), {
+      message: "Workspace folder selection may expose credentials",
+    });
+    assert.deepEqual(await a.card(), card);
+  }
+  assert(a.rpc.traces.every(frame => !JSON.stringify(frame).includes(credentialFolder)));
   assert.deepEqual(await a.respond(card.id, "change_folder", { path: a.second }), { state: "review" });
   const replacement = await until(a.card);
   assert.notEqual(replacement.id, card.id);
@@ -146,6 +157,10 @@ test("only the originating view can approve; a new folder requires fresh review 
   assert.deepEqual(foreign.traces, []);
   assert(a.observed.some(row => JSON.stringify(row.history).includes("Private synthetic second file")));
   assert(a.observed.every(row => !JSON.stringify(row.history).includes("Private synthetic first file")));
+  assert(a.observed.every(({ tools, history }) => !JSON.stringify({ tools, history }).includes(a.second)));
+  const choice = a.observed[1].history.findLast(row => row.role === "tool").results
+    .find(row => row.name === "workspace_folder_request");
+  assert.equal(JSON.parse(choice.content).label, "second");
   assert.deepEqual((await a.list()).grants, []);
   await assert.rejects(a.respond(replacement.id, "allow_kept"), /another view|changed/);
 });
@@ -168,6 +183,18 @@ test("a replaced folder issues a new review and a checked remembered grant survi
   assert.equal(grant.source, "request");
   assert.equal(grant.lifetime, "kept");
   assert.equal(grant.access, "read");
+});
+
+test("a one-task folder grant cannot hand credential-bearing contents to the provider", mac, async t => {
+  const a = await fixture(t);
+  const card = await until(a.card);
+  writeFileSync(join(a.first, "notes.txt"), "protected fixture-only value");
+  await a.respond(card.id, "allow_task");
+  await a.settle();
+  const frame = a.observed.at(-1).history.findLast(row => row.role === "tool");
+  assert.match(frame.results[0].content, /read refused because the file may contain credentials/);
+  assert(a.observed.every(({ history }) => !JSON.stringify(history).includes("protected fixture-only value")));
+  assert.deepEqual((await a.list()).grants, []);
 });
 
 test("decline continues with available material and cancellation cannot be followed by approval", mac, async t => {
