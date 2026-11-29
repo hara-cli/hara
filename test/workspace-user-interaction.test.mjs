@@ -7,6 +7,7 @@ import { WorkspaceResources } from "../dist/workspace/resources.js";
 import { WorkspaceResourceStorage } from "../dist/workspace/resource-context.js";
 import { prepareWorkspaceStartContext, readPersonalContext } from "../dist/workspace/start-context.js";
 import { WorkspaceColleagueReferences } from "../dist/workspace/colleague-references.js";
+import { coreText } from "../dist/i18n/messages.js";
 
 import { storageFixture, gate, emptyUsage, tools, lookup } from "./helpers/workspace-user-interaction.mjs";
 
@@ -15,7 +16,10 @@ test("context preflight is required and unresolved lookup counts survive reopeni
   assert.throws(() => a.interaction.check(usage, 0), /preflight/);
   a.interaction.prepared(); assert.equal(a.interaction.check(usage, 0), null);
   a.interaction.observe("workspace_context_lookup", JSON.stringify({ status: "missing" }), false);
-  const reopened = a.open(); reopened.observe("workspace_memory_search", JSON.stringify({ hits: [] }), false);
+  const reopened = a.open();
+  for (let n = 0; n < 3; n++) reopened.observe("workspace_memory_search", JSON.stringify({ hits: [] }), false);
+  assert.equal(reopened.question(), null);
+  reopened.observe("workspace_context_lookup", JSON.stringify({ status: "missing" }), false);
   assert.equal(reopened.question().reason, "lookup_missing");
   assert.throws(() => reopened.admit("workspace_write"), /waiting/);
   const id = reopened.question().id;
@@ -23,6 +27,21 @@ test("context preflight is required and unresolved lookup counts survive reopeni
   reopened.answer(id); assert.equal(reopened.question(), null);
   reopened.observe("workspace_context_lookup", JSON.stringify({ status: "missing" }), false);
   assert.equal(reopened.question(), null, "an accepted answer starts a new bounded lookup window");
+});
+
+test("failed memory searches keep the tool-problem gate and do not count as missing references", t => {
+  const a = gate(t); a.interaction.prepared();
+  a.interaction.observe("workspace_context_lookup", JSON.stringify({ status: "missing" }), false);
+  a.interaction.observe("workspace_memory_search", undefined, true);
+  assert.equal(a.interaction.question(), null);
+  a.interaction.observe("workspace_memory_search", undefined, true);
+  assert.equal(a.interaction.question()?.reason, "tool_problem");
+});
+
+test("missing-target copy tells the user what was checked and how to identify the target in all three locales", () => {
+  assert.match(coreText("core.question.lookup_missing", "en"), /available in this workspace.*a name, former name, or file location/);
+  assert.match(coreText("core.question.lookup_missing", "zh-Hans"), /当前工作区可用的资料.*名称、曾用名或文件位置/);
+  assert.match(coreText("core.question.lookup_missing", "zh-Hant"), /目前工作區可用的資料.*名稱、舊稱或檔案位置/);
 });
 
 for (const reason of ["lookup_missing", "lookup_ambiguous", "tool_problem", "budget_warning", "explicit"]) {

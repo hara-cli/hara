@@ -63,7 +63,7 @@ test("a genuinely unknown name still pauses with lookup_missing after two misses
     assert.notEqual(missing.status, "resolved"); assert.notEqual(missing.status, "rename_new_name");
     const a = gate(t); a.interaction.prepared();
     a.interaction.observe("workspace_context_lookup", JSON.stringify(missing), false);
-    a.interaction.observe("workspace_memory_search", JSON.stringify({ hits: [] }), false);
+    a.interaction.observe("workspace_context_lookup", JSON.stringify(missing), false);
     assert.equal(a.interaction.question().reason, "lookup_missing");
   }
   const plain = prepareWorkspaceStartContext({ storage: r.storage, workspaceRoots: [], references: r.references(), objective: "Mori 去哪了" });

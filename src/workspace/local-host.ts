@@ -2141,10 +2141,9 @@ export class LocalWorkspaceHost {
       const directRequest = (origin.source === "ui" && origin.channel === "rpc") || (origin.source === "cli" && origin.channel === "cli");
       const folderLookup = directRequest && agent.kind === "colleague" && binding.agent.runtimeId === "pi" && !parent && !channel
         ? workspaceFolderLookup(message, [binding.project.root, context.project]) : undefined;
-      const folderAccessNotice = folderLookup
-        ? (query: string) => folderLookup(query) ? coreText("core.workspace.folder_read_unavailable", replyCopyLanguage(message)) : undefined
-        : undefined;
-      const interaction = new WorkspaceUserInteraction(context.storage, binding, task.id, replyCopyLanguage(task.objective), folderAccessNotice);
+      const folderNotice = folderLookup ? coreText("core.workspace.folder_read_unavailable", replyCopyLanguage(message)) : undefined;
+      const folderAccessNotice = folderLookup ? (query: string) => folderLookup(query) ? folderNotice : undefined : undefined;
+      const interaction = new WorkspaceUserInteraction(context.storage, binding, task.id, replyCopyLanguage(task.objective));
       // A new task in a human's private conversation sees a bounded view of the same conversation
       // (see recentConversationEligible for each exclusion and its reason).
       const recentEligible = recentConversationEligible({ resume, questionAnswer: Boolean(questionId), channel: Boolean(channel),
@@ -2154,7 +2153,6 @@ export class LocalWorkspaceHost {
       const resetStart = recentEligible && resettableNativeRuntime(binding.agent.runtimeId)
         ? new WorkspaceNativeSessions(context.storage, agentId, store.sessionId).latest(binding.agent.runtimeId, value.history.length)?.historyStart ?? 0 : 0;
       const recent = recentEligible ? recentConversation(value.history.slice(resetStart), RECENT_CONVERSATION) : [];
-      interaction.useRecentConversation(recent.map(row => row.text));
       const startContext = prepareWorkspaceStartContext({ storage: context.storage, conversation: recent,
         personalHome: this.options.mode === "workspace" ? this.options.hostHome : undefined,
         workspaceRoots: withWorkspaceAgentMemory(context.storage, agentId, context.project, () => context.resources.memory.roots(context.project)),
@@ -2276,7 +2274,7 @@ export class LocalWorkspaceHost {
           content: `You are ${configuration.identity.displayName}, a clearly identified Hara AI colleague. ${instructions}${instructionsPolicy}\nUse only this Workspace's supplied tools. Never claim completion without observed evidence.\n` + sharedPolicy
           + `Reply naturally in the user's language. Call AI coworkers 同事, not Pi 同事; pi is only an internal runtime. A greeting needs no tools.\n`
           + `${WORKSPACE_START_CONTEXT_GOVERNANCE}\n${management.policyPrompt}\n`
-          + `When <hara-recent-conversation> is present, read it first: a short follow-up usually continues that same conversation and needs no lookup. Use workspace_context_lookup to resolve names and aliases it does not settle. Core pauses after two unresolved lookups or a recoverable safety checkpoint. Use ask_user for a real problem or material ambiguity; never guess a user answer.\n`
+          + `When <hara-recent-conversation> is present, read it first: a short follow-up usually continues that same conversation and needs no lookup. Use workspace_context_lookup to resolve names and aliases it does not settle. An empty memory search only means no relevant notes were found. Core pauses after two unresolved reference or file lookups or a recoverable safety checkpoint. Use ask_user for a real problem or material ambiguity; never guess a user answer.\n`
           + "For a genuinely ambiguous project/folder, reuse the evidenced projectLocations.options with its otherOption in ask_user. These catalog-only hints do not grant file access; never invent a path or ask for one already identified.\n"
           + `For an explicit new-colleague request, use the bounded startup roster and projectLocations candidates to call agent_create in your FIRST model response. Do not call workspace_skill, agent_list, workspace_receipt_read or ask_user first merely to fill name, role, project or runtime; the human edits missing fields on the card. A project candidate is only a label and does not grant file access. If an existing active colleague clearly matches, suggest reusing that colleague instead. For delegation use agent_contact with an existing exact agentId.\n`
           + `每轮最多建立一位同事。\n`
@@ -2293,7 +2291,7 @@ export class LocalWorkspaceHost {
             content: new WorkspaceColleagueInstructions(context.homes, agentId).prompt(binding.agent.runtimeId) }] : []),
           { id: "workspace-turn", stability: "turn", source: "task", content: [
             owned.startContext.turnPrompt, instructionsReference, sharedTurn,
-            ...(folderAccessNotice ? ["If workspace_memory_search returns folderAccessNotice, relay that notice to the user. The folder is already identified. Do not ask which folder they mean or claim its contents were read."] : []),
+            ...(folderNotice ? [`The request identifies a folder outside your admitted read roots. Explain the access limit in your reply, even if no tools are needed: ${folderNotice} Do not ask the user to identify the folder or claim to have read it. Continue any independent work that the available evidence supports.`] : []),
             ...(preloadedCreationSkill ? [`Complete code-shipped help already loaded for this request: ${preloadedCreationSkill.id}@${preloadedCreationSkill.version}, cards/create-colleague.md.\n${management.preloadedNotice}\n${preloadedCreationSkill.files["cards/create-colleague.md"]}`] : []),
           ].filter(Boolean).join("\n\n") }],
         continuationSession: false, // Workspace recovery has its own bounded, fresh-observation wake brief.

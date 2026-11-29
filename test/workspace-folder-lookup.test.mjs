@@ -69,6 +69,7 @@ for (const [language, message, permission, label] of [
       await send(fixture, agent, message);
       const view = fixture.host.snapshot(fixture.id, agent).conversation;
       assert.equal(calls.length, 3);
+      assert.ok(JSON.stringify(calls[0].history).includes(notice), "the first model round receives the access limit in turn context");
       assert.equal(view.pendingQuestion, null);
       const results = view.history.filter(row => row.role === "tool").flatMap(row => row.results)
         .filter(result => result.name === "workspace_memory_search");
@@ -83,6 +84,22 @@ for (const [language, message, permission, label] of [
     } finally { await fixture.host.close(); }
   });
 }
+
+test("an out-of-scope folder request can explain the access limit without a memory search", async () => {
+  const message = "Read the notes in /fixture/External/project.";
+  const notice = coreText("core.workspace.folder_read_unavailable", "en");
+  const { calls, factory } = scripted({ [message]: [reply(notice)] });
+  const fixture = await setup(1, factory, "controlled");
+  const agent = fixture.members[0];
+  try {
+    await send(fixture, agent, message);
+    const view = fixture.host.snapshot(fixture.id, agent).conversation;
+    assert.equal(calls.length, 1);
+    assert.ok(JSON.stringify(calls[0].history).includes(notice));
+    assert.equal(view.pendingQuestion, null);
+    assert.ok(view.history.some(row => row.role === "assistant" && row.text === notice));
+  } finally { await fixture.host.close(); }
+});
 
 for (const [label, message, queries, origin] of [
   ["an incidental path", "Leave /fixture/External/project alone. Find the maintainer and revision of the onboarding notes.",
@@ -116,19 +133,27 @@ for (const [label, message, queries, origin] of [
   ["an internal scheduled turn", "Read the SEO and ASO in /fixture/External/project.", ["SEO", "ASO"],
     { source: "host", channel: "internal", clientId: "schedule:fixture" }],
 ]) {
-  test(label + " keeps the original lookup gate", async () => {
-    const { calls, factory } = scripted({ [message]: queries.map(query => call("workspace_memory_search", { query, scope: "workspace" })) });
+  test(label + " gets ordinary zero-hit memory results without a folder notice or question", async () => {
+    const { calls, factory } = scripted({ [message]: [
+      ...queries.map(query => call("workspace_memory_search", { query, scope: "workspace" })),
+      reply("No matching workspace notes."),
+    ] });
     const fixture = await setup(1, factory, "controlled");
     const agent = fixture.members[0];
     try {
       await send(fixture, agent, message, origin);
       const view = fixture.host.snapshot(fixture.id, agent).conversation;
-      assert.equal(calls.length, 2);
-      assert.equal(view.pendingQuestion?.reason, "lookup_missing");
+      assert.equal(calls.length, 3);
+      assert.equal(view.pendingQuestion, null);
       const results = view.history.filter(row => row.role === "tool").flatMap(row => row.results)
         .filter(result => result.name === "workspace_memory_search");
       assert.equal(results.length, 2);
-      for (const result of results) assert.ok(!result.content.includes('"folderAccessNotice"'));
+      for (const result of results) {
+        assert.ok(!result.isError);
+        const payload = JSON.parse(result.content.split("\n\n<system-reminder>")[0]);
+        assert.deepEqual(payload.hits, []);
+        assert.equal(payload.folderAccessNotice, undefined);
+      }
     } finally { await fixture.host.close(); }
   });
 }
