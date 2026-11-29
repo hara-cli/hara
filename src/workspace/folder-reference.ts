@@ -6,10 +6,11 @@ const CLAUSE_BREAK = /[.,;!?，。；！？\r\n]|\b(?:and\s+(?:then|also|find|lo
 const READ_REQUEST = /\b(?:read|review|inspect|scan|check|search|summari[sz]e|look (?:at|in|through))\b|讀|读|查看|檢視|检视|掃描|扫描|整理|核對|核对/iu;
 const CONTENT_LINK = /^(?:inside\b|in (?:it|there|that (?:folder|directory))\b|it contains\b|裡面|里面|內有|内有|其中)/iu;
 const EXCLUSION = /\b(?:leave\b.*\balone|don['’]t|do not|ignore|skip)\b|別|别|不要|不用|無須|无需|略過|略过/iu;
+const FOLDER_WITHDRAWAL = /\b(?:do not|don['’]t|stop)\s+(?:read(?:ing)?|open(?:ing)?|inspect(?:ing)?|us(?:e|ing)|access(?:ing)?)\s+(?:it|(?:that|this|the)\s+(?:folder|directory|path))\b|(?:不要|不用|別|别|停止)(?:再)?(?:讀取|读取|讀|读|查看|開啟|打开|存取|访问)(?:這個|这个|那個|那个|該|该)?(?:資料夾|文件夹|目錄|目录|路徑|路径)/iu;
 
 function outsideFolder(message: string, roots: readonly string[]) {
   const paths: { path: string; start: number; end: number }[] = [];
-  const references = /\x60([^\x60\r\n]+)\x60|"([^"\r\n]+)"|'([^'\r\n]+)'|「([^」\r\n]+)」|『([^』\r\n]+)』|“([^”\r\n]+)”|‘([^’\r\n]+)’|(?:^|[\s(（[【,:;!?，。；：！？])((?:[a-z]:[\\/]|\\\\|\/(?!\/))[^\s\x60"'<>|,:;!?()[\]{}，。；：！？）】「」『』“”‘’]*)/giu;
+  const references = /[a-z][a-z0-9+.-]*:\/\/[^\s\x60"'<>，。；！？、）】「」『』“”‘’]+|\x60([^\x60\r\n]+)\x60|"([^"\r\n]+)"|'([^'\r\n]+)'|「([^」\r\n]+)」|『([^』\r\n]+)』|“([^”\r\n]+)”|‘([^’\r\n]+)’|(?:^|[\s(（[【,:;!?，。；：！？、])((?:[a-z]:[\\/]|\\\\|\/(?!\/))[^\s\x60"'<>|,:;!?()[\]{}，。；：！？、）】「」『』“”‘’]*)/giu;
   for (const match of message.matchAll(references)) {
     const bare = match[8];
     // A bare path can end a sentence. Quoted paths preserve punctuation verbatim.
@@ -53,12 +54,13 @@ export function workspaceFolderLookup(message: string, roots: readonly string[])
   const [after, following = ""] = message.slice(reference.end).split(CLAUSE_BREAK, 2);
   const direct = before + " " + after;
   const linked = CONTENT_LINK.test(following.trimStart()) ? following : "";
-  if (EXCLUSION.test(direct) || EXCLUSION.test(linked) || (!READ_REQUEST.test(direct) && !linked)) return;
+  if (EXCLUSION.test(direct) || EXCLUSION.test(linked) || FOLDER_WITHDRAWAL.test(message.slice(reference.end))
+    || (!READ_REQUEST.test(direct) && !linked)) return;
   const scope = (direct + " " + linked).normalize("NFKC").toLowerCase();
   const scopedTerms = new Set(topicTerms(scope));
   return query => {
     if (query.trim() === reference.path) return true;
-    return topicTerms(query).some(term => !GENERIC_TOPICS.has(term)
-      && (scopedTerms.has(term) || (/\p{Script=Han}/u.test(term) && scope.includes(term))));
+    const terms = topicTerms(query).filter(term => !GENERIC_TOPICS.has(term));
+    return terms.length > 0 && terms.every(term => scopedTerms.has(term) || (/\p{Script=Han}/u.test(term) && scope.includes(term)));
   };
 }

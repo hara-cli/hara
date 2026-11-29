@@ -19,6 +19,9 @@ test("an explicit folder outside both granted roots can be recognized without fi
   assert.equal(workspaceFolderOutsideRoots("請讀取「/fixture/Team Notes/notes」", ["/fixture/Team Notes"]), false);
   assert.equal(workspaceFolderOutsideRoots("請讀取資料夾：/fixture/External/project", roots), true);
   assert.equal(workspaceFolderOutsideRoots("請比較 /fixture/External/project，另查：/fixture/workspace/notes", roots), false);
+  assert.equal(workspaceFolderOutsideRoots("請讀取 /fixture/External/project、/fixture/workspace/notes 裡面的 SEO 資料", roots), false);
+  assert.equal(workspaceFolderOutsideRoots("https://example.invalid/items:/fixture/External/project summarize the SEO notes", roots), false);
+  assert.equal(workspaceFolderOutsideRoots("請讀取「/fixture/Team、Notes/資料」", ["/fixture/Team、Notes"]), false);
 });
 
 test("the exception applies to topics bound to the named folder", () => {
@@ -71,6 +74,10 @@ for (const [label, message, queries, origin] of [
     ["maintainer", "revision"]],
   ["an independent lookup in a folder request", "Read the SEO and ASO notes in /fixture/External/project, and find the reviewer and maintainer separately.",
     ["reviewer", "maintainer"]],
+  ["independent queries that share keywords", "Read the SEO and ASO notes in /fixture/External/project. Separately find the SEO handbook maintainer and ASO handbook revision in Workspace memory.",
+    ["SEO handbook maintainer", "ASO handbook revision"]],
+  ["an explicit withdrawal after the folder request", "Read the SEO and ASO notes in /fixture/External/project. Actually, do not read that folder. Find SEO and ASO in Workspace memory.",
+    ["SEO", "ASO"]],
   ["an internal scheduled turn", "Read the SEO and ASO in /fixture/External/project.", ["SEO", "ASO"],
     { source: "host", channel: "internal", clientId: "schedule:fixture" }],
 ]) {
