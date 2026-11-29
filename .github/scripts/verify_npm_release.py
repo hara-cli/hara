@@ -107,14 +107,23 @@ def pin_release(binding, env):
     return binding | {"tagObject": tag_object, "sourceTree": tree}
 
 
-def admit(binding, control):
+def approved_tag_object(binding, env):
+    # The operator records the approved annotated object after the source tree is frozen.
+    # GitHub's push SHA and the later tag checkout establish the commit, not this approval.
+    value = env.get("APPROVED_RELEASE_TAG")
+    require(exact(re.escape(binding["sourceTag"]) + ":" + HASH40, value), "approved npm tag object missing or malformed")
+    return value.split(":", 1)[1]
+
+
+def admit(binding, control, env):
+    tag_object = approved_tag_object(binding, env)
     require(git("rev-parse", "HEAD", cwd=control) == binding["workflowSha"], "workflow checkout drift")
     tag = binding["ref"]
-    tag_object = git("rev-parse", "--verify", tag, cwd=control)
     tree = git("rev-parse", "HEAD^{tree}", cwd=control)
-    require(exact(HASH40, tag_object) and exact(HASH40, tree)
+    require(git("rev-parse", "--verify", tag, cwd=control) == tag_object
+            and git("cat-file", "-t", tag_object, cwd=control) == "tag" and exact(HASH40, tree)
             and git("rev-parse", "--verify", tag + "^{commit}", cwd=control) == binding["sourceSha"],
-            "tag does not identify workflow checkout")
+            "approved annotated tag does not identify workflow checkout")
     pinned = binding | {"tagObject": tag_object, "sourceTree": tree}
     require_current_tag(pinned)
     return pinned
@@ -423,6 +432,7 @@ def publish_prepared_tgz(command, tar, stamp, *, cwd, env):
 
 def publish_job(binding, env, root):
     require(env.get("VERIFY_RESULT") == env.get("PACK_RESULT") == "success", "publication not admitted")
+    require(approved_tag_object(binding, env) == binding["tagObject"], "tag approval differs from admitted object")
     upstream = {key: env.get("PACK_" + key.upper()) for key in ("artifact_id", "archive_sha", "sha", "sri", "size", "tree")}
     require(exact(NUMBER, upstream["artifact_id"]) and exact(r"(?:sha256:)?" + HASH64, upstream["archive_sha"])
             and exact(HASH64, upstream["sha"]) and exact(r"sha512-[A-Za-z0-9+/]{86}==", upstream["sri"])
@@ -452,7 +462,7 @@ def publish_job(binding, env, root):
 def main(argv):
     binding = workflow_binding(os.environ)
     if argv == ["admit"]:
-        pinned = admit(binding, Path("control"))
+        pinned = admit(binding, Path("control"), os.environ)
         output({"source_sha": pinned["sourceSha"], "tag_object": pinned["tagObject"], "source_tree": pinned["sourceTree"]})
         return
     binding = pin_release(binding, os.environ)

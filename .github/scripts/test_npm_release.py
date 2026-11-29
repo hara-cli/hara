@@ -93,27 +93,35 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("npm_native_verify: true", jobs)
         self.assertIn("needs.admit.outputs.tag_object", publish)
         self.assertIn("needs.admit.outputs.source_tree", publish)
+        self.assertEqual(workflow.count("vars.HARA_NPM_APPROVED_TAG"), 2)
+        self.assertNotIn("inputs.approved_release_tag", workflow)
 
     def test_tag_object_and_peeled_commit_are_both_bound(self):
         unpinned = g.workflow_binding(event())
         tag = unpinned["ref"]
         good = {tag: TAG_OBJECT, tag + "^{}": SHA}
-        reads = {"HEAD": SHA, tag: TAG_OBJECT, "HEAD^{tree}": TREE, tag + "^{commit}": SHA}
+        approved = {"APPROVED_RELEASE_TAG": "v1.3.2:" + TAG_OBJECT}
+        reads = {"HEAD": SHA, tag: TAG_OBJECT, "HEAD^{tree}": TREE, tag + "^{commit}": SHA, TAG_OBJECT: "tag"}
 
         def git(*args, **_kwargs):
             return reads[args[-1]]
 
         with patch.dict(g.admit.__globals__, git=git, remote_refs_for_push=lambda ref: good):
-            self.assertEqual(g.admit(unpinned, Path("/fixture")), self.push)
-            with patch.dict(reads, {tag + "^{commit}": "a" * 40}), self.assertRaises(g.Hold):
-                g.admit(unpinned, Path("/fixture"))
+            self.assertEqual(g.admit(unpinned, Path("/fixture"), approved), self.push)
+            for change in ({tag + "^{commit}": "a" * 40}, {tag: "e" * 40}, {TAG_OBJECT: "commit"}):
+                with patch.dict(reads, change), self.assertRaises(g.Hold):
+                    g.admit(unpinned, Path("/fixture"), approved)
+            for value in ("", "v1.3.1:" + TAG_OBJECT, "v1.3.2:" + TAG_OBJECT.upper(), "v1.3.2:" + TAG_OBJECT + "\n"):
+                with self.assertRaisesRegex(g.Hold, "approved npm tag"):
+                    g.admit(unpinned, Path("/fixture"), {"APPROVED_RELEASE_TAG": value})
         for ref in good:
             drifted = good | {ref: "a" * 40}
             with patch.dict(g.require_current_tag.__globals__, remote_refs_for_push=lambda tag: drifted):
                 with self.assertRaisesRegex(g.Hold, "tag object or target drift"):
                     g.require_current_tag(self.push)
         with patch.dict(g.require_current_tag.__globals__, remote_refs_for_push=lambda tag: {tag: SHA}):
-            g.require_current_tag(self.push | {"tagObject": SHA})
+            with self.assertRaises(g.Hold):
+                g.require_current_tag(self.push)
 
     def test_pack_uses_exact_head_tree_and_clean_lock(self):
         package = {"name": g.PACKAGE, "version": "1.3.2"}
@@ -136,6 +144,49 @@ class ReleaseTests(unittest.TestCase):
                 output = {"HEAD": SHA, "HEAD^{tree}": TREE, "--porcelain": ""}
                 with self.assertRaisesRegex(g.Hold, "package or lock mismatch"):
                     original(self.push, root)
+
+    def test_same_commit_retag_before_admit_fails_in_real_git(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgSign=false", *args],
+                    cwd=root, text=True, stderr=subprocess.PIPE,
+                ).strip()
+
+            git("init", "-q")
+            git("-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture",
+                "commit", "-q", "--allow-empty", "-m", "fixture root")
+            source = git("rev-parse", "HEAD")
+            git("-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture",
+                "tag", "-a", "v1.3.2", "-m", "approved object")
+            unpinned = g.workflow_binding(event() | {"GITHUB_SHA": source})
+            ref = unpinned["ref"]
+            original = git("rev-parse", ref)
+            approved = {"APPROVED_RELEASE_TAG": "v1.3.2:" + original}
+            read_git = g.git
+
+            def local_git(*args, cwd=None):
+                if args[0] == "ls-remote":
+                    args = (args[0], str(root), *args[2:])
+                return read_git(*args, cwd=cwd)
+
+            with patch.dict(g.admit.__globals__, git=local_git):
+                pinned = g.admit(unpinned, root, approved)
+                self.assertEqual(pinned["tagObject"], original)
+                self.assertEqual(pinned["sourceTree"], git("rev-parse", "HEAD^{tree}"))
+                git("-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture",
+                    "tag", "-a", "replacement", "-m", "second object")
+                git("update-ref", ref, git("rev-parse", "refs/tags/replacement"), original)
+                self.assertEqual(git("rev-parse", ref + "^{commit}"), source)
+                with self.assertRaisesRegex(g.Hold, "approved annotated tag"):
+                    g.admit(unpinned, root, approved)
+                with self.assertRaisesRegex(g.Hold, "tag object or target drift"):
+                    g.require_current_tag(pinned)
+                git("update-ref", ref, source)
+                with self.assertRaisesRegex(g.Hold, "approved annotated tag"):
+                    g.admit(unpinned, root, {"APPROVED_RELEASE_TAG": "v1.3.2:" + source})
 
     def test_archive_requires_pack_outputs_even_with_self_consistent_receipt(self):
         binding = self.push
@@ -182,6 +233,10 @@ class ReleaseTests(unittest.TestCase):
             with patch.dict(g.publish_job.__globals__, checked=lambda *_a, **_k: self.fail("unexpected artifact GET")):
                 with self.assertRaises(g.Hold):
                     g.publish_job(self.push, {"VERIFY_RESULT": verify, "PACK_RESULT": pack}, Path("/unused"))
+        with patch.dict(g.publish_job.__globals__, checked=lambda *_a, **_k: self.fail("unexpected artifact GET")):
+            with self.assertRaisesRegex(g.Hold, "approval differs"):
+                g.publish_job(self.push, {"VERIFY_RESULT": "success", "PACK_RESULT": "success",
+                    "APPROVED_RELEASE_TAG": "v1.3.2:" + "e" * 40}, Path("/unused"))
 
     def test_clean_npm_environment(self):
         required = ("GITHUB_ACTIONS", "GITHUB_WORKFLOW_REF", "GITHUB_REPOSITORY", "GITHUB_SERVER_URL",

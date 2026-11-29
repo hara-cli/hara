@@ -26,6 +26,8 @@ jobs:
           fetch-depth: 0
       - id: guard
         name: Verify event, immutable source and reviewed workflow scope
+        env:
+          APPROVED_RELEASE_TAG: ${{ vars.HARA_NPM_APPROVED_TAG }}
         run: python3 -I -B control/.github/scripts/verify_npm_release.py admit
 
   verify:
@@ -121,6 +123,7 @@ jobs:
       - name: Publish the exact verified npm tarball
         env:
           GH_TOKEN: ${{ github.token }}
+          APPROVED_RELEASE_TAG: ${{ vars.HARA_NPM_APPROVED_TAG }}
           RELEASE_TAG_OBJECT: ${{ needs.admit.outputs.tag_object }}
           RELEASE_SOURCE_TREE: ${{ needs.admit.outputs.source_tree }}
           VERIFY_RESULT: ${{ needs.verify.result }}
