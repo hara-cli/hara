@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { parseNpmReleaseWorkflow } from "./helpers/npm-release-workflow.mjs";
 
 const read = path => readFileSync(new URL(path, import.meta.url), "utf8").replace(/\r\n/g, "\n");
 const ci = read("../.github/workflows/ci.yml");
@@ -79,14 +80,14 @@ test("npm publication waits for admission, reusable CI and the verified pack fro
 });
 
 function assertNpmPublishPermissions(workflow) {
-  const permissions = job => /^    permissions:[^\n]*(?:\n      [^\n]+)*/m.exec(workflowJob(workflow, job))?.[0];
-  assert.match(workflow, /^permissions:\n  contents: read\n\njobs:/m);
-  assert.equal([...workflow.matchAll(/^ +id-token:\s*write$/gm)].length, 1);
+  const { jobs, permissions } = parseNpmReleaseWorkflow(workflow);
+  assert.deepEqual(permissions, { contents: "read" });
+  assert.deepEqual(Object.keys(jobs).sort(), ["admit", "pack", "publish", "verify"]);
   for (const job of ["admit", "pack"]) {
-    assert.equal(permissions(job), undefined, job + " must inherit workflow read-only permissions");
+    assert.equal(jobs[job].permissions, undefined, job + " must inherit workflow read-only permissions");
   }
-  assert.equal(permissions("verify"), "    permissions:\n      contents: read");
-  assert.equal(permissions("publish"), "    permissions:\n      actions: read\n      contents: read\n      id-token: write");
+  assert.deepEqual(jobs.verify.permissions, { contents: "read" });
+  assert.deepEqual(jobs.publish.permissions, { actions: "read", contents: "read", "id-token": "write" });
 }
 
 test("Trusted Publishing stays in publish-npm while admission, pack, and reusable verification remain read-only", () => {
@@ -102,9 +103,11 @@ test("Trusted Publishing stays in publish-npm while admission, pack, and reusabl
 });
 
 test("a write-all override in the npm pack job is rejected", () => {
-  const changed = publishing.replace("  pack:\n", "  pack:\n    permissions: write-all\n");
-  assert.notEqual(changed, publishing);
-  assert.throws(() => assertNpmPublishPermissions(changed), /pack must inherit workflow read-only permissions/);
+  for (const line of ["permissions: write-all", '"permissions": write-all']) {
+    const changed = publishing.replace("  pack:\n", "  pack:\n    " + line + "\n");
+    assert.notEqual(changed, publishing);
+    assert.throws(() => assertNpmPublishPermissions(changed), /pack must inherit workflow read-only permissions/);
+  }
 });
 
 test("Windows verification exercises package isolation and native worktree path contracts", () => {

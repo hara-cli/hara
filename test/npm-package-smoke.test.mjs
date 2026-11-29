@@ -6,6 +6,7 @@ import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, rea
   rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
+import { parseNpmReleaseWorkflow } from "./helpers/npm-release-workflow.mjs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import {
   REQUIRED_PACKAGE_FILES,
@@ -531,11 +532,20 @@ function workflowJob(source, name) {
 }
 
 function assertOneGuardedPublish(workflow) {
-  const publish = workflowJob(workflow, "publish");
-  const entrypoint = /^        run: python3 -I -B control\/\.github\/scripts\/verify_npm_release\.py publish\r?$/gmu;
-  assert.equal([...workflow.matchAll(entrypoint)].length, 1, "the workflow has exactly one guarded publish entrypoint");
-  assert.equal([...publish.matchAll(entrypoint)].length, 1, "the guarded entrypoint runs in the publish job");
-  assert.doesNotMatch(workflow, /\bnpm(?:\.cmd)?[ \t]+[^;\r\n]*\bpublish(?:\s|$)/mu, "the workflow cannot publish npm packages directly");
+  const { jobs } = parseNpmReleaseWorkflow(workflow);
+  const entrypoint = "python3 -I -B control/.github/scripts/verify_npm_release.py publish";
+  assert.deepEqual(Object.keys(jobs).sort(), ["admit", "pack", "publish", "verify"]);
+  assert.equal(jobs.publish.steps.length, 3, "only the reviewed setup and publish steps may run");
+  const [checkout, setupNode, guard] = jobs.publish.steps;
+  assert.deepEqual(checkout, { uses: "actions/checkout@v5", with: {
+    ref: "${{ github.sha }}", path: "control", "persist-credentials": false,
+  } });
+  assert.deepEqual(setupNode, { uses: "actions/setup-node@v7", with: {
+    "node-version": "24.15.0", "package-manager-cache": false,
+  } });
+  assert.deepEqual(Object.keys(guard).sort(), ["env", "name", "run"], "the verified publish guard must run unconditionally");
+  assert.equal(guard.run, entrypoint);
+  assert.equal(Object.values(jobs).flatMap(job => job.steps ?? []).filter(step => step.run?.trim() === entrypoint).length, 1);
 }
 
 function packageSmokeStep(job, packDestination = false) {
@@ -603,12 +613,21 @@ test("npm publication requires the reusable native CI and a successful local art
   assert.doesNotMatch(publish, /npm pack(?:\s|$)/u, "publication must not repack after acceptance");
 });
 
-test("a direct npm publish step before the guard is rejected", () => {
+test("extra publish steps and a conditional publish guard are rejected", () => {
   const workflow = readFileSync(new URL("../.github/workflows/publish-npm.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
-  const changed = workflow.replace("      - name: Publish the exact verified npm tarball\n",
-    "      - run: npm publish\n      - name: Publish the exact verified npm tarball\n");
-  assert.notEqual(changed, workflow);
-  assert.throws(() => assertOneGuardedPublish(changed), /cannot publish npm packages directly/);
+  const heading = "      - name: Publish the exact verified npm tarball\n";
+  for (const extra of [
+    "      - run: npm publish\n",
+    "      - run: |\n          'npm' publish\n",
+    "      - run: python3 -I -B control/.github/scripts/verify_npm_release.py publish\n",
+  ]) {
+    const changed = workflow.replace(heading, extra + heading);
+    assert.notEqual(changed, workflow);
+    assert.throws(() => assertOneGuardedPublish(changed), /only the reviewed setup and publish steps/);
+  }
+  const conditional = workflow.replace(heading, heading + "        if: github.event_name == 'pull_request'\n");
+  assert.notEqual(conditional, workflow);
+  assert.throws(() => assertOneGuardedPublish(conditional), /guard must run unconditionally/);
 });
 
 test("the same CI and pack smoke commands are checked for a Windows CRLF checkout", () => {
