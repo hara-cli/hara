@@ -28,7 +28,16 @@ test("login-shell PATH outranks nvm and its command is literal and bounded",asyn
 test("broken and timed-out binaries do not hide a usable fallback",async()=>{
  const home=dir();binary(join(home,".nvm/versions/node/v24.0.0/bin/claude"),"exit 1");binary(join(home,".nvm/versions/node/v23.0.0/bin/claude"),"sleep 3");
  const fallback=binary(join(home,".local/bin/claude"),"echo '2.0.1'");const started=Date.now();
- const result=await detectInstalledRuntimes(options(home,{run:async(command,args)=>args[0]==="-lic"||command.includes("v24.0.0")||command.includes("v23.0.0")?null:"2.0.1"}));assert.equal(result[0].path,fallback);assert(Date.now()-started<2000);
+ const incomplete = [];
+ const result = await detectInstalledRuntimes(options(home, { partial: { onIncomplete: id => incomplete.push(id) },
+   run: async (command, args, _env, _timeout, control) => {
+     if (args[0] === "-lic" || command.includes("v24.0.0")) return null;
+     if (command.includes("v23.0.0")) { control.onTimeout(); return null; }
+     return "2.0.1";
+   } }));
+ assert.equal(result[0].path, fallback);
+ assert.deepEqual(incomplete, []);
+ assert(Date.now() - started < 2000);
 });
 test("missing runtimes return no local installation; no package manager/install/network is invoked",async()=>{
  const home=dir(), calls=[];const result=await detectInstalledRuntimes(options(home,{run:async(command,args)=>{calls.push([command,args]);return null;}}));
@@ -87,5 +96,97 @@ test("Antigravity local binary is detected with an isolated version probe and re
    assert.equal(resolved.env.USERPROFILE,account);assert.notEqual(resolved.env.HOME,probe);
    assert.match(resolved.env.PATH, /\.local\/bin/);
    await assert.rejects(installer.propose("agy","controller",()=>{}),/local registration only/);
+ } finally { await installer.close(); }
+});
+
+
+test("an unresolved version timeout reports only that runtime as incomplete", async () => {
+ const home = dir();
+ const cursor = binary(join(home, ".local/bin/cursor-agent"));
+ const agy = binary(join(home, ".local/bin/agy"));
+ binary(join(home, ".local/bin/claude"));
+ const incomplete = [];
+ const discovery = options(home, {
+   run: async (command, args, _env, _timeout, control) => {
+     if (args[0] !== "--version" || command === agy) return null;
+     if (command === cursor) { control.onTimeout(); return null; }
+     return "Claude 2.0.1";
+   },
+ });
+ const found = await detectInstalledRuntimes({ ...discovery, partial: { onIncomplete: id => incomplete.push(id) } });
+ assert.deepEqual(found.map(row => row.runtimeId), ["claude"]);
+ assert.deepEqual(incomplete, ["cursor"]);
+ await assert.rejects(detectInstalledRuntimes(discovery), /version probe timed out; absence is not confirmed/);
+});
+
+test("a version timeout exposes checking and detection_failed, and a later success clears it", async () => {
+ const account = dir();
+ const cursor = binary(join(account, ".local/bin/cursor-agent"));
+ const storage = new WorkspaceResourceStorage(dir(), { schemaVersion: 1, workspaceId: `ws_${randomUUID()}`,
+   authority: { kind: "local", localAuthorityId: randomUUID() } });
+ storage.initialize();
+ let blocked, entered, release;
+ const discovery = options(account, {
+   run: async (command, args, _env, _timeout, control) => {
+     if (command !== cursor || args[0] !== "--version") return null;
+     if (blocked) { entered(); await blocked; return "Cursor 2.0.1"; }
+     control.onTimeout();
+     return null;
+   },
+ });
+ const installer = new WorkspaceRuntimeInstaller(storage, { discovery });
+ const row = () => installer.list().options.find(option => option.runtimeId === "cursor");
+ try {
+   await installer.discover();
+   assert.deepEqual(installer.detectionStatus().incomplete, ["cursor"]);
+   assert.equal(row().state, "detection_failed");
+   assert.equal(row().use, "unavailable");
+   assert.equal(row().unavailableReason, "detection_failed");
+   assert.deepEqual(installer.availability("cursor"), { state: "detection_failed", generalAgentDriverAvailable: false });
+   assert.equal(installer.list().options.find(option => option.runtimeId === "agy").unavailableReason, "not_installed");
+   blocked = new Promise(resolve => { release = resolve; });
+   const probeStarted = new Promise(resolve => { entered = resolve; });
+   const refresh = installer.discover();
+   await probeStarted;
+   assert.equal(row().state, "detecting");
+   assert.equal(row().use, "detecting");
+   release();
+   await refresh;
+   assert.deepEqual(installer.detectionStatus().incomplete, []);
+   assert.equal(row().state, "detected");
+   assert.equal(row().version, "2.0.1");
+   assert.equal(row().use, "confirm_first_use");
+ } finally { release?.(); await installer.close(); }
+});
+
+test("timeout retains a verified prior result, but an exhaustive scan can confirm removal", async () => {
+ const account = dir();
+ const executable = binary(join(account, ".local/bin/cursor-agent"));
+ const storage = new WorkspaceResourceStorage(dir(), { schemaVersion: 1, workspaceId: `ws_${randomUUID()}`,
+   authority: { kind: "local", localAuthorityId: randomUUID() } });
+ storage.initialize();
+ let slow = false;
+ const installer = new WorkspaceRuntimeInstaller(storage, { discovery: options(account, {
+   run: async (command, args, _env, _timeout, control) => {
+     if (command !== executable || args[0] !== "--version") return null;
+     if (!slow) return "Cursor 2.0.1";
+     control.onTimeout();
+     return null;
+   },
+ }) });
+ const row = () => installer.list().options.find(option => option.runtimeId === "cursor");
+ try {
+   await installer.discover();
+   const prior = row();
+   slow = true;
+   await installer.discover();
+   assert.deepEqual(installer.detectionStatus().incomplete, ["cursor"]);
+   assert.deepEqual(row(), prior);
+   assert.equal(installer.availability("cursor").generalAgentDriverAvailable, false);
+   fs.unlinkSync(executable);
+   await installer.discover();
+   assert.deepEqual(installer.detectionStatus().incomplete, []);
+   assert.equal(row().state, "not_installed");
+   assert.equal(row().unavailableReason, "not_installed");
  } finally { await installer.close(); }
 });
