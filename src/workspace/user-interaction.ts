@@ -183,9 +183,21 @@ export class WorkspaceUserInteraction {
       decisions: [...value.decisions, ...value.asyncQuestions.map(q => ({ id: q.id, outcome: reason }))].slice(-64) }));
     return s.asyncQuestions.length;
   }
-  reconcile(decisions: readonly { callId: string }[] = []): void {
-    const question = this.question();
-    if (question && decisions.some(decision => decision.callId === question.id)) this.answer(question.id);
+  reconcile(decisions: readonly { callId: string; answer?: string }[] = []): void {
+    const question = this.retainedQuestion();
+    const decision = question && decisions.find(row => row.callId === question.id);
+    if (!decision) return;
+    if (question.reason === "tool_problem" && this.isDismissed() && decision.answer === "/continue") this.discardPausedToolQuestion(question.id);
+    else this.answer(question.id);
+  }
+  discardPausedToolQuestion(questionId: string): void {
+    const s = this.state.read();
+    if (!s.question && s.decisions.some(row => row.id === questionId && row.outcome === "superseded")) return;
+    if (!s.dismissed || s.question?.id !== questionId || s.question.reason !== "tool_problem") {
+      throw new Error("Workspace paused tool question changed");
+    }
+    this.state.update(s.revision, value => ({ ...value, question: null, dismissed: false, failures: 0,
+      decisions: [...value.decisions, { id: questionId, outcome: "superseded" as const }].slice(-64) }));
   }
   hasReferenceAnswer(): boolean { return this.state.read().referenceAcknowledged; }
   prepared(): void { const s = this.state.read(); this.state.update(s.revision, value => ({ ...value, prepared: true })); }

@@ -1,4 +1,5 @@
 {
+  "core.question.tool_problem": "目前步驟連續遇到問題，進度已保留。你想先處理哪個問題，或補充什麼資訊？",
   "core.location.project": "專案",
   "core.location.root": "資源根",
   "core.location.current": "目前空間目錄",

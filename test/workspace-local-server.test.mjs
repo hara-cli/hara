@@ -48,7 +48,7 @@ test("formal startServe local branch boots without provider/global config and en
   await assert.rejects(client.request("initialize",{token:"x".repeat(64)}),/unauthorized/);
   await assert.rejects(client.request("initialize",{token:"中".repeat(64)}),/unauthorized/);
   await assert.rejects(client.request("initialize",{token:handle.token,clientCapabilities:[1]}),/capabilities/);
-  const init=await client.request("initialize",{token:handle.token,clientCapabilities:["workspace.extensions.manager.v1"]});assert.deepEqual(init.capabilities,["workspace.local-dev.v2","workspace.extensions.v1","workspace.extensions.manager.v1","workspace.extensions.owner-review.v1","workspace.user-interaction.v1","workspace.interaction.v2","workspace.local-channels.v1","workspace.local-channels.peer.v1","workspace.channel-pass.v1","workspace.channel-queue.v1","workspace.channel-autonomy.v1","workspace.colleague-schedules.v1","workspace.runtime-login-effort.v1","workspace.runtime-form.v1","workspace.default-runtime.v1","workspace.onboarding.v1","workspace.agents.create-batch.v1", "workspace.media.v1","workspace.media.states.v1", "workspace.media.import.v1", "workspace.i18n.v1","workspace.agents.archive.v1","workspace.agents.appearance.v1","workspace.runtime-proxy.v1","workspace.runtime-stage-events.v1","workspace.message-timing.v1","workspace.assistant-preview.v1","workspace.native-session.v1","workspace.runtime-permissions.v1"]);assert.equal(init.workspace.workspaces.length,0);
+  const init=await client.request("initialize",{token:handle.token,clientCapabilities:["workspace.extensions.manager.v1"]});assert.deepEqual(init.capabilities,["workspace.local-dev.v2","workspace.extensions.v1","workspace.extensions.manager.v1","workspace.extensions.owner-review.v1","workspace.user-interaction.v1","workspace.interaction.v2","workspace.chat-recovery.v1","workspace.local-channels.v1","workspace.local-channels.peer.v1","workspace.channel-pass.v1","workspace.channel-queue.v1","workspace.channel-autonomy.v1","workspace.colleague-schedules.v1","workspace.runtime-login-effort.v1","workspace.runtime-form.v1","workspace.default-runtime.v1","workspace.onboarding.v1","workspace.agents.create-batch.v1", "workspace.media.v1","workspace.media.states.v1", "workspace.media.import.v1", "workspace.i18n.v1","workspace.agents.archive.v1","workspace.agents.appearance.v1","workspace.runtime-proxy.v1","workspace.runtime-stage-events.v1","workspace.message-timing.v1","workspace.assistant-preview.v1","workspace.native-session.v1","workspace.runtime-permissions.v1"]);assert.equal(init.workspace.workspaces.length,0);
   await assert.rejects(client.request("session.create",{}),/Workspace must be explicit|legacy/);
   const created=await client.request("workspace.create",{label:"Personal",expectedRevision:init.workspace.revision});
   await client.request("workspace.connection.synthetic",{workspaceId:created.workspaceId,expectedGeneration:created.resourceGeneration,expectedRevision:0});
@@ -138,4 +138,35 @@ test("two answer connections compete for one durable question; stale/cross-scope
   await assert.rejects(a.request("workspace.session.answer",{workspaceId:other.workspaceId,expectedGeneration:other.resourceGeneration,agentId:other.selectedAgentId,questionId:pending.id,message:"Alpha",requestId:randomUUID()}),/changed|no answer/);
   assert.equal(calls,2);
  } finally {await a.close();await b.close();await handle.close();}
+});
+
+test("chat recovery RPC sends a fresh task with explicit intent even when text says continue", async () => {
+ const root=dir();let calls=0;
+ const handle=await startLocalWorkspaceServe({host:"127.0.0.1",port:0,cwd:root},{root,version:"synthetic",providerFactory(_connection,binding){return{
+  id:"openai",model:binding.model,async turn(){
+   calls++;
+   return calls===1?{text:"",toolUses:[{id:randomUUID(),name:"ask_user",input:{question:"Which target?"}}],stop:"tool_use",usage:{input:1,output:1}}
+    :{text:"Fresh task received",toolUses:[],stop:"end",usage:{input:1,output:1}};
+  },
+ };}});
+ const client=await connect(handle);
+ try{
+  const init=await client.request("initialize",{token:handle.token});assert(init.capabilities.includes("workspace.chat-recovery.v1"));
+  const w=await client.request("workspace.create",{label:"Fresh fixture",expectedRevision:init.workspace.revision});
+  const scope={workspaceId:w.workspaceId,expectedGeneration:w.resourceGeneration};
+  await client.request("workspace.connection.synthetic",{...scope,expectedRevision:0});
+  const agent=w.agents.find(row=>row.agentId===w.selectedAgentId);
+  const params={...scope,agentId:agent.agentId};
+  await client.request("workspace.agents.setPermissionTier",{...params,permissionTier:"controlled",configRevision:agent.configRevision,agentEpoch:agent.agentEpoch});
+  const first=await client.request("workspace.session.send",{...params,message:"Clarify target",requestId:randomUUID()});
+  const snapshot=()=>client.request("workspace.snapshot",{workspaceId:w.workspaceId,agentId:agent.agentId});
+  await until(async()=>(await snapshot()).conversation.pendingQuestion);
+  const fresh={...params,startFresh:true,message:"继续",requestId:randomUUID()};
+  await assert.rejects(client.request("workspace.session.resume",fresh),/fresh Workspace/);
+  const next=await client.request("workspace.session.send",fresh);
+  assert.notEqual(first.runId,next.runId);
+  await until(async()=>calls===2&&!(await snapshot()).conversation.pendingQuestion);
+  assert.equal((await client.request("workspace.session.send",fresh)).duplicate,true);
+  assert.equal(calls,2);
+ }finally{await client.close();await handle.close();}
 });

@@ -21,6 +21,8 @@ test("real personal mode sends matched personal-global and Workspace memory whil
   t.after(async () => { await host.close(); fs.rmSync(root, { recursive: true, force: true }); });
   const w = host.createWorkspace("Synthetic", host.list().revision);
   const resources = new WorkspaceResources(host.home, host.catalog.resolve(w.workspaceId).scope); resources.initialize();
+  const agent = resources.agents.get(w.selectedAgentId);
+  resources.agents.setPermissionTier(agent.agentId, "controlled", agent.configRevision, agent.agentEpoch);
   await resources.memory.append("project", "memory", "ScopedAnchor: retain this Workspace's reporting period.", join(source, "project", w.workspaceId));
   await host.configureConnection(w.workspaceId, { label: "Synthetic", provider: "openai", baseURL: "https://example.invalid/v1", defaultModel: "synthetic", apiKey: "fixture-only-key" }, 0);
   for (const objective of ["Hello", "What is known about PersonalAnchor and ScopedAnchor?"]) {
@@ -80,4 +82,79 @@ test("continuing a kept-paused task reopens the original question before any mod
   a.host.pauseUserQuestion("client", a.workspace.workspaceId, a.workspace.selectedAgentId, q.id);
   const next = await a.host.start("client", a.workspace.workspaceId, a.workspace.selectedAgentId, "继续", randomUUID(), true); await a.host.wait(next.runId);
   assert.equal(a.turns.length, 1); assert.equal(a.host.snapshot(a.workspace.workspaceId).conversation.pendingQuestion.id, q.id);
+});
+
+test("Vera recovery discards a paused failed-read question durably; /continue reaches Pi on the same run", async t => {
+  const a = hostFixture(t, n => n === 1 ? tools(
+    ["workspace_read", { path: "/synthetic/private/absent.txt" }],
+    ["workspace_read", { path: "../ungranted.txt" }],
+  ) : { text: "I can continue from the saved progress", toolUses: [], stop: "end" });
+  const ws = a.workspace, agent = ws.selectedAgentId;
+  const first = await a.host.start("client", ws.workspaceId, agent, "請協助閱讀這個專案的資料", randomUUID());
+  await a.host.wait(first.runId);
+  const before = a.host.snapshot(ws.workspaceId).conversation;
+  assert.equal(before.pendingQuestion.reason, "tool_problem");
+  assert.match(before.pendingQuestion.question, /目前步驟連續遇到問題/);
+  assert.deepEqual(before.pendingQuestion.failures.map(row => [row.tool, row.call]), [["workspace_read", 1], ["workspace_read", 2]]);
+  assert.equal(before.pendingQuestion.failures.some(row => JSON.stringify(row).includes("/synthetic/private")), false);
+  a.host.pauseUserQuestion("client", ws.workspaceId, agent, before.pendingQuestion.id);
+  const paused = a.host.snapshot(ws.workspaceId).conversation;
+  assert.equal(paused.pendingQuestion, null);
+  assert.equal(paused.recoveryQuestion.canContinue, true);
+  assert.equal(paused.recoveryQuestion.messageKey, "core.question.tool_problem");
+  await a.host.close();
+  const reopened = new LocalWorkspaceHost(a.root, a.options);
+  try {
+    const requestId = randomUUID();
+    const resume = () => reopened.start("client", ws.workspaceId, agent, "/continue", requestId, true);
+    const result = await resume(); await reopened.wait(result.runId);
+    assert.equal(result.runId, first.runId);
+    assert.equal(a.turns.length, 2);
+    const after = reopened.snapshot(ws.workspaceId).conversation;
+    assert.equal(after.taskId, before.taskId);
+    assert.equal(after.pendingQuestion, null);
+    assert.equal(after.recoveryQuestion, null);
+    assert.equal((await resume()).duplicate, true);
+    assert.equal(a.turns.length, 2);
+  } finally { await reopened.close(); }
+});
+
+test("focus is retained after potentially mutating failures until the user supplies actual recovery input", async t => {
+  const a = hostFixture(t, n => n === 1 ? tools(
+    ["workspace_write", { path: "/synthetic/disallowed-one.txt", content: "x" }],
+    ["workspace_write", { path: "../disallowed-two.txt", content: "x" }],
+  ) : { text: "I will work with the files already available", toolUses: [], stop: "end" });
+  const ws = a.workspace, agent = ws.selectedAgentId;
+  const first = await a.host.start("client", ws.workspaceId, agent, "Write the synthetic report", randomUUID()); await a.host.wait(first.runId);
+  const q = a.host.snapshot(ws.workspaceId).conversation.pendingQuestion;
+  assert.equal(q.reason, "tool_problem");
+  assert(q.failures.every(row => row.outcome === "unknown" && row.retryable === false));
+  a.host.pauseUserQuestion("client", ws.workspaceId, agent, q.id);
+  assert.equal(a.host.snapshot(ws.workspaceId).conversation.recoveryQuestion.canContinue, false);
+  const bare = await a.host.start("client", ws.workspaceId, agent, "/continue", randomUUID(), true); await a.host.wait(bare.runId);
+  assert.equal(a.turns.length, 1);
+  assert.equal(a.host.snapshot(ws.workspaceId).conversation.pendingQuestion.id, q.id);
+  a.host.pauseUserQuestion("client", ws.workspaceId, agent, q.id);
+  const answered = await a.host.start("client", ws.workspaceId, agent, "Use the existing read-only source and skip these writes.", randomUUID(), true);
+  await a.host.wait(answered.runId);
+  assert.equal(answered.runId, first.runId);
+  assert(a.turns.length >= 2);
+  assert.match(JSON.stringify(a.turns[1].history), /skip these writes/);
+  assert.equal(a.host.snapshot(ws.workspaceId).conversation.runUsage.toolCalls, 2, "answering does not replay the uncertain writes");
+});
+
+test("explicit fresh send treats continuation wording as content and preserves the previous task", async t => {
+  const a = hostFixture(t, n => n === 1 ? tools(["ask_user", { question: "Which target?" }])
+    : { text: "A fresh task", toolUses: [], stop: "end" });
+  const ws = a.workspace, agent = ws.selectedAgentId;
+  const first = await a.host.start("client", ws.workspaceId, agent, "Clarify target", randomUUID()); await a.host.wait(first.runId);
+  const previous = a.host.snapshot(ws.workspaceId).conversation;
+  assert(previous.pendingQuestion);
+  const fresh = await a.host.start("client", ws.workspaceId, agent, "继续", randomUUID(), false,
+    undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, true);
+  await a.host.wait(fresh.runId);
+  assert.notEqual(fresh.runId, first.runId);
+  assert.equal(a.turns.length, 2);
+  assert.equal(a.host.snapshot(ws.workspaceId).conversation.pendingQuestion, null);
+  assert(new WorkspaceConversationStore(a.storage, agent).read().pastTasks.some(entry => entry.task.id === previous.taskId));
 });

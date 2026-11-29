@@ -66,7 +66,7 @@ import type { AgentRuntimeId } from "../agent-runtime/bindings.js";
 import { WorkspaceRealKeyLane, type ArkAcceptanceSlice } from "./real-key-provider.js";
 import { WorkspaceContextReceipts } from "./context-receipts.js";
 import { WorkspaceContextAudit } from "./context-audit.js";
-import { pruneWorkspaceExecutionAudits } from "./execution-audit.js";
+import { pruneWorkspaceExecutionAudits, WorkspaceExecutionAudit } from "./execution-audit.js";
 import { prepareWorkspaceStartContext, WORKSPACE_START_CONTEXT_GOVERNANCE } from "./start-context.js";
 import { prepareWorkspaceProjectLocations } from "./project-locations.js";
 import { WorkspaceColleagueReferences } from "./colleague-references.js";
@@ -1475,7 +1475,7 @@ export class LocalWorkspaceHost {
         runId: value.task?.workspaceRunBinding?.runId ?? null,
         permissionTier: value.task?.workspaceAgentBinding?.permissionTier ?? "controlled",
         completion: value.task?.checkpoint?.completion ?? null, blockReason: value.task?.checkpoint?.blockReason ?? null,
-        pendingQuestion: this.pendingUserQuestion(context, value),
+        pendingQuestion: this.pendingUserQuestion(context, value), recoveryQuestion: this.recoveryQuestion(context, value),
         // Unified interaction view (permission + sync/async ask). pendingQuestion stays the legacy sync shape.
         pendingInteractions: this.pendingInteractions(context, value, [...this.pending.values()].filter(pending => pending.card.workspaceId === workspaceId
           && pending.card.agentId === selected && !pending.card.channelId && pending.clientId === clientId).map(pending => pending.card)),
@@ -1666,7 +1666,33 @@ export class LocalWorkspaceHost {
     const binding = value.task?.workspaceRunBinding;
     return binding ? new WorkspaceUserInteraction(context.storage, binding, value.task!.id, replyCopyLanguage(value.task!.objective)) : undefined;
   }
-  private pendingUserQuestion(context: WorkspaceHostContext, value: WorkspaceConversation): (WorkspaceUserQuestion & { step: string }) | null {
+  private recentToolErrors(context: WorkspaceHostContext, value: WorkspaceConversation, agentId: string) {
+    const runId = value.task?.workspaceRunBinding?.runId;
+    try { return runId ? new WorkspaceExecutionAudit(context.storage, runId, agentId).recentToolErrors() : []; }
+    catch { return []; }
+  }
+  private readOnlyToolRecovery(context: WorkspaceHostContext, value: WorkspaceConversation, agentId: string) {
+    const errors = this.recentToolErrors(context, value, agentId);
+    // Legacy audits name the Host workspace_read adapter but omit the optional classification.
+    return errors.length === 2 && errors.every(row => row.name === "workspace_read"
+      && (!row.toolFailure || row.toolFailure.action === "read" && row.toolFailure.outcome === "failed"));
+  }
+  private toolQuestionFailures(context: WorkspaceHostContext, value: WorkspaceConversation, question: WorkspaceUserQuestion) {
+    return question.reason === "tool_problem" ? this.recentToolErrors(context, value, value.agentId).map(row => ({
+      tool: row.name, call: row.call, lastAt: row.endedAt, durationMs: row.durationMs,
+      ...(row.toolFailure ?? { action: "other" as const, cause: "unclassified" as const, outcome: "unknown" as const, retryable: false }),
+    })) : undefined;
+  }
+  private recoveryQuestion(context: WorkspaceHostContext, value: WorkspaceConversation) {
+    const interaction = this.interactionFor(context, value);
+    const question = interaction?.isDismissed() ? interaction.retainedQuestion() : null;
+    if (!question) return null;
+    const failures = this.toolQuestionFailures(context, value, question);
+    return { id: question.id, reason: question.reason, messageKey: question.messageKey,
+      canContinue: question.reason === "tool_problem" && value.task?.status === "paused" && this.readOnlyToolRecovery(context, value, value.agentId),
+      ...(failures?.length ? { failures } : {}) };
+  }
+  private pendingUserQuestion(context: WorkspaceHostContext, value: WorkspaceConversation) {
     const interaction = this.interactionFor(context, value); if (!interaction) return null;
     interaction.reconcile(value.task?.decisions);
     if (interaction.isDismissed()) return null;
@@ -1675,7 +1701,9 @@ export class LocalWorkspaceHost {
       interaction.request("explicit", completion.dependency.detail, completion.dependency.options);
     }
     const question = interaction.question();
-    return question ? { ...question, step: boundWorkspaceText(value.task?.checkpoint?.blockedStep ?? value.task?.checkpoint?.currentStep ?? value.task?.objective ?? "", 600) } : null;
+    const failures = question && this.toolQuestionFailures(context, value, question);
+    return question ? { ...question, step: boundWorkspaceText(value.task?.checkpoint?.blockedStep ?? value.task?.checkpoint?.currentStep ?? value.task?.objective ?? "", 600),
+      ...(failures?.length ? { failures } : {}) } : null;
   }
   pauseUserQuestion(clientId: string, workspaceId: string, agentId: string, questionId: string, channelId?: string) {
     if (channelId) this.channelView(clientId, workspaceId, channelId);
@@ -1979,7 +2007,7 @@ export class LocalWorkspaceHost {
   async start(clientId: string, workspaceId: string, agentId: string, message: string, requestId: string, resume = false, parent?: LocalJob, parentSignal?: AbortSignal,
     origin: WorkspaceRequestOrigin = { source: "host", channel: "internal", clientId }, channel?: { id: string; context: string }, questionId?: string,
     scheduledConnection?: ScopedRunConnection, timing?: { receivedAt: number; client?: MessageTimingInput },
-    commandExecution?: { control: WorkspaceAgentCommandControl; intake: AgentCommandIntake }, assertTransport?: () => void) {
+    commandExecution?: { control: WorkspaceAgentCommandControl; intake: AgentCommandIntake }, assertTransport?: () => void, startFresh = false) {
     if (this.closing || this.updateLease || !messageBody(message) || !UUID.test(requestId)) throw new Error("invalid Workspace message or closing/updating Host");
     if (this.lifecycleChanges.has(JSON.stringify([workspaceId, agentId]))) throw new Error("Colleague lifecycle is changing; no new attempt admitted");
     if (this.options.boundaryCommandControl && !commandExecution) throw new AgentBoundaryContractError("AUTHORITY_UNVERIFIED", "control.commandRequired");
@@ -2000,9 +2028,13 @@ export class LocalWorkspaceHost {
     if (process.platform === "win32" && !["pi", "hara"].includes(agent.runtime.id)) throw new NativeEngineUnsupportedError();
     if (channel && !this.localChannels(workspaceId).get(channel.id).memberIds.includes(agentId)) throw new Error("Agent is not a member of this local channel");
     if (parent && (parent.workspaceId !== workspaceId || parent.binding.lineage.depth !== 0)) throw new Error("delegation is limited to one same-Workspace hop");
-    const isContinue = !commandExecution && (message.trim() === "/continue" || (!questionId && requestsTaskContinuation(message)));
+    if (startFresh && (resume || questionId || commandExecution || parent || channel || scheduledConnection || origin.source === "automatic_retry")) {
+      throw new Error("Fresh Workspace tasks require a new private user message");
+    }
+    const bareContinue = /^(?:\/continue|continue|resume|go on|继续|繼續|继续原任务|繼續原任務)[.!。！]?$/iu.test(message.trim());
+    const isContinue = !startFresh && !commandExecution && (message.trim() === "/continue" || !questionId && (bareContinue || requestsTaskContinuation(message)));
     resume ||= isContinue; // A typed command must not silently open a new task/budget.
-    const store = new WorkspaceConversationStore(context.storage, agentId, channel?.id), digest = createHash("sha256").update(canonical(questionId ? [message, resume, questionId] : [message, resume])).digest("hex");
+    const store = new WorkspaceConversationStore(context.storage, agentId, channel?.id), digest = createHash("sha256").update(canonical(startFresh ? [message, resume, "fresh"] : questionId ? [message, resume, questionId] : [message, resume])).digest("hex");
     if (commandFacts && (commandFacts.command.operation.action !== "task.dispatch" || !UUID.test(commandFacts.command.operation.taskId)
       || commandFacts.command.operation.conversationId !== store.sessionId)) throw new AgentBoundaryContractError("RUNTIME_UNSUPPORTED", "control.target");
     const duplicate = store.read().requests.find(request => request.requestId === requestId);
@@ -2016,9 +2048,6 @@ export class LocalWorkspaceHost {
       if (previous.state === "rejected") throw new Error(`Workspace request was rejected (${previous.reason}); no new model call`);
       throw new Error("Workspace request outcome is unknown; inspect its receipt, do not resend");
     }
-    const pendingQuestion = this.pendingUserQuestion(context, store.read());
-    if (pendingQuestion && questionId !== pendingQuestion.id) throw new Error("Workspace is waiting for a specific answer; use the current question card");
-    if (questionId && (!resume || !pendingQuestion || pendingQuestion.id !== questionId || isContinue)) throw new Error("Workspace question changed or has no answer; refresh before answering");
     journal.receive({ requestId, digest, operation: isContinue ? "continue" : resume ? "resume" : "send" }, origin);
     let lease: WorkspaceSessionLease | undefined;
     let job: LocalJob | undefined;
@@ -2029,13 +2058,30 @@ export class LocalWorkspaceHost {
       if ([...this.jobs.values()].some(job => !job.closed && job.workspaceId === workspaceId && job.store.sessionId === store.sessionId)) throw new Error("Agent is still running or draining");
       lease = WorkspaceSessionLease.acquire(context.storage, store.sessionId);
       let value = store.read(); // lock BEFORE loading the resumable state
+      const pendingQuestion = this.pendingUserQuestion(context, value);
+      const savedInteraction = this.interactionFor(context, value);
+      const paused = resume && !channel && !parent && !scheduledConnection && origin.source !== "automatic_retry"
+        && value.task?.status === "paused" && savedInteraction?.isDismissed()
+        ? savedInteraction.retainedQuestion() : null;
+      if (!startFresh && pendingQuestion && questionId !== pendingQuestion.id) {
+        throw new Error("Workspace is waiting for a specific answer; use the current question card");
+      }
+      const answerableQuestion = pendingQuestion ?? (paused?.reason === "tool_problem" ? paused : null);
+      if (questionId && (!resume || answerableQuestion?.id !== questionId || isContinue)) {
+        throw new Error("Workspace question changed or has no answer; refresh before answering");
+      }
+      const discardPaused = !questionId && bareContinue && paused?.reason === "tool_problem"
+        && this.readOnlyToolRecovery(context, value, agentId);
+      const answerQuestion = questionId ? answerableQuestion : paused?.reason === "tool_problem" && (!bareContinue || discardPaused) ? paused : null;
+      const answeredQuestionId = answerQuestion?.id;
+
       if (resume && value.task?.workspaceRunBinding) {
         const failure = this.resumeProviderFailure(context, value, channel?.id);
         if (failure) throw new WorkspaceProviderAdmissionError(failure);
         const binding = value.task.workspaceRunBinding;
         new WorkspaceTreeBudget(context.storage, binding.lineage.rootRunId ?? binding.runId, binding.budget, binding.lineage.depth === 1).assertResumeAdmission(value.runUsage);
       }
-      if (questionId && pendingQuestion?.reason === "runaway_guard") {
+      if (questionId && answerableQuestion?.reason === "runaway_guard") {
         if (!["Continue", "Stop", "继续", "繼續", "停止"].includes(message.trim())) throw new Error("Choose Continue or Stop at the runaway safety checkpoint");
         if (["Stop", "停止"].includes(message.trim())) {
           this.interactionFor(context, value)!.answer(questionId);
@@ -2064,22 +2110,20 @@ export class LocalWorkspaceHost {
       if (resume) {
         if (!value.task?.workspaceRunBinding || value.task.status === "completed") throw new Error("no interrupted Workspace task to resume");
         if (parent && value.task.workspaceRunBinding.lineage.parentRunId !== parent.id) throw new Error("delegated resume belongs to another parent run");
-        const previousTask = isContinue || questionId ? structuredClone(value.task) : undefined;
-        if (questionId) {
-          const currentQuestion = this.pendingUserQuestion(context, value);
-          if (!currentQuestion || currentQuestion.id !== questionId) throw new Error("Workspace question changed; refresh before answering");
+        const previousTask = isContinue || answerQuestion ? structuredClone(value.task) : undefined;
+        if (answerQuestion) {
           if (value.task.status !== "running" && freshTaskCompletion(value.task)?.state !== "awaiting_user") {
-            // Recover a crash between the write-ahead question and its conversation projection.
-            const staged = continueTaskExecution(value.task, { kind: "steer", expectedTurnId: value.task.turnId, turnId: randomUUID() });
-            if (!staged.ok) throw new Error(staged.reason); value.task = staged.task;
+            // Rebuild the question checkpoint in memory under its original turn. Only the real
+            // continuation below can change turn ownership or carry completion evidence forward.
+            value.task = { ...value.task, status: "running" };
           }
-          value.task = finishTaskExecution(this.questionCheckpoint(value.task, currentQuestion), { status: "completed" })!;
-          const answered = recordAwaitingTaskDecision(value.task, message, new Date(), questionId);
+          value.task = finishTaskExecution(this.questionCheckpoint(value.task, answerQuestion), { status: "completed" })!;
+          const answered = recordAwaitingTaskDecision(value.task, discardPaused ? "/continue" : message, new Date(), answeredQuestionId);
           if (!answered.ok) throw new Error(answered.reason); value.task = answered.task;
         }
         const continued = continueTaskExecution(value.task, { kind: "steer", expectedTurnId: value.task.turnId, turnId: randomUUID() });
         if (!continued.ok) throw new Error(continued.reason); task = continued.task;
-        if (previousTask?.brief) completionRecovery = { previousTask, currentTask: task, ...(questionId ? { answeredQuestionId: questionId } : {}) };
+        if (previousTask?.brief) completionRecovery = { previousTask, currentTask: task, ...(answeredQuestionId ? { answeredQuestionId } : {}) };
         context.resources.agents.resolveTask(task.workspaceRunBinding!.agent);
       } else {
         if (value.task) value.pastTasks.push({ task: value.task, usage: value.runUsage, endedAt: new Date().toISOString() });
@@ -2165,7 +2209,7 @@ export class LocalWorkspaceHost {
       const interaction = new WorkspaceUserInteraction(context.storage, binding, task.id, replyCopyLanguage(task.objective));
       // A new task in a human's private conversation sees a bounded view of the same conversation
       // (see recentConversationEligible for each exclusion and its reason).
-      const recentEligible = recentConversationEligible({ resume, questionAnswer: Boolean(questionId), channel: Boolean(channel),
+      const recentEligible = !startFresh && recentConversationEligible({ resume, questionAnswer: Boolean(answeredQuestionId), channel: Boolean(channel),
         routed: Boolean(commandFacts?.routingChannelId), delegated: Boolean(parent || parentSignal), scheduled: Boolean(scheduledConnection),
         origin: origin.source, runtimeId: binding.agent.runtimeId });
       // An explicit Pi/Claude native-session reset is a hard boundary for this view, as for the engine.
@@ -2191,7 +2235,10 @@ export class LocalWorkspaceHost {
         commandFacts?.recovery ? commandExecution!.control.claimProjection(commandExecution!.intake) : undefined);
       journal.settle(requestId, "accepted", { taskId: task.id, runId: binding.runId });
       messageTiming.mark("T2");
-      if (questionId) this.interactionFor(context, value)!.answer(questionId, new WorkspaceTreeBudget(context.storage, binding.lineage.rootRunId ?? binding.runId, binding.budget, binding.lineage.depth === 1).read().usage.modelCalls);
+      if (answeredQuestionId) {
+        if (discardPaused) interaction.discardPausedToolQuestion(answeredQuestionId);
+        else interaction.answer(answeredQuestionId, new WorkspaceTreeBudget(context.storage, binding.lineage.rootRunId ?? binding.runId, binding.budget, binding.lineage.depth === 1).read().usage.modelCalls);
+      }
       job = { id: binding.runId, workspaceId, agentId, clientId, context, store, value, lease, controller, ...(channel ? { channelId: channel.id } : {}),
         signal: parent ? AbortSignal.any([controller.signal, parent.signal, ...(parentSignal ? [parentSignal] : [])]) : controller.signal, binding, promise: Promise.resolve(), closed: false };
       const owned = job, tree = new WorkspaceTreeBudget(context.storage, binding.lineage.rootRunId ?? binding.runId, binding.budget, binding.lineage.depth === 1);

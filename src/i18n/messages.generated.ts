@@ -2129,6 +2129,12 @@ export const CORE_MESSAGES: Record<string, Record<string, readonly unknown[]>> =
     ]
   },
   "zh-Hant": {
+    "core.question.tool_problem": [
+      [
+        "text",
+        "目前步驟連續遇到問題，進度已保留。你想先處理哪個問題，或補充什麼資訊？"
+      ]
+    ],
     "core.location.project": [
       [
         "text",

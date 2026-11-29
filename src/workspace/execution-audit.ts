@@ -126,6 +126,18 @@ export class WorkspaceExecutionAudit {
     }, () => ({ revision: 0, resourceBinding: this.state.binding(), runId, agentId, operations: [] }));
   }
   read(): Readonly<Audit> { return this.state.read(); }
+  /** The consecutive failed calls that led to the current tool_problem gate. */
+  recentToolErrors() {
+    const rows = this.read().operations.filter(row => row.kind === "tool");
+    const errors: WorkspaceExecutionObservation[] = [];
+    for (let index = rows.length - 1; index >= 0 && errors.length < 2; index--) {
+      const row = rows[index]!;
+      if (row.outcome !== "error") break;
+      errors.unshift(row);
+    }
+    return errors;
+  }
+
   start(kind: "model" | "tool", call: number, name: string): number {
     const before = this.state.read(), index = before.operations.length;
     if (index >= 320) throw new Error("Workspace execution audit limit reached");
