@@ -2,11 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import {tmpdir} from "node:os";
-import {join} from "node:path";
+import {dirname,join} from "node:path";
 import {randomUUID} from "node:crypto";
 import {WorkspaceResourceStorage,workspaceStateHome} from "../dist/workspace/resource-context.js";
 import {WorkspaceColleagueHomes} from "../dist/workspace/colleague-homes.js";
 import {LocalWorkspaceHost} from "../dist/workspace/local-host.js";
+import {WorkspaceJsonState} from "../dist/workspace/local-state.js";
 import {fixtureVolume,simulateStartupVolume} from "./helpers/project-volume-fixture.mjs";
 const agent=()=>"ag_"+randomUUID();
 function fixture(t){
@@ -64,6 +65,50 @@ test("home metadata is read-only until lazy creation and identity survives reope
  const one=f.homes.ensure(a),two=f.homes.ensure(b);assert.notEqual(one.project.root,two.project.root);
  assert.equal(fs.readFileSync(join(f.project,"old-artifact.txt"),"utf8"),"Keep legacy artifact");
  const reopened=new WorkspaceColleagueHomes(f.storage,f.project);assert.deepEqual(reopened.ensure(a),one);assert.equal(reopened.view(a).available,true);
+});
+test("partial migration refuses an unproved sibling volume even when its old device number matches", {skip:typeof process.getuid!=="function"},t=>{
+ const f=fixture(t),a=agent(),b=agent(),devices=simulateStartupVolume(t,f.root);
+ const one=f.homes.ensure(a),two=f.homes.ensure(b);
+ const file=f.storage.run(()=>join(workspaceStateHome(),".hara","workspace-colleague-homes-v1.json"));
+ const state=JSON.parse(fs.readFileSync(file,"utf8")),oldDev=Number(one.project.dev)+1;
+ const unpin=({root,ino})=>({root,ino,dev:oldDev});
+ state.legacyProject=unpin(state.legacyProject);
+ for(const row of state.homes)row.project=unpin(row.project);
+ fs.writeFileSync(file,JSON.stringify(state)+"\n");
+ assert.equal(f.homes.ensure(a).project.volumeId,fixtureVolume);
+ const before=fs.readFileSync(file,"utf8");
+ devices.set(two.project.root,BigInt(oldDev));
+ assert.equal(f.homes.view(b).available,false);
+ assert.throws(()=>f.homes.ensure(b),{code:"workspace_primary_unavailable"});
+ assert.equal(fs.readFileSync(file,"utf8"),before);
+});
+
+test("same-device compatibility cannot enroll a non-private path or an owner-only proof lost during CAS", {skip:typeof process.getuid!=="function"},t=>{
+ const f=fixture(t),a=agent();
+ simulateStartupVolume(t,f.root);
+ f.homes.ensure(a);
+ const file=f.storage.run(()=>join(workspaceStateHome(),".hara","workspace-colleague-homes-v1.json"));
+ const state=JSON.parse(fs.readFileSync(file,"utf8"));
+ delete state.legacyProject.volumeId;
+ delete state.homes[0].project.volumeId;
+ const before=JSON.stringify(state)+"\n";
+ fs.writeFileSync(file,before);
+ const parent=dirname(f.project);
+ fs.chmodSync(parent,0o755);
+ assert.equal(f.homes.view(a).available,true,"exact legacy same-device checks remain readable");
+ assert.equal(f.homes.ensure(a).project.volumeId,undefined);
+ assert.equal(fs.readFileSync(file,"utf8"),before);
+ fs.chmodSync(parent,0o700);
+ const update=WorkspaceJsonState.prototype.update;
+ const gate=t.mock.method(WorkspaceJsonState.prototype,"update",function (...args) {
+  fs.chmodSync(parent,0o755);
+  return update.apply(this,args);
+ });
+ assert.throws(()=>f.homes.ensure(a),{code:"workspace_primary_unavailable"});
+ assert.equal(fs.readFileSync(file,"utf8"),before);
+ gate.mock.restore();
+ fs.chmodSync(parent,0o700);
+ assert.equal(f.homes.ensure(a).project.volumeId,fixtureVolume);
 });
 test("a restarted Host can send a colleague message after legacy dev renumbering", {skip: typeof process.getuid !== "function"}, async t => {
  const root=fs.realpathSync.native(fs.mkdtempSync(join(tmpdir(),"hara-colleague-reboot-")));

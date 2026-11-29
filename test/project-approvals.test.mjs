@@ -155,6 +155,35 @@ test("a replaced project directory cannot inherit the previous inode's grants", 
   }
 });
 
+test("an open approval policy does not use either key after losing its project volume", {skip:typeof process.getuid!=="function"},t=>{
+  const {root,home,project}=fixture();
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const devices=simulateStartupVolume(t,root);
+  const anchor="/System/Volumes/Data";
+  const dev=fs.lstatSync(root,{bigint:true}).dev;
+  devices.set(anchor,dev+1n);
+  const legacy=projectApprovalScope("bash",{},project);
+  projectApprovalPolicy(project,home).remember(legacy.key);
+  devices.delete(anchor);
+  const python=projectApprovalScope("python",{},project);
+  projectApprovalPolicy(project,home).remember(python.key);
+  const open=projectApprovalPolicy(project,home);
+  const bash=projectApprovalScope("bash",{},project);
+  assert.equal(open.has(bash.key,bash.legacyKey),true);
+  assert.equal(open.has(python.key),true);
+  const path=join(home,".hara","project-approvals.json");
+  const before=readFileSync(path,"utf8");
+  devices.set(anchor,dev+1n);
+  const scope=projectApprovalScope("bash",{},project);
+  assert.equal(open.has(scope.key,scope.legacyKey),false);
+  assert.equal(open.has(python.key),false);
+  assert.throws(()=>open.remember(scope.key),/identity changed/);
+  const reopened=projectApprovalPolicy(project,home);
+  assert.equal(reopened.has(scope.key,scope.legacyKey),false);
+  assert.throws(()=>reopened.remember(scope.key),/volume identity unavailable/);
+  assert.equal(readFileSync(path,"utf8"),before);
+});
+
 test("remembered approvals preserve full-width native file IDs on the same project", t => {
   const { root, project, home } = fixture();
   const canonical = fs.realpathSync.native(project);

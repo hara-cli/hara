@@ -126,7 +126,7 @@ function projectIdentity(cwd: string, home = homedir()): ProjectIdentity {
   return { root, rootKey, dev, ino, ...(volumeId ? { volumeId } : {}) };
 }
 
-function sameProject(left: StoredProject, right: ProjectIdentity): boolean {
+function sameProject(left: Pick<ProjectIdentity, "rootKey" | "dev" | "ino" | "volumeId">, right: ProjectIdentity): boolean {
   return left.rootKey === right.rootKey && String(left.ino) === String(right.ino)
     && (left.volumeId === undefined ? String(left.dev) === String(right.dev) : left.volumeId === right.volumeId);
 }
@@ -152,11 +152,11 @@ function fitProjects(projects: StoredProject[]): StoredProject[] {
 class DurableProjectApprovalPolicy implements ProjectApprovalPolicy {
   private grants = new Set<string>();
   private acceptsLegacyKeys = false;
-  private readonly identity: ProjectIdentity;
+  private identity: ProjectIdentity;
   private readonly binding: ReturnType<typeof bindPrivateHaraStateFile>;
   private loadError: Error | null = null;
 
-  constructor(cwd: string, home: string) {
+  constructor(private readonly cwd: string, private readonly home: string) {
     this.identity = projectIdentity(cwd, home);
     this.binding = bindPrivateHaraStateFile(home, [], "project-approvals.json");
     try {
@@ -174,8 +174,20 @@ class DurableProjectApprovalPolicy implements ProjectApprovalPolicy {
   }
 
   has(key: string, legacyKey?: string): boolean {
-    return GRANT_KEY.test(key) && this.loadError === null && (this.grants.has(key)
-      || this.acceptsLegacyKeys && legacyKey !== undefined && GRANT_KEY.test(legacyKey) && this.grants.has(legacyKey));
+    if (!GRANT_KEY.test(key) || this.loadError !== null) return false;
+    const primary = this.grants.has(key);
+    const legacy = this.acceptsLegacyKeys && legacyKey !== undefined && GRANT_KEY.test(legacyKey) && this.grants.has(legacyKey);
+    if (!primary && !legacy) return false;
+    try {
+      const observed = this.currentProject();
+      return primary || String(observed.dev) === String(this.identity.dev);
+    } catch { return false; }
+  }
+
+  private currentProject(expected = this.identity): ProjectIdentity {
+    const observed = projectIdentity(this.cwd, this.home);
+    if (!sameProject(expected, observed)) throw new Error("project approval identity changed");
+    return observed;
   }
 
   remember(key: string): void {
@@ -183,23 +195,28 @@ class DurableProjectApprovalPolicy implements ProjectApprovalPolicy {
     if (this.loadError) {
       throw new Error("project approval store is unavailable; the action was allowed once", { cause: this.loadError });
     }
+    const identity = this.currentProject();
     if (this.grants.has(key)) return;
 
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const snapshot = readPrivateStateFileSnapshotSync(this.binding.path, MAX_STORE_BYTES);
       const state = snapshot ? parseState(snapshot.text) : emptyState();
       const now = new Date().toISOString();
-      const retained = state.projects.filter((entry) => entry.rootKey !== this.identity.rootKey);
-      const current = state.projects.find((entry) => sameProject(entry, this.identity));
+      if (!identity.volumeId && state.projects.some(entry => entry.rootKey === identity.rootKey
+        && String(entry.ino) === String(identity.ino) && entry.volumeId !== undefined)) {
+        throw new Error("project approval volume identity unavailable; the action was allowed once");
+      }
+      const retained = state.projects.filter((entry) => entry.rootKey !== identity.rootKey);
+      const current = state.projects.find((entry) => sameProject(entry, identity));
       const grants = current?.grants.filter((grant) => GRANT_KEY.test(grant.key)) ?? [];
       if (!grants.some((grant) => grant.key === key)) {
         grants.push({ key, createdAt: now });
       }
       const nextProject: StoredProject = {
-        rootKey: this.identity.rootKey,
-        dev: this.identity.dev,
-        ino: this.identity.ino,
-        ...(this.identity.volumeId ? { volumeId: this.identity.volumeId } : {}),
+        rootKey: identity.rootKey,
+        dev: identity.dev,
+        ino: identity.ino,
+        ...(identity.volumeId ? { volumeId: identity.volumeId } : {}),
         updatedAt: now,
         grants: grants.slice(-MAX_GRANTS_PER_PROJECT),
       };
@@ -215,7 +232,9 @@ class DurableProjectApprovalPolicy implements ProjectApprovalPolicy {
       try {
         writePrivateStateFileSync(this.binding, serialized(next), {
           ...(snapshot ? { expectedText: snapshot.text } : {}),
+          assertCurrent: () => { this.currentProject(identity); },
         });
+        this.identity = identity;
         this.grants = new Set(nextProject.grants.map((grant) => grant.key));
         this.acceptsLegacyKeys = true;
         return;

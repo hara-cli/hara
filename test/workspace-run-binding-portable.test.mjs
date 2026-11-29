@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { workspaceResourceScopeKey } from "../dist/workspace/resource-context.js";
 import { captureWorkspaceProjectIdentity, serializeWorkspaceFileId, freezeWorkspaceRunBinding, isWorkspaceRunBinding, workspaceAgentBindingHash, workspaceFileIdMatches, workspaceProjectIdentityMatches } from "../dist/workspace/run-binding.js";
+import { fixtureVolume, simulateStartupVolume } from "./helpers/project-volume-fixture.mjs";
+import { setTimeout as delay } from "node:timers/promises";
 
 function binding(project = { root: resolve("."), dev: 1, ino: 2 }) {
   const scope = { schemaVersion: 1, workspaceId: `ws_${randomUUID()}`, authority: { kind: "local", localAuthorityId: randomUUID() } };
@@ -83,4 +85,20 @@ test("native directory capture freezes exact IDs and still rejects replacement a
     "the original directory remains allocated, so a fresh directory cannot reuse its file id");
   fs.rmdirSync(directory); fs.symlinkSync(retained, directory, process.platform === "win32" ? "junction" : "dir");
   assert.throws(() => captureWorkspaceProjectIdentity(directory), /project grant identity changed/);
+});
+
+test("a transient startup volume probe retries after bounded cooldown", {skip:typeof process.getuid!=="function"},async t=>{
+  const root=fs.realpathSync.native(fs.mkdtempSync(join(tmpdir(),"hara-volume-retry-")));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  let lookups=0;
+  simulateStartupVolume(t,root,()=>{
+    if (++lookups===1) throw Object.assign(new Error("synthetic probe timeout"),{code:"ETIMEDOUT"});
+  });
+  assert.equal(captureWorkspaceProjectIdentity(root).volumeId,undefined);
+  assert.equal(captureWorkspaceProjectIdentity(root).volumeId,undefined);
+  assert.equal(lookups,1);
+  await delay(1050);
+  assert.equal(captureWorkspaceProjectIdentity(root).volumeId,fixtureVolume);
+  assert.equal(captureWorkspaceProjectIdentity(root).volumeId,fixtureVolume);
+  assert.equal(lookups,2);
 });

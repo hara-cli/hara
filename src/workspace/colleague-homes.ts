@@ -2,7 +2,7 @@ import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { isWorkspaceAgentId } from "./agent-binding.js";
 import { captureWorkspaceProjectIdentity, isWorkspaceProjectIdentity, workspaceProjectIdentityMatches, type WorkspaceProjectIdentity } from "./run-binding.js";
-import { exact, plain, positive, UUID, WorkspaceJsonState } from "./local-state.js";
+import { canonical, exact, plain, positive, UUID, WorkspaceJsonState } from "./local-state.js";
 import { sameWorkspaceResourceBinding, type WorkspaceResourceBinding, type WorkspaceResourceStorage } from "./resource-context.js";
 
 type Identity = WorkspaceProjectIdentity;
@@ -67,14 +67,24 @@ export class WorkspaceColleagueHomes {
   }
   private checked(expected: Identity, legacyDev?: Identity["dev"], volumeId?: string): Identity {
     const actual = this.capture(expected.root);
-    if (workspaceProjectIdentityMatches(expected, actual)) return actual;
-    if (expected.volumeId === undefined && actual.volumeId && (volumeId === undefined || actual.volumeId === volumeId)
-      && String(expected.ino) === String(actual.ino) && legacyDev !== undefined && String(expected.dev) === String(legacyDev)
-      && this.managedOnStartupVolume(actual)) return actual;
+    if (volumeId !== undefined && actual.volumeId !== volumeId) throw new WorkspacePrimaryDirectoryError();
+    const matches = workspaceProjectIdentityMatches(expected, actual);
+    if (expected.volumeId !== undefined || actual.volumeId === undefined) {
+      if (matches) return actual;
+    } else {
+      const verifiedLegacyDevice = legacyDev !== undefined && String(expected.dev) === String(legacyDev);
+      if (String(expected.ino) === String(actual.ino) && (matches || verifiedLegacyDevice)
+        && this.managedOnStartupVolume(actual)) return actual;
+      // Preserve the original same-device check without enrolling a volume outside the private layout.
+      if (matches && volumeId === undefined) return expected;
+    }
     throw new WorkspacePrimaryDirectoryError();
   }
   private legacy(value: State): Identity | null {
     return value.legacyProject && this.checked(value.legacyProject, value.legacyProject.dev);
+  }
+  private checkedHome(value: State, project: Identity, legacy: Identity | null): Identity {
+    return this.checked(project, value.legacyDev ?? value.legacyProject?.dev, legacy?.volumeId);
   }
   /** A verified historical device is only a candidate for reading an already-bound Codex thread. */
   legacyDeviceForProject(agentId: string, project: Identity): Identity["dev"] | undefined {
@@ -97,13 +107,16 @@ export class WorkspaceColleagueHomes {
       const legacyHint = !value.legacyProject?.volumeId && currentLegacy?.volumeId && legacyDev !== undefined ? { legacyDev } : {};
       const old = value.homes.find(row => row.agentId === agentId);
       if (old) {
-        const project = this.checked(old.project, currentLegacy?.volumeId ? legacyDev : undefined, currentLegacy?.volumeId);
+        const project = this.checkedHome(value, old.project, currentLegacy);
         const record = { ...old, project };
         if (project.dev !== old.project.dev || project.volumeId !== old.project.volumeId
           || currentLegacy?.dev !== value.legacyProject?.dev || currentLegacy?.volumeId !== value.legacyProject?.volumeId) {
           this.state.update(value.revision, current => {
-            if (currentLegacy) this.checked(currentLegacy);
-            this.checked(project);
+            const verifiedLegacy = this.legacy(current);
+            if (canonical(verifiedLegacy) !== canonical(currentLegacy)
+              || canonical(this.checkedHome(current, old.project, verifiedLegacy)) !== canonical(project)) {
+              throw new WorkspacePrimaryDirectoryError();
+            }
             return { ...current, ...legacyHint, legacyProject: currentLegacy, homes: current.homes.map(row => row.agentId === agentId ? record : row) };
           });
         }
@@ -112,12 +125,17 @@ export class WorkspaceColleagueHomes {
       const root = this.path(agentId), legacyProject = currentLegacy ?? this.capture(this.legacyRoot), parent = join(this.legacyRoot, "colleagues");
       this.checked(legacyProject);
       try { mkdirSync(parent, { mode: 0o700 }); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw new WorkspacePrimaryDirectoryError(); }
-      const namespace = this.capture(parent); this.checked(namespace);
+      const namespace = this.capture(parent); this.checked(namespace, undefined, legacyProject.volumeId);
       // An unregistered existing folder may contain unique user data or an interrupted operation: hold.
       try { mkdirSync(root, { mode: 0o700 }); } catch { throw new WorkspacePrimaryDirectoryError(); }
       const project = this.capture(root), record: Home = { agentId, project, createdAt: new Date().toISOString(), codexActivations: [] };
-      this.checked(legacyProject); this.checked(namespace); this.checked(project);
-      this.state.update(value.revision, current => ({ ...current, ...legacyHint, legacyProject, homes: [...current.homes, record] }));
+      this.state.update(value.revision, current => {
+        if (canonical(this.legacy(current)) !== canonical(currentLegacy)) throw new WorkspacePrimaryDirectoryError();
+        this.checked(legacyProject);
+        this.checked(namespace, undefined, legacyProject.volumeId);
+        this.checked(project, undefined, legacyProject.volumeId);
+        return { ...current, ...legacyHint, legacyProject, homes: [...current.homes, record] };
+      });
       return Object.freeze(structuredClone(record));
     });
   }
@@ -141,7 +159,7 @@ export class WorkspaceColleagueHomes {
     if (row) {
       try {
         const legacy = this.legacy(value);
-        this.checked(row.project, legacy?.volumeId ? value.legacyDev ?? value.legacyProject?.dev : undefined, legacy?.volumeId);
+        this.checkedHome(value, row.project, legacy);
         available = true;
       } catch { /* Metadata reports unavailable; never creates a fallback. */ }
     }
