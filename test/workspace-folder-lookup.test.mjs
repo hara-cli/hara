@@ -42,12 +42,14 @@ test("folder read requests and memory query attribution are independent", () => 
   assert.equal(workspaceFolderReadRequest("請不要讀 /fixture/External/project，另外找維護者。", roots), undefined);
   assert.equal(workspaceFolderReadRequest("Read the SEO notes in /fixture/home/project.", roots), undefined);
   assert.equal(workspaceFolderReadRequest("Read SEO in /fixture/External/project. Actually, only use Workspace memory instead.", roots), undefined);
+  assert.equal(workspaceFolderReadRequest("Read SEO in /fixture/External/project. Instead, use Workspace memory.", roots), undefined);
   assert.equal(workspaceFolderReadRequest("請讀取 /fixture/External/project 裡面的 SEO 資料。改用工作區記憶就好。", roots), undefined);
+  assert.equal(workspaceFolderReadRequest("請讀取 /fixture/External/project 裡面的 SEO 資料。其實，改用工作區記憶就好。", roots), undefined);
   for (const message of [
     "Read SEO in /fixture/External/project. Skip shared memory but search Workspace memory for SEO.",
     "Read SEO in /fixture/External/project and then consult Workspace memory for SEO.",
     "Read SEO in /fixture/External/project. Use Workspace memory instead of private notes.",
-    "Read SEO in /fixture/External/project. Separately use Workspace memory instead.",
+    "Read SEO in /fixture/External/project. Separately, use Workspace memory instead.",
   ]) {
     const request = workspaceFolderReadRequest(message, roots);
     assert.ok(request);

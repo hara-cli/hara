@@ -11,10 +11,10 @@ const OTHER_MEMORY_SOURCE = /\b(?:workspace|hara|shared|private)\s+(?:memory|mem
 const ENGLISH_MEMORY_EXCLUSION = /^\s*(?:(?:please|you|this time)\s+)*(?:skip|ignore|(?:(?:don['’]t|do not)\s+(?:(?:need|have) to\s+)?|no need to\s+)(?:search|read|consult|check|use|refer to|look (?:in|at|through))(?:\s+(?:in|through))?)(?:\s+(?:both|either|the))*\s*$/iu;
 const CHINESE_MEMORY_EXCLUSION = /^\s*(?:請|请|這次|这次|本次)*(?:略過|略过|忽略|(?:別|别|不要|不用|無須|无需|不必)(?:去)?(?:查找|搜尋|搜索|讀取|读取|查看|檢視|检视|使用|參考|参考|查|讀|读))\s*$/u;
 const COORDINATED_MEMORY_SOURCES = /^\s*(?:(?:and|or|nor)(?:\s+the)?\b|或|和|以及|及|與|与)\s*$/iu;
-const REPLACEMENT_BREAK = /[.,;!?，。；！？\r\n]|\b(?:and|but)\s+(?:then\s+)?(?=(?:instead|only|just|use|search|check|consult)\b)/iu;
-const ENGLISH_MEMORY_ACTION = /^(?:(?:actually|please|instead|just|only)\s+)*(?:use|search|read|check|consult|look (?:in|through))(?:\s+(?:only|the))*$/iu;
+const REPLACEMENT_BREAK = /[.;!?。；！？\r\n]|\b(?:and|but)\s+(?:then\s+)?(?=(?:instead|only|just|use|search|check|consult)\b)/iu;
+const ENGLISH_MEMORY_ACTION = /^(?:(?:actually|please|instead|just|only)(?:\s*,\s*|\s+)|no,\s*)*(?:use|search|read|check|consult|look (?:in|through))(?:\s+(?:only|the))*$/iu;
 const INSTEAD_OF_FOLDER = /^instead(?:\s+of\s+(?:reading\s+)?(?:it|(?:that|this|the)\s+(?:folder|directory|path)))?$/iu;
-const CHINESE_MEMORY_SWITCH = /^(?:其實|其实|還是|还是|那就|請|请)*(?:只)?(?:改(?:用|查|看|讀|读)|換成|换成|只用|只查)$/u;
+const CHINESE_MEMORY_SWITCH = /^(?:(?:其實|其实|還是|还是|那就|這次|这次|請|请)\s*[，,]?\s*)*(?:只)?(?:改(?:用|查|看|讀|读)|換成|换成|只用|只查)$/u;
 
 function replacesFolderWithMemory(clause: string): boolean {
   const [source] = clause.matchAll(OTHER_MEMORY_SOURCE);
