@@ -13,6 +13,7 @@ const CHINESE_MEMORY_EXCLUSION = /^\s*(?:請|请|這次|这次|本次)*(?:略過
 const COORDINATED_MEMORY_SOURCES = /^\s*(?:(?:and|or|nor)(?:\s+the)?\b|或|和|以及|及|與|与)\s*$/iu;
 const REPLACEMENT_BREAK = /[.;!?。；！？\r\n]|(?:\b(?:and|but)\s+(?:(?:then|still|also)\s+)?|,\s*(?:then|still|also)\s+)(?=(?:instead|only|just|use|search|check|consult|read|open|inspect)\b)|[，,]\s*(?:再|仍要|還要|还要|並且?|并且?|也)(?=讀|读|查看|檢視|检视|從|从)/iu;
 const QUOTED_TEXT = /"[^"\r\n]*"|(?<![\p{L}\p{N}])'[^'\r\n]*'(?![\p{L}\p{N}])|“[^”\r\n]*”|‘[^’\r\n]*’|「[^」\r\n]*」|『[^』\r\n]*』|\x60[^\x60\r\n]*\x60/gu;
+const EMPHASIS = /(\*{1,3}|_{1,3})(\S(?:[^\r\n]*?\S)?)\1/gu;
 const PREVIOUS_FOLDER = /\b(?:that|this|the|original|same)\s+(?:(?:original|same)\s+)?(?:folder|directory|path)\b|(?:原(?:來|来)?的?|該|该|這個|这个|那個|那个)(?:資料夾|文件夹|目錄|目录|路徑|路径)/iu;
 const FOLDER_AS_SOURCE = /\b(?:from|inside|in|through|within|read|review|open|inspect|scan|check|search)\s*$|(?:從|从|在|讀取|读取|讀|读|查看|檢視|检视|掃描|扫描|打開|打开|開啟|开启)\s*$/iu;
 const PURPOSE_CLAUSE = /\bto\s+(?:verify|check|confirm|see|compare|find|learn|determine|know)\b|\bso\s+(?:that|we|I)\b|以便|用來|用来|為了|为了/iu;
@@ -45,6 +46,13 @@ function continuesFolderRead(clause: string): boolean {
   // purpose or a named export file does not change the source of the read.
   const [afterFolder] = clause.slice(folder.index + folder[0].length).split(PURPOSE_CLAUSE);
   return ![...afterFolder.matchAll(OTHER_MEMORY_SOURCE)].some(source => MEMORY_AS_SOURCE.test(afterFolder.slice(0, source.index)));
+}
+
+function preserveSourceName(quoted: string): string {
+  const name = quoted.slice(1, -1).replace(EMPHASIS, "$2").trim();
+  // An exact source label may be quoted. Other quoted text is literal and
+  // must not contribute new source instructions or clause boundaries.
+  return name.match(OTHER_MEMORY_SOURCE)?.[0] === name || name.match(PREVIOUS_FOLDER)?.[0] === name ? ` ${name} ` : " ";
 }
 
 function outsideFolder(message: string, roots: readonly string[]) {
@@ -105,7 +113,8 @@ export function workspaceFolderReadRequest(message: string, roots: readonly stri
   // An explicit instruction to finish work from the original folder takes
   // precedence over an earlier change of source for some topics.
   let withdrawn = false;
-  for (const [index, clause] of afterPath.replace(QUOTED_TEXT, " ").split(REPLACEMENT_BREAK).entries()) {
+  const unquoted = afterPath.replace(QUOTED_TEXT, preserveSourceName).replace(EMPHASIS, "$2");
+  for (const [index, clause] of unquoted.split(REPLACEMENT_BREAK).entries()) {
     if (FOLDER_WITHDRAWAL.test(clause) || (index > 0 && replacesFolderWithMemory(clause))) withdrawn = true;
     else if (index > 0 && continuesFolderRead(clause)) withdrawn = false;
   }
