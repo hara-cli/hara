@@ -16,6 +16,7 @@ const QUOTED_TEXT = /"[^"\r\n]*"|(?<![\p{L}\p{N}])'[^'\r\n]*'(?![\p{L}\p{N}])|�
 const EMPHASIS = /(\*{1,3}|_{1,3})(\S(?:[^\r\n]*?\S)?)\1/gu;
 const PREVIOUS_FOLDER = /\b(?:that|this|the|original|same)\s+(?:(?:original|same)\s+)?(?:folder|directory|path)\b|(?:原(?:來|来)?的?|該|该|這個|这个|那個|那个)(?:資料夾|文件夹|目錄|目录|路徑|路径)/iu;
 const FOLDER_AS_SOURCE = /\b(?:from|inside|in|through|within|read|review|open|inspect|scan|check|search)\s*$|(?:從|从|在|讀取|读取|讀|读|查看|檢視|检视|掃描|扫描|打開|打开|開啟|开启)\s*$/iu;
+const FRONTED_FOLDER_SOURCE = /(?:^|[，,:：])\s*(?:(?:please\s+|[請请]\s*)?)(?:from|inside|in|through|within|從|从|在)\s*$/iu;
 const READ_AFTER_SOURCE = /^\s*(?:[，,:：]\s*)?(?:(?:please\s+)?(?:read|review|inspect|scan|check|search|open|look)\b|(?:請|请)?(?:讀|读|查看|檢視|检视|掃描|扫描|整理|核對|核对|開啟|开启|打開|打开))/iu;
 const PURPOSE_CLAUSE = /\bto\s+(?:verify|check|confirm|see|compare|find|learn|determine|know)\b|\bso\s+(?:that|we|I)\b|以便|用來|用来|為了|为了/iu;
 const MEMORY_AS_SOURCE = /\b(?:from|in|inside|within|via|through|using|use|search|read|check|consult)\s+(?:the\s+)?$|(?:來源|来源|從|从|在|使用|用|尋找|寻找|搜尋|搜索|讀取|读取|查|讀|读|查看)\s*$/iu;
@@ -49,7 +50,7 @@ function continuesFolderRead(clause: string): boolean {
   // purpose or a named export file does not change the source of the read.
   const [afterFolder] = clause.slice(folder.index + folder[0].length).split(PURPOSE_CLAUSE);
   if (!READ_REQUEST.test(beforeFolder) && !/\b(?:open|still\s+(?:need|want))\b/iu.test(beforeFolder)
-    && !READ_AFTER_SOURCE.test(afterFolder)) return false;
+    && !(FRONTED_FOLDER_SOURCE.test(beforeFolder) && READ_AFTER_SOURCE.test(afterFolder))) return false;
   return !explicitlyUsesMemory(afterFolder);
 }
 
