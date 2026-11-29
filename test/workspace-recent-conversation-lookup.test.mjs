@@ -40,8 +40,8 @@ test("a common word found in the conversation, or a target it never mentioned, s
   for (const message of [first, common, unknown]) assert.equal(taskObjectiveIntent(message), "answer");
   const { factory } = scripted({
     [first]: [reply("已有三个岗位。")],
-    [common]: [call("workspace_memory_search", { query: "任务" }), call("workspace_memory_search", { query: "任务" }), reply("不应到达")],
-    [unknown]: [call("workspace_memory_search", { query: "市场营销" }), call("workspace_memory_search", { query: "市场营销" }), reply("不应到达")],
+    [common]: [call("workspace_context_lookup", { query: "任务" }), call("workspace_context_lookup", { query: "任务" }), reply("不应到达")],
+    [unknown]: [call("workspace_context_lookup", { query: "市场营销" }), call("workspace_context_lookup", { query: "市场营销" }), reply("不应到达")],
   });
   const f = await setup(2, factory);
   try {

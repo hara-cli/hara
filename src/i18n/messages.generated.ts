@@ -356,7 +356,13 @@ export const CORE_MESSAGES: Record<string, Record<string, readonly unknown[]>> =
     "core.question.lookup_missing": [
       [
         "text",
-        "Two lookups did not identify the target. Which colleague or item do you mean? Please provide its name, former name or location."
+        "I checked the information available in this workspace and still can’t identify the colleague, file, or item you mean. Please share a name, former name, or file location so I can continue."
+      ]
+    ],
+    "core.workspace.folder_read_unavailable": [
+      [
+        "text",
+        "I don’t have permission to read that folder. To continue, share the relevant material here or use a colleague who already has read access."
       ]
     ],
     "core.question.lookup_ambiguous": [
@@ -1420,7 +1426,13 @@ export const CORE_MESSAGES: Record<string, Record<string, readonly unknown[]>> =
     "core.question.lookup_missing": [
       [
         "text",
-        "两次查找仍未确认目标。你指的是哪位同事或哪项内容？请补充名字、原名或位置。"
+        "我查过当前工作区可用的资料，还无法确认你指的是哪位同事、哪个文件或哪项内容。请提供名称、曾用名或文件位置，我会继续查找。"
+      ]
+    ],
+    "core.workspace.folder_read_unavailable": [
+      [
+        "text",
+        "我没有这个文件夹的读取权限。要继续读取，需要先获得授权。你也可以在对话中分享相关资料，或改用已有读取权限的同事。"
       ]
     ],
     "core.question.lookup_ambiguous": [
@@ -2164,6 +2176,18 @@ export const CORE_MESSAGES: Record<string, Record<string, readonly unknown[]>> =
         "text",
         "在 Windows 上，請使用 Hara Desktop 安全儲存工作區模型金鑰。"
       ]
+    ],
+    "core.question.lookup_missing": [
+      [
+        "text",
+        "我查過目前工作區可用的資料，還無法確認你指的是哪位同事、哪個檔案或哪項內容。請提供名稱、舊稱或檔案位置，我會繼續查找。"
+      ]
+    ],
+    "core.workspace.folder_read_unavailable": [
+      [
+        "text",
+        "我沒有這個資料夾的讀取權限。要繼續讀取，需要先取得授權。你也可以在對話中分享相關資料，或改用已有讀取權限的同事。"
+      ]
     ]
   }
 };
@@ -2229,6 +2253,7 @@ export const CORE_MESSAGE_PARAMS = {
   "core.name.workspace": [],
   "core.name.orchestrator": [],
   "core.question.lookup_missing": [],
+  "core.workspace.folder_read_unavailable": [],
   "core.question.lookup_ambiguous": [],
   "core.question.tool_problem": [],
   "core.question.budget_warning": [],
