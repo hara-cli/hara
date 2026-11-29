@@ -12,6 +12,7 @@ const ENGLISH_MEMORY_EXCLUSION = /^\s*(?:(?:please|you|this time)\s+)*(?:skip|ig
 const CHINESE_MEMORY_EXCLUSION = /^\s*(?:請|请|這次|这次|本次)*(?:略過|略过|忽略|(?:別|别|不要|不用|無須|无需|不必)(?:去)?(?:查找|搜尋|搜索|讀取|读取|查看|檢視|检视|使用|參考|参考|查|讀|读))\s*$/u;
 const COORDINATED_MEMORY_SOURCES = /^\s*(?:(?:and|or|nor)(?:\s+the)?\b|或|和|以及|及|與|与)\s*$/iu;
 const REPLACEMENT_BREAK = /[.;!?。；！？\r\n]|\b(?:and|but)\s+(?:then\s+)?(?=(?:instead|only|just|use|search|check|consult)\b)/iu;
+const PREVIOUS_FOLDER = /\b(?:that|this|the|original|same)\s+(?:(?:original|same)\s+)?(?:folder|directory|path)\b|(?:原(?:來|来)?的?|該|该|這個|这个|那個|那个)(?:資料夾|文件夹|目錄|目录|路徑|路径)/iu;
 const ENGLISH_MEMORY_ACTION = /^(?:(?:actually|please|instead|just|only)(?:\s*,\s*|\s+)|no,\s*)*(?:use|search|read|check|consult|look (?:in|through))(?:\s+(?:only|the))*$/iu;
 const INSTEAD_OF_FOLDER = /^instead(?:\s+of\s+(?:reading\s+)?(?:it|(?:that|this|the)\s+(?:folder|directory|path)))?$/iu;
 const ALL_REQUESTED_TOPICS = /^for\s+(?:both(?:\s+(?:of\s+)?(?:the\s+|those\s+|these\s+)?(?:topics|items|questions))?|all\s+(?:(?:the|those|these)\s+)?(?:topics|items|questions))(?:\s+(instead))?$/iu;
@@ -28,6 +29,11 @@ function replacesFolderWithMemory(clause: string): boolean {
   if (INSTEAD_OF_FOLDER.test(after)) return true;
   const allTopics = after.match(ALL_REQUESTED_TOPICS);
   return Boolean(allTopics?.[1] || ((!after || allTopics) && /\b(?:instead|just|only)\b/iu.test(before)));
+}
+
+function continuesFolderRead(clause: string): boolean {
+  return PREVIOUS_FOLDER.test(clause) && !EXCLUSION.test(clause)
+    && (READ_REQUEST.test(clause) || /\bstill\s+(?:need|want)\b/iu.test(clause));
 }
 
 function outsideFolder(message: string, roots: readonly string[]) {
@@ -82,11 +88,17 @@ export function workspaceFolderReadRequest(message: string, roots: readonly stri
   const [after, following = "", ...remaining] = afterPath.split(CLAUSE_BREAK);
   const direct = (before.pop() ?? "") + " " + after;
   const linked = CONTENT_LINK.test(following.trimStart()) ? following : "";
-  if (EXCLUSION.test(direct) || EXCLUSION.test(linked) || FOLDER_WITHDRAWAL.test(afterPath)
-    || (!READ_REQUEST.test(direct) && !linked)) return;
+  if (EXCLUSION.test(direct) || EXCLUSION.test(linked) || (!READ_REQUEST.test(direct) && !linked)) return;
   // Keep words such as "separately" when checking for a replacement. They
   // qualify the memory request without taking back the folder request.
-  if (afterPath.split(REPLACEMENT_BREAK).slice(1).some(replacesFolderWithMemory)) return;
+  // An explicit instruction to finish work from the original folder takes
+  // precedence over an earlier change of source for some topics.
+  let withdrawn = false;
+  for (const [index, clause] of afterPath.split(REPLACEMENT_BREAK).entries()) {
+    if (FOLDER_WITHDRAWAL.test(clause) || (index > 0 && replacesFolderWithMemory(clause))) withdrawn = true;
+    else if (index > 0 && continuesFolderRead(clause)) withdrawn = false;
+  }
+  if (withdrawn) return;
   // A separate memory source does not cancel the folder request. It does leave the source
   // of each memory query unclear, even when the words match the folder topics.
   if ([...before, linked ? "" : following, ...remaining].some(clause => {
