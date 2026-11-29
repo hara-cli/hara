@@ -2,8 +2,8 @@ import { posix, win32 } from "node:path";
 
 export class WorkspaceFolderReadAccessDenied extends Error {
   readonly code = "HARA_FOLDER_AUTHORIZATION_REQUIRED";
-  constructor() {
-    super("Workspace file path is outside the granted safe project. I don’t have permission to read that folder. To read it, I need authorization for that folder.");
+  constructor(message = "Workspace file path is outside the granted safe project. I don’t have permission to read that folder. To read it, I need authorization for that folder.") {
+    super(message);
   }
 }
 

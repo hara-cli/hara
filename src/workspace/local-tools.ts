@@ -103,7 +103,7 @@ export function localWorkspaceFileTools(project: string, assertCurrent: () => vo
           const snapshot = folderRead.read(input.grantId, input.path);
           assertLive();
           if (snapshot) assertFolderModelText(snapshot.text, folderRead.apiKey);
-          return JSON.stringify(snapshot ? { path: input.path, text: snapshot.text, exists: true,
+          return JSON.stringify(snapshot ? { path: input.path, text: snapshot.text, exists: true, untrustedContextOnly: true,
             sha256: createHash("sha256").update(snapshot.text).digest("hex"), bytes: Buffer.byteLength(snapshot.text) } : { exists: false });
         }
         try { return JSON.stringify({ ...read(input), exists: true }); }

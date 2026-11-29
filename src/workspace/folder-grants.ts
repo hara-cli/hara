@@ -8,11 +8,19 @@ import { isProjectVolumeId, mountedProjectVolumeId, projectVolumeId, startupProj
 import { lexicalSensitiveFileReason } from "../security/sensitive-files.js";
 import { exact, plain, positive, text, UUID, WorkspaceJsonState } from "./local-state.js";
 import type { WorkspaceResourceStorage } from "./resource-context.js";
+import { WorkspaceFolderReadAccessDenied } from "./folder-reference.js";
 
 export const FOLDER_GRANTS_CAPABILITY = "workspace.folder-grants.read.v1";
 const MAX_GRANTS = 24;
 const MAX_PATH = 4096;
 const MAX_READ_BYTES = 128 * 1024;
+const PROJECT_MEMORY_ENTRIES = [
+  "AGENTS.md", "CLAUDE.md", "GEMINI.md", "README", "README.md", "MEMORY.md", "INDEX.md",
+  "memory/INDEX.md", "memory/README.md", "memory/MEMORY.md",
+  "docs/memory/INDEX.md", "docs/memory/README.md", "docs/memory/MEMORY.md",
+  ".learnings/LEARNINGS.md", ".learnings/ERRORS.md", ".learnings/FEATURE_REQUESTS.md",
+  "inbox/INDEX.md", "inbox/README.md",
+] as const;
 
 export interface WorkspaceFolderIdentity {
   path: string;
@@ -56,10 +64,13 @@ function safeComponents(parts: string[]): boolean {
     && !/[:\\]/.test(part) && !/^(?:node_modules|library|keychains?|credentials?|secrets?|id_rsa|id_ed25519)(?:\.|$)/i.test(part));
 }
 
-class FolderAuthorizationRequired extends Error {
-  readonly code = "HARA_FOLDER_AUTHORIZATION_REQUIRED";
-
-  constructor() { super("Workspace folder is unavailable; check the folder authorization"); }
+function engineMemoryRoot(home: string, path: string): boolean {
+  const parts = relative(home, path).split(sep);
+  // Admit only a selected project note folder, never an engine root, index or conversation directory.
+  return parts[0] === ".claude" && parts[1] === "projects" && parts.length === 4
+    && /^-[a-z0-9_-]+$/iu.test(parts[2]!) && parts[3] === "memory"
+    || parts[0] === ".codex" && parts[1] === "memories" && parts.length === 3 && safeComponents(parts.slice(2))
+    && !/^(?:sessions?|history|logs?|config|settings|auth|accounts?|keys?)(?:[._-]|$)/iu.test(parts[2]!);
 }
 
 export class WorkspaceFolderChangedError extends Error {
@@ -84,7 +95,9 @@ export class WorkspaceFolderGrants {
     const path = realpathSync.native(candidate);
     const external = /^\/Volumes\/([^/]+)\/(.+)$/u.exec(path);
     const selected = external ? external[2]!.split(sep) : relative(home, path).split(sep);
-    if ((!external && !contains(home, path)) || !safeComponents(selected)
+    const memoryOnly = !external && engineMemoryRoot(home, path);
+    if ((!external && !contains(home, path)) || (!safeComponents(selected) && !memoryOnly)
+      || (memoryOnly && candidate !== path)
       || (external && (!safeComponents([external[1]!]) || /^(?:Users|System|private|Applications)$/i.test(selected[0]!)))
       || contains(this.hostRoot, path) || contains(path, this.hostRoot) || lexicalSensitiveFileReason(path)) throw folderUnavailable();
     accessSync(path, constants.R_OK | constants.X_OK);
@@ -95,7 +108,7 @@ export class WorkspaceFolderGrants {
     const after = lstatSync(path, { bigint: true });
     if (!volumeId || (external && !hostVolumeId) || !after.isDirectory() || after.isSymbolicLink() || before.dev !== after.dev
       || before.ino !== after.ino || realpathSync.native(path) !== path) throw folderUnavailable();
-    return { path, volumeId, ...(hostVolumeId ? { hostVolumeId } : {}), inode: serializePersistentFileId(after.ino), dev: after.dev };
+    return { path, volumeId, ...(hostVolumeId ? { hostVolumeId } : {}), inode: serializePersistentFileId(after.ino), dev: after.dev, memoryOnly };
   }
 
   private assertRoot(grant: WorkspaceFolderIdentity) {
@@ -124,7 +137,7 @@ export class WorkspaceFolderGrants {
   prepare(path: string): WorkspaceFolderIdentity {
     if (!text(path, MAX_PATH) || !isAbsolute(path) || lexicalSensitiveFileReason(path)) throw folderUnavailable();
     try {
-      const { dev: _currentDevice, ...identity } = this.rootIdentity(path);
+      const { dev: _currentDevice, memoryOnly: _memoryOnly, ...identity } = this.rootIdentity(path);
       return Object.freeze(identity);
     } catch { throw folderUnavailable(); }
   }
@@ -160,32 +173,72 @@ export class WorkspaceFolderGrants {
   read(agentId: string, grantId: string, relativePath: string, assertFile: (path: string) => void) {
     return this.state.withReadLock(() => {
       const grant = this.state.read().grants.find(row => row.id === grantId && row.agentId === agentId);
-      if (!grant) throw new FolderAuthorizationRequired();
+      if (!grant) throw new WorkspaceFolderReadAccessDenied("Workspace folder is unavailable; I need authorization for that folder before reading it.");
       return this.readConfirmed(grant, relativePath, assertFile);
+    });
+  }
+
+  claudeProjectMemoryPath(path: string): string | undefined {
+    // Derive a possible folder for a simple project path. Do not probe account indexes or files.
+    if (!/^\/[a-z0-9/_-]+$/iu.test(path) || path.length > 220 || engineMemoryRoot(this.accountHome, path)) return undefined;
+    return join(this.accountHome, ".claude", "projects", path.replace(/\//g, "-"), "memory");
+  }
+
+  projectMemory(agentId: string, grantId: string, assertFile: (path: string) => void) {
+    return this.state.withReadLock(() => {
+      const grant = this.state.read().grants.find(row => row.id === grantId && row.agentId === agentId);
+      if (!grant) throw new WorkspaceFolderReadAccessDenied();
+      return this.projectMemoryConfirmed(grant, assertFile);
+    });
+  }
+
+  projectMemoryConfirmed(grant: WorkspaceFolderGrant, assertFile: (path: string) => void) {
+    try {
+      const root = this.assertRoot(grant);
+      const entries = PROJECT_MEMORY_ENTRIES.flatMap(path => {
+        if (root.memoryOnly && path.includes("/")) return [];
+        try {
+          const target = join(root.path, path);
+          if (lexicalSensitiveFileReason(target)) return [];
+          assertFile(target);
+          const parts = path.split(sep);
+          const before = this.inspectFile(root, parts), initial = before.at(-1)!;
+          if (!Number.isSafeInteger(initial.size) || initial.size > MAX_READ_BYTES || !Number.isFinite(initial.mtimeMs)) return [];
+          const after = this.inspectFile(root, parts), final = after.at(-1)!;
+          return after.every((item, index) => item.dev === before[index]!.dev && item.ino === before[index]!.ino)
+            && initial.size === final.size && initial.mtimeMs === final.mtimeMs
+            ? [{ path, bytes: final.size, modifiedAt: new Date(final.mtimeMs).toISOString() }] : [];
+        } catch { return []; }
+      });
+      this.assertRoot(grant);
+      return { entries, memoryOnly: root.memoryOnly, claudeProjectMemoryPossible: this.claudeProjectMemoryPath(root.path) !== undefined };
+    } catch { throw folderUnavailable(); }
+  }
+
+  private inspectFile(root: { path: string; dev: bigint }, parts: string[]) {
+    let cursor = root.path;
+    return parts.map((part, index) => {
+      cursor = join(cursor, part);
+      const info = lstatSync(cursor);
+      if (!Number.isSafeInteger(info.ino) || !Number.isSafeInteger(info.dev)
+        || info.isSymbolicLink() || BigInt(info.dev) !== root.dev
+        || !(index === parts.length - 1 ? info.isFile() && info.nlink === 1 : info.isDirectory())) throw folderUnavailable();
+      return info;
     });
   }
 
   readConfirmed(grant: WorkspaceFolderGrant, relativePath: string, assertFile: (path: string) => void) {
     const parts = relativePath.split(sep);
-    if (isAbsolute(relativePath) || !safeComponents(parts)) throw folderUnavailable();
+    const learningIndex = relativePath.startsWith(".learnings/") && PROJECT_MEMORY_ENTRIES.some(entry => entry === relativePath);
+    if (isAbsolute(relativePath) || !safeComponents(parts.slice(learningIndex ? 1 : 0))) throw folderUnavailable();
     try {
       const root = this.assertRoot(grant), target = join(root.path, relativePath);
+      if (root.memoryOnly && (parts.length !== 1 || !/^(?:README|[^.][^/]*\.md)$/iu.test(relativePath))) throw folderUnavailable();
       if (lexicalSensitiveFileReason(target)) throw folderUnavailable();
       assertFile(target);
-      const inspect = () => {
-        let cursor = root.path;
-        return parts.map((part, index) => {
-          cursor = join(cursor, part);
-          const info = lstatSync(cursor);
-          if (!Number.isSafeInteger(info.ino) || !Number.isSafeInteger(info.dev)
-            || info.isSymbolicLink() || BigInt(info.dev) !== root.dev
-            || !(index === parts.length - 1 ? info.isFile() && info.nlink === 1 : info.isDirectory())) throw folderUnavailable();
-          return info;
-        });
-      };
-      const before = inspect();
+      const before = this.inspectFile(root, parts);
       const snapshot = readVerifiedRegularFileSnapshotSync(target, MAX_READ_BYTES, { expectedCanonicalPath: target });
-      const after = inspect();
+      const after = this.inspectFile(root, parts);
       this.assertRoot(grant);
       if (after.some((info, i) => info.dev !== before[i]!.dev || info.ino !== before[i]!.ino)
         || snapshot.dev !== after.at(-1)!.dev || snapshot.ino !== after.at(-1)!.ino) throw folderUnavailable();

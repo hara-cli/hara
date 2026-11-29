@@ -3778,7 +3778,10 @@ async function runAgentInner(
         }
         // append any not-yet-seen subdirectory AGENTS.md/CLAUDE.md this call touched (monorepo-local conventions)
         // + the repeat-guard's anti-spinning note when this exact call keeps failing (repeat-guard.ts)
-        results[idx] = { id: p.tu.id, name: p.tu.name, content: res + subdirHint(p.tu.input, ctx.cwd) + noteCall(p.tu.name, p.tu.input, res), ...(structuredToolError ? { isError: true } : {}) };
+        const grantedFolderTool = opts.workspaceRun && (p.tu.name === "workspace_folder_request"
+          || p.tu.name === "workspace_read" && p.tu.input && typeof p.tu.input === "object" && Object.hasOwn(p.tu.input, "grantId"));
+        const hint = grantedFolderTool ? "" : subdirHint(p.tu.input, ctx.cwd);
+        results[idx] = { id: p.tu.id, name: p.tu.name, content: res + hint + noteCall(p.tu.name, p.tu.input, res), ...(structuredToolError ? { isError: true } : {}) };
         // The tool may have completed a side effect and then triggered/observed cancellation. Preserve its
         // actual result in the closing tool round, but do not run any post hook or later tool afterward.
         if (expireRunBudgetIfNeeded(life) || runSignal.aborted) return;
