@@ -11,6 +11,7 @@ export function isSafeRuntimeTargetLabel(value: unknown): value is string {
 export function runtimeToolTargetLabel(name: string, input: unknown): string | undefined {
   if (!["read_file", "write_file", "edit_file", "ls", "workspace_read", "workspace_write", "workspace_verify"].includes(name) || !input || typeof input !== "object" || Array.isArray(input)) return undefined;
   try {
+  if (name === "workspace_read" && Object.hasOwn(input, "grantId")) return undefined;
   const descriptor = Object.getOwnPropertyDescriptor(input, "path");
   const path = descriptor && "value" in descriptor ? descriptor.value : undefined;
   if (typeof path !== "string" || path.length > 4096 || PRIVATE.test(path) || redactSensitiveText(path).redactions.length) return undefined;

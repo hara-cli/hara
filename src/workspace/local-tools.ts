@@ -9,6 +9,7 @@ import { atomicWriteText, bindAtomicWritePath, bindHaraPrivateStateWritePath } f
 import { readVerifiedRegularFileSnapshotSync } from "../fs-read.js";
 import type { Tool } from "../tools/registry.js";
 import { exact, plain, text } from "./local-state.js";
+import { assertFolderModelText, containsFolderCredentialValue, folderModelLabel, FolderCredentialBlocked, isFolderCredentialFile } from "./folder-model-safety.js";
 
 /** Transport IDs are easy for a model to miscopy. Repeat the actual host-owned ID inside a successful
  * structured result; this is a citation hint, NOT evidence authority. The engine ledger still checks it. */
@@ -25,6 +26,7 @@ export function withWorkspaceToolReceipts(tools: Tool[]): Tool[] {
 interface FolderRead {
   references(): { id: string; path: string }[];
   read(id: string, path: string): ReturnType<typeof readVerifiedRegularFileSnapshotSync> | null;
+  apiKey?: string;
 }
 
 /** Host-scoped project tools. A kept folder grant is accepted by workspace_read only. */
@@ -79,7 +81,7 @@ export function localWorkspaceFileTools(project: string, assertCurrent: () => vo
     if (!snapshot) throw new Error("Workspace file does not exist");
     return { path: input.path as string, text: snapshot.text, sha256: createHash("sha256").update(snapshot.text).digest("hex"), bytes: Buffer.byteLength(snapshot.text) };
   };
-  const grants = folderRead?.references() ?? [];
+  const grants = folderRead?.references().map(({ id, path }) => ({ id, label: folderModelLabel(path, folderRead.apiKey) })) ?? [];
   const readSchema = folderRead ? { ...schema, properties: { ...schema.properties, grantId: { type: "string" } } } : schema;
   const tools: Tool[] = [
     { name: "workspace_read", description: "Read one safe relative file from the admitted working folder. Use root=legacy only for the fixed related Workspace folder."
@@ -90,8 +92,10 @@ export function localWorkspaceFileTools(project: string, assertCurrent: () => vo
           assertLive();
           if (!folderRead || !exact(input, ["grantId", "path"]) || !text(input.grantId, 36) || !text(input.path, 512))
             throw new Error("Invalid Workspace folder read input");
+          if (isFolderCredentialFile(input.path) || containsFolderCredentialValue(input.path, folderRead.apiKey)) throw new FolderCredentialBlocked();
           const snapshot = folderRead.read(input.grantId, input.path);
           assertLive();
+          if (snapshot) assertFolderModelText(snapshot.text, folderRead.apiKey);
           return JSON.stringify(snapshot ? { path: input.path, text: snapshot.text, exists: true,
             sha256: createHash("sha256").update(snapshot.text).digest("hex"), bytes: Buffer.byteLength(snapshot.text) } : { exists: false });
         }

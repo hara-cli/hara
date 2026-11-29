@@ -1774,7 +1774,7 @@ export class LocalWorkspaceHost {
     job.value.history = liveHistory; // governor owns this mutable transcript; persistence returns a redacted copy
     this.changed(job.workspaceId, job.agentId);
   }
-  private jobTools(job: LocalJob, agent: WorkspaceAgentView, folderAccessNotice?: (query: string) => string | undefined): Tool[] {
+  private jobTools(job: LocalJob, agent: WorkspaceAgentView, folderAccessNotice?: (query: string) => string | undefined, apiKey?: string): Tool[] {
     const assertCurrent = () => { assertWorkspaceRunAdmission(job.permit, job.options!, job.binding.agent.runtimeId); };
     let agentCreateAttempts = 0;
     const bundles = job.context.features.enabledSkills();
@@ -1790,6 +1790,7 @@ export class LocalWorkspaceHost {
       signal: job.signal, assertCurrent: () => { assertCurrent(); if (!this.extensionClients.has(job.clientId)) throw new Error("Extension confirmation client unavailable"); } });
     const store = job.binding.agent.runtimeId === "pi" && agent.kind === "colleague" ? job.context.folderGrants : undefined;
     const folderRead = store ? {
+      apiKey,
       references: () => store.references(agent.agentId),
       read: (id: string, path: string) => store.read(agent.agentId, id, path, file => {
         assertCurrent(); assertAgentBoundaryFileAccess(file, "read");
@@ -2277,7 +2278,7 @@ export class LocalWorkspaceHost {
       const audit = new WorkspaceContextAudit(context.storage, binding.runId, agentId);
       const configuration = context.resources.agents.resolveTask(binding.agent);
       const tools = (commandExecution ? localWorkspaceFileTools(binding.project.root, () => { assertWorkspaceRunAdmission(owned.permit, owned.options!, binding.agent.runtimeId); },
-        { legacyProject: context.project, ownHome: context.homes.path(agentId), beginWrite: () => beginWorkspaceHostWrite(context.project), onWrite: () => invalidateWorkspaceNativeEvidenceForHostWrite(context.project) }) : this.jobTools(owned, agent, folderAccessNotice))
+        { legacyProject: context.project, ownHome: context.homes.path(agentId), beginWrite: () => beginWorkspaceHostWrite(context.project), onWrite: () => invalidateWorkspaceNativeEvidenceForHostWrite(context.project) }) : this.jobTools(owned, agent, folderAccessNotice, connection.apiKey))
         .filter(tool => (!commandExecution || isWorkspaceScopedFileTool(tool))
         && legacyPolicyAllowsTool(configuration.toolPolicy, tool.name, tool.kind));
       const agentBoundary = commandExecution ? createAgentBoundaryExecutionGate({ binding, authority: this.authorityForContext(context),

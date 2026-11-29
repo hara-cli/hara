@@ -31,7 +31,7 @@ export function describeWorkspaceToolFailure(tool: Tool | undefined, target: str
   try { if (error instanceof Error) code = Object.getOwnPropertyDescriptor(error, "code")?.value; }
   catch { /* Uninspectable errors stay unclassified. */ }
   let cause: WorkspaceToolFailure["cause"] = "unclassified";
-  if (code === "EACCES" || code === "EPERM" || code === "HARA_FOLDER_AUTHORIZATION_REQUIRED") cause = "permission";
+  if (code === "EACCES" || code === "EPERM" || code === "HARA_FOLDER_AUTHORIZATION_REQUIRED" || code === "HARA_FOLDER_CREDENTIAL_BLOCKED") cause = "permission";
   else if (code === "ETIMEDOUT" || code === "ECONNRESET" || code === "EAGAIN" || code === "EAI_AGAIN") cause = "transient";
   else if (code === "ENOENT" || code === "ENOTDIR" || code === "HARA_INVALID_UTF8"
     || code === "HARA_NOT_REGULAR_FILE" || code === "HARA_FILE_TOO_LARGE") cause = "permanent";
