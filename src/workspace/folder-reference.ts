@@ -103,6 +103,11 @@ function outsideFolder(message: string, roots: readonly string[]) {
   if (!inScope) return reference;
 }
 
+/** Provenance only: return the one unambiguous path in the actual user message. */
+export function workspaceFolderPathMentioned(message: string): string | undefined {
+  return outsideFolder(message, [])?.path;
+}
+
 /** Lexical only. This check neither accesses the path nor grants access. */
 export function workspaceFolderOutsideRoots(message: string, roots: readonly string[]): boolean {
   return Boolean(outsideFolder(message, roots));

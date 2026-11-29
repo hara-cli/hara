@@ -60,6 +60,7 @@ import { WorkspaceRequestJournal, type WorkspaceRequestOrigin } from "./request-
 import { openLocalWorkspaceDevRoot } from "./local-dev-root.js";
 import { localWorkspaceFileTools, withWorkspaceToolReceipts } from "./local-tools.js";
 import { WorkspaceFolderGrants } from "./folder-grants.js";
+import { WorkspaceFolderAccess, type FolderAccessDecision } from "./folder-access.js";
 import { createWorkspaceSyntheticProvider, SYNTHETIC_CONNECTION } from "./synthetic-provider.js";
 import { canonical, exact, messageBody, plain, positive, text, UUID } from "./local-state.js";
 import type { WorkspaceAgentPersonaInput, WorkspaceAgentView } from "./agents.js";
@@ -187,6 +188,8 @@ interface LocalJob {
   interaction?: WorkspaceUserInteraction;
   startContext?: ReturnType<typeof prepareWorkspaceStartContext>;
   channelId?: string;
+  folderAccess?: WorkspaceFolderAccess;
+  folderUserMessage?: { id: string; text: string };
 }
 export type LocalWorkspaceProviderFactory = (connection: ScopedConnection, binding: ScopedRunConnection,
   context: { agent: WorkspaceAgentView; objective: string; colleagues: () => WorkspaceAgentView[] }) => Provider;
@@ -207,6 +210,7 @@ export class LocalWorkspaceHost {
   private readonly pending = new Map<string, PendingApproval>();
   private readonly extensionProposals = new Map<string, { clientId: string; workspaceId: string; generation: string; epoch: number; revision: number; expiresAt: number; change: ExtensionChange; catalogLock: string }>();
   private readonly extensionClients = new Set<string>();
+  private readonly folderAccessClients = new Set<string>();
   private readonly previewClients = new Set<string>();
   private readonly ownerReviewClients = new Set<string>();
   private readonly mcpOwnerReview: WorkspaceMcpOwnerReview;
@@ -741,6 +745,17 @@ export class LocalWorkspaceHost {
     if (!selection || selection.workspaceId !== workspaceId || !this.context(workspaceId).resources.agents.get(agentId)) throw new Error("Agent selection belongs to another Workspace view");
     this.clients.set(clientId, { workspaceId, agentId, epoch: selection.epoch + 1 }); this.dismissApprovals(clientId);
   }
+  setFolderAccessCapability(clientId: string, enabled: boolean) {
+    for (const job of this.jobs.values()) if (job.clientId === clientId) job.folderAccess?.dismiss();
+    if (enabled) this.folderAccessClients.add(clientId);
+    else this.folderAccessClients.delete(clientId);
+  }
+  respondFolderAccess(clientId: string, workspaceId: string, agentId: string, runId: string, id: string, decision: FolderAccessDecision, path?: string) {
+    const job = this.jobs.get(runId);
+    if (!job?.folderAccess || job.clientId !== clientId || job.workspaceId !== workspaceId || job.agentId !== agentId)
+      throw new Error("Workspace folder request belongs to another view");
+    return job.folderAccess.respond(id, decision, path);
+  }
   setAssistantPreviewCapability(clientId: string, supported: boolean): void { if (supported) this.previewClients.add(clientId); else this.previewClients.delete(clientId); }
   setExtensionClientCapability(clientId: string, supported: boolean): void {
     if (supported) this.extensionClients.add(clientId); else { this.extensionClients.delete(clientId); this.dismissApprovals(clientId); }
@@ -748,7 +763,7 @@ export class LocalWorkspaceHost {
   setExtensionOwnerReviewCapability(clientId: string, supported: boolean): void {
     if (supported) this.ownerReviewClients.add(clientId); else { this.ownerReviewClients.delete(clientId); this.mcpOwnerReview.dismiss(clientId); }
   }
-  disconnect(clientId: string): void { this.previewClients.delete(clientId); this.ownerReviewClients.delete(clientId); this.extensionClients.delete(clientId); this.dismissApprovals(clientId); this.clients.delete(clientId); if (this.updateLease?.clientId === clientId) this.updateLease = null; }
+  disconnect(clientId: string): void { this.setFolderAccessCapability(clientId, false); this.previewClients.delete(clientId); this.ownerReviewClients.delete(clientId); this.extensionClients.delete(clientId); this.dismissApprovals(clientId); this.clients.delete(clientId); if (this.updateLease?.clientId === clientId) this.updateLease = null; }
   private localChannels(workspaceId: string) {
     const context = this.context(workspaceId);
     let rooms = this.channels.get(workspaceId);
@@ -843,6 +858,7 @@ export class LocalWorkspaceHost {
     this.mcpOwnerReview.dismiss(clientId);
     for (const [id, proposal] of this.extensionProposals) if (proposal.clientId === clientId) this.extensionProposals.delete(id);
     for (const pending of [...this.pending.values()]) if (pending.clientId === clientId) pending.finish({ approved: false, state: "aborted" });
+    for (const job of this.jobs.values()) if (job.clientId === clientId) job.folderAccess?.dismiss();
     for (const context of this.contexts.values()) context.runtimes.dismiss(clientId);
   }
   async proposeRuntime(clientId: string, workspaceId: string, runtimeId: unknown) {
@@ -916,15 +932,21 @@ export class LocalWorkspaceHost {
     const context = this.context(workspaceId), store = context.folderGrants, agent = context.resources.agents.get(agentId);
     if (!store || this.closing || this.updateLease || this.clients.get(clientId)?.workspaceId !== workspaceId
       || !agent || agent.kind !== "colleague" || agent.agentEpoch !== agentEpoch) throw new Error("Workspace folder settings view unavailable");
-    if (!change) return store.list(agentId);
-    if (change.kind === "register" && (agent.state !== "active" || agent.runtime.id !== "pi")) {
-      throw new Error("Workspace folder grants require an active Pi colleague");
+    const access = [...this.jobs.values()].find(job => !job.closed && job.workspaceId === workspaceId && job.agentId === agentId
+      && !job.channelId && job.folderAccess)?.folderAccess;
+    if (change?.kind === "register") {
+      if (agent.state !== "active" || agent.runtime.id !== "pi") throw new Error("Workspace folder grants require an active Pi colleague");
+      store.register(agentId, change.path, change.expectedRevision);
+    } else if (change?.kind === "remove") {
+      if (access?.taskGrant(change.grantId)) {
+        if (store.list(agentId).revision !== change.expectedRevision) throw new Error("Workspace folder grants changed; refresh the list");
+        access.removeTaskGrant(change.grantId);
+      } else store.remove(agentId, change.grantId, change.expectedRevision);
     }
-    const result = change.kind === "register"
-      ? store.register(agentId, change.path, change.expectedRevision)
-      : store.remove(agentId, change.grantId, change.expectedRevision);
-    this.changed(workspaceId, agentId);
-    return result;
+    if (change) this.changed(workspaceId, agentId);
+    const kept = store.list(agentId);
+    return { revision: kept.revision, grants: [...kept.grants.map(grant => ({ ...grant, lifetime: "kept" as const })),
+      ...(access?.taskGrants().map(grant => ({ ...store.view(grant), lifetime: "task" as const })) ?? [])] };
   }
   private extensionAgent(workspaceId: string, agentId: string, agentEpoch: number) {
     const agent = this.context(workspaceId).resources.agents.get(agentId);
@@ -1478,6 +1500,8 @@ export class LocalWorkspaceHost {
         permissionTier: value.task?.workspaceAgentBinding?.permissionTier ?? "controlled",
         completion: value.task?.checkpoint?.completion ?? null, blockReason: value.task?.checkpoint?.blockReason ?? null,
         pendingQuestion: this.pendingUserQuestion(context, value), recoveryQuestion: this.recoveryQuestion(context, value),
+        ...(clientId && this.folderAccessClients.has(clientId) && live?.clientId === clientId
+          ? { folderAccessRequest: live.folderAccess?.card() ?? null } : {}),
         // Unified interaction view (permission + sync/async ask). pendingQuestion stays the legacy sync shape.
         pendingInteractions: this.pendingInteractions(context, value, [...this.pending.values()].filter(pending => pending.card.workspaceId === workspaceId
           && pending.card.agentId === selected && !pending.card.channelId && pending.clientId === clientId).map(pending => pending.card)),
@@ -1789,16 +1813,39 @@ export class LocalWorkspaceHost {
       runId: job.binding.runId, deadline: Date.parse(job.value.attempt!.startedAt) + job.binding.budget.timeoutMs,
       signal: job.signal, assertCurrent: () => { assertCurrent(); if (!this.extensionClients.has(job.clientId)) throw new Error("Extension confirmation client unavailable"); } });
     const store = job.binding.agent.runtimeId === "pi" && agent.kind === "colleague" ? job.context.folderGrants : undefined;
+    const access = store && !job.channelId && this.folderAccessClients.has(job.clientId) ? new WorkspaceFolderAccess({
+      store, agentId: agent.agentId, signal: job.signal, userMessage: job.folderUserMessage,
+      assertController: () => {
+        assertCurrent();
+        const selection = this.clients.get(job.clientId);
+        if (this.closing || this.updateLease || this.options.interactiveApprovals === false || this.jobs.get(job.id) !== job || job.closed
+          || !this.folderAccessClients.has(job.clientId) || selection?.workspaceId !== job.workspaceId || selection.agentId !== job.agentId
+          || selection.epoch !== job.selectionEpoch || selection.channelId || job.signal.aborted)
+          throw new Error("Workspace folder request view changed");
+      },
+      changed: () => this.changed(job.workspaceId, job.agentId),
+    }) : undefined;
+    job.folderAccess = access;
     const folderRead = store ? {
       references: () => store.references(agent.agentId),
-      read: (id: string, path: string) => store.read(agent.agentId, id, path, file => {
-        assertCurrent(); assertAgentBoundaryFileAccess(file, "read");
-      }),
+      read: (id: string, path: string) => {
+        const fence = (file: string) => { assertCurrent(); assertAgentBoundaryFileAccess(file, "read"); };
+        const grant = access?.taskGrant(id);
+        return grant ? store.readConfirmed(grant, path, fence) : store.read(agent.agentId, id, path, fence);
+      },
     } : undefined;
     const tools = [...(job.extensionAttempt?.tools ?? []), ...localWorkspaceFileTools(job.binding.project.root, assertCurrent, { legacyProject: job.context.project,
       ownHome: job.context.homes.path(agent.agentId), beginWrite: () => beginWorkspaceHostWrite(job.context.project), onWrite: () => invalidateWorkspaceNativeEvidenceForHostWrite(job.context.project) }, folderRead), job.receipts!.tool(), job.startContext!.tool(assertCurrent),
-      workspaceMemorySearchTool((query, limit, scope) => job.context.resources.memory.search(query, job.context.project, limit, scope), assertCurrent, folderAccessNotice),
+      workspaceMemorySearchTool((query, limit, scope) => job.context.resources.memory.search(query, job.context.project, limit, scope), assertCurrent, access ? undefined : folderAccessNotice),
       workspaceSkillTool(bundles, (id, version) => { assertCurrent(); if (!isWorkspaceOperationSkill(id, version)) job.context.features.assertSkill(id, version); })];
+    if (access) tools.push({ name: "workspace_folder_request", kind: "read",
+      description: "Ask the user before reading a specifically needed external folder. Pass only its absolute folder path. Wait for a real decision; use workspace_read with the returned grantId and a relative file path. If declined, use existing material and tell the user.",
+      input_schema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+      async run(input) {
+        if (!plain(input) || !exact(input, ["path"]) || !text(input.path, 4096)) throw new Error("Invalid Workspace folder request");
+        return JSON.stringify(await access.ask(input.path));
+      },
+    });
     tools.push({ name: "workspace_memory_write", description: "Remember bounded facts for this colleague only. Shared notes require workspace_memory_promote and a human card.", kind: "edit",
       input_schema: { type: "object", properties: { content: { type: "string" } }, required: ["content"] }, async run(input, ctx) {
         if (!plain(input) || !exact(input, ["content"]) || !messageBody(input.content, 8000)) throw new Error("Invalid private memory note");
@@ -2210,7 +2257,7 @@ export class LocalWorkspaceHost {
       // any later dependency failure uses the original C4 pre-issuance settlement, never another owner.
       const directRequest = (origin.source === "ui" && origin.channel === "rpc") || (origin.source === "cli" && origin.channel === "cli");
       const folderRequest = directRequest && agent.kind === "colleague" && binding.agent.runtimeId === "pi" && !parent && !channel
-        ? workspaceFolderReadRequest(message, [binding.project.root, context.project]) : undefined;
+        ? workspaceFolderReadRequest(message, [binding.project.root, context.project, ...(context.folderGrants?.references(agentId).map(row => row.path) ?? [])]) : undefined;
       const folderNotice = folderRequest ? coreText("core.workspace.folder_read_unavailable", replyCopyLanguage(message)) : undefined;
       const matchesMemoryQuery = folderRequest?.matchesMemoryQuery;
       const folderAccessNotice = matchesMemoryQuery ? (query: string) => matchesMemoryQuery(query) ? folderNotice : undefined : undefined;
@@ -2253,6 +2300,10 @@ export class LocalWorkspaceHost {
       const observedProject = needsLegacyProject ? captureWorkspaceProjectIdentity(binding.project.root) : binding.project;
       const legacyProjectDev = needsLegacyProject && observedProject.volumeId ? context.homes.legacyDeviceForProject(agentId, observedProject) : undefined;
       owned.messageTiming = messageTiming; owned.requestId = requestId; owned.selectionEpoch = this.clients.get(clientId)?.epoch;
+      if (!parent && !channel && !scheduledConnection && origin.channel === "rpc"
+        && (origin.source === "ui" || origin.source === "legacy_rpc" || origin.source === "cli")) {
+        owned.folderUserMessage = { id: requestId, text: message };
+      }
       try {
         const identity: MessageTimingIdentity = { workspaceId, resourceGeneration: context.storage.run(() => currentWorkspaceResourceBinding()!.generation),
           agentId, sessionId: store.sessionId, runId: binding.runId, attemptId: lease.attemptId, historyStart: modelHistoryStart };
@@ -2371,7 +2422,9 @@ export class LocalWorkspaceHost {
             content: new WorkspaceColleagueInstructions(context.homes, agentId).prompt(binding.agent.runtimeId) }] : []),
           { id: "workspace-turn", stability: "turn", source: "task", content: [
             owned.startContext.turnPrompt, instructionsReference, sharedTurn,
-            ...(folderNotice ? [`The request identifies a folder outside your admitted read roots. Explain the access limit in your reply, even if no tools are needed: ${folderNotice} Do not ask the user to identify the folder or claim to have read it. Continue any independent work that the available evidence supports.`] : []),
+            ...(folderNotice ? [owned.folderAccess
+              ? "The user named a folder outside the admitted read roots. Use workspace_folder_request if you need its contents. Read only after the Host returns a grant. If declined or unavailable, explain the limit and continue independent work."
+              : `The request identifies a folder outside your admitted read roots. Explain the access limit in your reply, even if no tools are needed: ${folderNotice} Do not ask the user to identify the folder or claim to have read it. Continue any independent work that the available evidence supports.`] : []),
             ...(preloadedCreationSkill ? [`Complete code-shipped help already loaded for this request: ${preloadedCreationSkill.id}@${preloadedCreationSkill.version}, cards/create-colleague.md.\n${management.preloadedNotice}\n${preloadedCreationSkill.files["cards/create-colleague.md"]}`] : []),
           ].filter(Boolean).join("\n\n") }],
         continuationSession: false, // Workspace recovery has its own bounded, fresh-observation wake brief.
@@ -2464,6 +2517,7 @@ export class LocalWorkspaceHost {
         job.runtimeStages?.finish(state, state === "error" ? runtimeStageErrorKind(job.outcome?.status === "error" ? job.outcome.error : job.error) : undefined);
         this.saveRuntimeStages(job, true);
       } catch { /* A diagnostic failure never rewrites the task outcome. */ }
+      job.folderAccess?.close();
       job.closed = true; for (const pending of [...this.pending.values()]) if (pending.job === job) pending.finish({ approved: false, state: "aborted" });
       if (this.jobs.get(job.id) === job) this.jobs.delete(job.id);
       this.changed(job.workspaceId, job.agentId);

@@ -1,0 +1,168 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { WebSocket } from "ws";
+import { startLocalWorkspaceServe } from "../dist/serve/local-workspace.js";
+import { MemoryCredentialVault } from "../dist/workspace/credential-vault.js";
+
+const mac = { skip: process.platform !== "darwin" };
+const cap = "workspace.folder-access.read.v1";
+const usage = { input: 14, output: 4 };
+const tool = (name, input) => ({ text: "", stop: "tool_use", usage, toolUses: [{ id: randomUUID(), name, input }] });
+const done = { text: "Used only material that was available.", stop: "end", usage, toolUses: [] };
+async function until(callback) {
+  for (let i = 0; i < 120; i++) {
+    const value = await callback();
+    if (value) return value;
+    await new Promise(resolve => setTimeout(resolve, 30));
+  }
+  throw new Error("Folder access fixture did not settle");
+}
+
+async function fixture(t) {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), "hara-folder-access-")));
+  const create = (name, contents) => {
+    const path = join(home, name);
+    mkdirSync(path, { mode: 0o700 });
+    writeFileSync(join(path, "notes.txt"), contents);
+    return path;
+  };
+  const root = join(home, "state");
+  mkdirSync(root, { mode: 0o700 });
+  const first = create("first", "Private synthetic first file");
+  const second = create("second", "Private synthetic second file");
+  const observed = [];
+  const handle = await startLocalWorkspaceServe({ host: "127.0.0.1", port: 0 }, { root, mode: "workspace", version: "fixture",
+    hostHome: root, discoveryHome: home, legacySourceHome: root, credentialVault: new MemoryCredentialVault(),
+    providerFactory(_connection, binding) {
+      return { id: "openai", model: binding.model, async turn(args) {
+        observed.push(args);
+        if (observed.length === 1) return tool("workspace_folder_request", { path: first });
+        const frame = args.history.findLast(row => row.role === "tool");
+        const response = frame?.results?.find(row => row.name === "workspace_folder_request");
+        if (observed.length === 2 && response) {
+          const result = JSON.parse(response.content);
+          if (result.state === "granted") return tool("workspace_read", { grantId: result.grantId, path: "notes.txt" });
+        }
+        return done;
+      } };
+    } });
+  const sockets = [];
+  t.after(async () => { for (const socket of sockets) socket.terminate(); await handle.close(); rmSync(home, { recursive: true, force: true }); });
+  async function connect() {
+    const socket = new WebSocket(`ws://127.0.0.1:${handle.port}`);
+    sockets.push(socket);
+    await once(socket, "open");
+    let counter = 0;
+    return (method, params = {}) => new Promise((resolve, reject) => {
+      const id = ++counter;
+      const received = raw => {
+        const value = JSON.parse(raw);
+        if (value.id !== id) return;
+        clearTimeout(timer); socket.off("message", received);
+        value.error ? reject(new Error(value.error.message)) : resolve(value.result);
+      };
+      const timer = setTimeout(() => { socket.off("message", received); reject(new Error("Fixture RPC timed out")); }, 7000);
+      socket.on("message", received);
+      socket.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+    });
+  }
+  const rpc = await connect();
+  const init = await rpc("initialize", { token: handle.token, clientCapabilities: [cap] });
+  assert(init.capabilities.includes(cap));
+  const workspace = await rpc("workspace.create", { label: "Local", expectedRevision: init.workspace.revision });
+  const scope = { workspaceId: workspace.workspaceId, expectedGeneration: workspace.resourceGeneration };
+  const select = async (client, agentId) => {
+    await client("workspace.select", { workspaceId: scope.workspaceId, expectedRevision: (await client("workspace.list")).revision });
+    await client("workspace.agent.select", { ...scope, agentId });
+  };
+  await select(rpc, workspace.selectedAgentId);
+  await rpc("workspace.agents.createBatch", { ...scope, expectedCatalogRevision: workspace.agentRevision, runId: randomUUID(),
+    rows: [{ draftKey: "reader", username: "reader", instructions: "Synthetic tests", profile: { displayName: "Reader" },
+      runtimeId: "pi", permissionTier: "controlled" }] });
+  const get = (client = rpc, id = null) => client("workspace.snapshot", { workspaceId: scope.workspaceId, agentId: id });
+  const agent = (await get()).agents.find(row => row.kind === "colleague");
+  const view = { ...scope, agentId: agent.agentId };
+  await rpc("workspace.connection.add", { ...scope, expectedRevision: 0, input: {
+    label: "Synthetic", provider: "openai", baseURL: "http://127.0.0.1:9/v1", apiKey: "fixture-only", defaultModel: "synthetic",
+  } });
+  await select(rpc, agent.agentId);
+  const messageId = randomUUID();
+  const run = await rpc("workspace.session.send", { ...view, requestId: messageId, source: "ui", message: `Read the folder "${first}".` });
+  const card = () => get(rpc, agent.agentId).then(row => row.conversation.folderAccessRequest);
+  const respond = (id, decision, extra = {}, client = rpc) => client("workspace.folder-access.respond", {
+    ...view, runId: run.runId, requestId: id, decision, ...extra,
+  });
+  const list = () => rpc("workspace.folder-grants.list", { ...view, agentEpoch: agent.agentEpoch });
+  const settle = () => until(async () => (await get(rpc, agent.agentId)).conversation.state !== "running");
+  return { rpc, handle, connect, select, get, agent, view, run, card, first, second, home, messageId, observed, respond, list, settle };
+}
+
+test("only the originating view can approve; a new folder requires fresh review and task grants disappear", mac, async t => {
+  const a = await fixture(t);
+  const card = await until(a.card);
+  assert.deepEqual(card.source, { kind: "user_message", messageId: a.messageId });
+  assert.equal(card.path, a.first);
+  assert.deepEqual(card.choices, ["allow_task", "allow_kept", "change_folder", "decline"]);
+  assert.equal(a.observed.length, 1);
+  await assert.rejects(a.rpc("workspace.session.send", { ...a.view, requestId: randomUUID(), message: "可以" }), /still running/);
+  await assert.rejects(a.respond(card.id, "allow_task", { path: a.second }), /unsupported/);
+  const foreign = await a.connect();
+  await foreign("initialize", { token: a.handle.token, clientCapabilities: [cap] });
+  await a.select(foreign, a.agent.agentId);
+  assert.equal((await a.get(foreign, a.agent.agentId)).conversation.folderAccessRequest, undefined);
+  await assert.rejects(a.respond(card.id, "allow_kept", {}, foreign), /another view/);
+  assert.deepEqual((await a.list()).grants, []);
+  assert.deepEqual(await a.respond(card.id, "change_folder", { path: a.second }), { state: "review" });
+  const replacement = await until(a.card);
+  assert.notEqual(replacement.id, card.id);
+  assert.equal(replacement.source.kind, "folder_picker");
+  assert.equal(replacement.path, a.second);
+  assert.deepEqual((await a.list()).grants, []);
+  await assert.rejects(a.respond(card.id, "allow_task"), /changed/);
+  assert.deepEqual(await a.respond(replacement.id, "allow_task"), { state: "granted" });
+  await a.settle();
+  assert(a.observed.some(row => JSON.stringify(row.history).includes("Private synthetic second file")));
+  assert(a.observed.every(row => !JSON.stringify(row.history).includes("Private synthetic first file")));
+  assert.deepEqual((await a.list()).grants, []);
+  await assert.rejects(a.respond(replacement.id, "allow_kept"), /another view|changed/);
+});
+
+test("a replaced folder issues a new review and a checked remembered grant survives the attempt", mac, async t => {
+  const a = await fixture(t);
+  const card = await until(a.card);
+  renameSync(a.first, join(a.home, "old"));
+  mkdirSync(a.first, { mode: 0o700 });
+  writeFileSync(join(a.first, "notes.txt"), "Verified synthetic replacement");
+  assert.deepEqual(await a.respond(card.id, "allow_kept"), { state: "review" });
+  assert.deepEqual((await a.list()).grants, []);
+  const updated = await until(a.card);
+  assert.notEqual(updated.id, card.id);
+  await assert.rejects(a.respond(card.id, "allow_kept"), /changed/);
+  await a.respond(updated.id, "allow_kept");
+  await a.settle();
+  assert(a.observed.some(row => JSON.stringify(row.history).includes("Verified synthetic replacement")));
+  const [grant] = (await a.list()).grants;
+  assert.equal(grant.source, "request");
+  assert.equal(grant.lifetime, "kept");
+  assert.equal(grant.access, "read");
+});
+
+test("decline continues with available material and cancellation cannot be followed by approval", mac, async t => {
+  for (const decision of ["decline", "cancel"]) {
+    await t.test(decision, async sub => {
+      const a = await fixture(sub);
+      const card = await until(a.card);
+      if (decision === "decline") await a.respond(card.id, "decline");
+      else await a.rpc("workspace.session.cancel", { ...a.view, runId: a.run.runId });
+      await a.settle();
+      await assert.rejects(a.respond(card.id, "allow_kept"), /another view|changed/);
+      assert.deepEqual((await a.list()).grants, []);
+      assert(a.observed.every(row => !JSON.stringify(row.history).includes("Private synthetic first file")));
+    });
+  }
+});

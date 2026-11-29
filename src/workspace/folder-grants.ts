@@ -14,32 +14,36 @@ const MAX_GRANTS = 24;
 const MAX_PATH = 4096;
 const MAX_READ_BYTES = 128 * 1024;
 
-interface FolderGrant {
-  id: string;
-  agentId: string;
+export interface WorkspaceFolderIdentity {
   path: string;
   volumeId: string;
   hostVolumeId?: string;
   inode: PersistentFileId;
-  createdAt: string;
 }
-interface GrantState { revision: number; grants: FolderGrant[] }
+export interface WorkspaceFolderGrant extends WorkspaceFolderIdentity {
+  id: string;
+  agentId: string;
+  createdAt: string;
+  source?: "request";
+}
+interface GrantState { revision: number; grants: WorkspaceFolderGrant[] }
 
 function parseGrants(value: unknown): GrantState {
   if (!plain(value) || !exact(value, ["revision", "grants"]) || !positive(value.revision)
     || !Array.isArray(value.grants) || value.grants.length > MAX_GRANTS) throw new Error("Invalid Workspace folder grants");
   const ids = new Set<string>();
   for (const row of value.grants) {
-    if (!plain(row) || !exact(row, ["id", "agentId", "path", "volumeId", "inode", "createdAt", ...(Object.hasOwn(row, "hostVolumeId") ? ["hostVolumeId"] : [])])
+    if (!plain(row) || !exact(row, ["id", "agentId", "path", "volumeId", "inode", "createdAt", ...(Object.hasOwn(row, "hostVolumeId") ? ["hostVolumeId"] : []), ...(Object.hasOwn(row, "source") ? ["source"] : [])])
       || !text(row.id) || !UUID.test(row.id) || ids.has(row.id) || !text(row.agentId)
       || !text(row.path, MAX_PATH) || !isAbsolute(row.path) || !isProjectVolumeId(row.volumeId)
       || (Object.hasOwn(row, "hostVolumeId") && !isProjectVolumeId(row.hostVolumeId))
+      || (Object.hasOwn(row, "source") && row.source !== "request")
       || !isPersistentFileId(row.inode) || !text(row.createdAt, 40) || !Number.isFinite(Date.parse(row.createdAt))) {
       throw new Error("Invalid Workspace folder grant");
     }
     ids.add(row.id);
   }
-  return { revision: value.revision, grants: value.grants as FolderGrant[] };
+  return { revision: value.revision, grants: value.grants as WorkspaceFolderGrant[] };
 }
 
 function contains(root: string, candidate: string): boolean {
@@ -56,6 +60,10 @@ class FolderAuthorizationRequired extends Error {
   readonly code = "HARA_FOLDER_AUTHORIZATION_REQUIRED";
 
   constructor() { super("Workspace folder is unavailable; check the folder authorization"); }
+}
+
+export class WorkspaceFolderChangedError extends Error {
+  constructor() { super("Workspace folder changed; review the new selection"); }
 }
 
 function folderUnavailable(): Error {
@@ -90,7 +98,7 @@ export class WorkspaceFolderGrants {
     return { path, volumeId, ...(hostVolumeId ? { hostVolumeId } : {}), inode: serializePersistentFileId(after.ino), dev: after.dev };
   }
 
-  private assertRoot(grant: FolderGrant) {
+  private assertRoot(grant: WorkspaceFolderIdentity) {
     const current = this.rootIdentity(grant.path);
     if (current.path !== grant.path || current.volumeId !== grant.volumeId || current.hostVolumeId !== grant.hostVolumeId || current.inode !== grant.inode) throw folderUnavailable();
     return current;
@@ -98,11 +106,13 @@ export class WorkspaceFolderGrants {
 
   list(agentId: string) {
     const state = this.state.read();
-    return { revision: state.revision, grants: state.grants.filter(grant => grant.agentId === agentId).map(grant => {
-      let status: "ready" | "unavailable" = "ready";
-      try { this.assertRoot(grant); } catch { status = "unavailable"; }
-      return { id: grant.id, path: grant.path, createdAt: grant.createdAt, source: "manual" as const, access: "read" as const, status };
-    }) };
+    return { revision: state.revision, grants: state.grants.filter(grant => grant.agentId === agentId).map(grant => this.view(grant)) };
+  }
+
+  view(grant: WorkspaceFolderGrant) {
+    let status: "ready" | "unavailable" = "ready";
+    try { this.assertRoot(grant); } catch { status = "unavailable"; }
+    return { id: grant.id, path: grant.path, createdAt: grant.createdAt, source: grant.source ?? "manual" as const, access: "read" as const, status };
   }
 
   references(agentId: string) {
@@ -111,18 +121,31 @@ export class WorkspaceFolderGrants {
     catch { return []; }
   }
 
-  register(agentId: string, path: string, expectedRevision: number) {
-    if (!isAbsolute(path) || lexicalSensitiveFileReason(path)) throw folderUnavailable();
-    let identity: ReturnType<WorkspaceFolderGrants["rootIdentity"]>;
-    try { identity = this.rootIdentity(path); } catch { throw folderUnavailable(); }
+  prepare(path: string): WorkspaceFolderIdentity {
+    if (!text(path, MAX_PATH) || !isAbsolute(path) || lexicalSensitiveFileReason(path)) throw folderUnavailable();
+    try {
+      const { dev: _currentDevice, ...identity } = this.rootIdentity(path);
+      return Object.freeze(identity);
+    } catch { throw folderUnavailable(); }
+  }
+
+  confirm(agentId: string, identity: WorkspaceFolderIdentity, source?: "request"): WorkspaceFolderGrant {
+    try { this.assertRoot(identity); } catch { throw new WorkspaceFolderChangedError(); }
+    return Object.freeze({ id: randomUUID(), agentId, ...identity, createdAt: new Date().toISOString(), ...(source ? { source } : {}) });
+  }
+
+  remember(grant: WorkspaceFolderGrant, expectedRevision = this.state.read().revision): void {
     this.state.update(expectedRevision, state => {
-      const { dev: _currentDevice, ...persistentIdentity } = identity;
-      const grant = { id: randomUUID(), agentId, ...persistentIdentity, createdAt: new Date().toISOString() };
-      try { this.assertRoot(grant); } catch { throw folderUnavailable(); }
-      if (state.grants.some(row => row.agentId === agentId && contains(row.path, path))) throw new Error("Workspace folder is already covered");
+      try { this.assertRoot(grant); } catch { throw new WorkspaceFolderChangedError(); }
+      if (state.grants.some(row => row.agentId === grant.agentId && contains(row.path, grant.path))) throw new Error("Workspace folder is already covered");
       if (state.grants.length >= MAX_GRANTS) throw new Error("Workspace folder grant limit reached");
       return { ...state, grants: [...state.grants, grant] };
     });
+  }
+
+  register(agentId: string, path: string, expectedRevision: number) {
+    const identity = this.prepare(path);
+    this.remember(this.confirm(agentId, identity), expectedRevision);
     return this.list(agentId);
   }
 
@@ -135,41 +158,45 @@ export class WorkspaceFolderGrants {
   }
 
   read(agentId: string, grantId: string, relativePath: string, assertFile: (path: string) => void) {
-    const parts = relativePath.split(sep);
-    if (isAbsolute(relativePath) || !safeComponents(parts)) throw folderUnavailable();
     return this.state.withReadLock(() => {
       const grant = this.state.read().grants.find(row => row.id === grantId && row.agentId === agentId);
       if (!grant) throw new FolderAuthorizationRequired();
-      try {
-        const root = this.assertRoot(grant), target = join(root.path, relativePath);
-        if (lexicalSensitiveFileReason(target)) throw folderUnavailable();
-        assertFile(target);
-        const inspect = () => {
-          let cursor = root.path;
-          return parts.map((part, index) => {
-            cursor = join(cursor, part);
-            const info = lstatSync(cursor);
-            if (!Number.isSafeInteger(info.ino) || !Number.isSafeInteger(info.dev)
-              || info.isSymbolicLink() || BigInt(info.dev) !== root.dev
-              || !(index === parts.length - 1 ? info.isFile() && info.nlink === 1 : info.isDirectory())) throw folderUnavailable();
-            return info;
-          });
-        };
-        const before = inspect();
-        const snapshot = readVerifiedRegularFileSnapshotSync(target, MAX_READ_BYTES, { expectedCanonicalPath: target });
-        const after = inspect();
-        this.assertRoot(grant);
-        if (after.some((info, i) => info.dev !== before[i]!.dev || info.ino !== before[i]!.ino)
-          || snapshot.dev !== after.at(-1)!.dev || snapshot.ino !== after.at(-1)!.ino) throw folderUnavailable();
-        assertFile(target);
-        return snapshot;
-      } catch (error) {
-        // Never expose a host path or raw system error to the model, even after a partial open.
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-          try { this.assertRoot(grant); return null; } catch { /* Revoked/replaced roots are not missing files. */ }
-        }
-        throw folderUnavailable();
-      }
+      return this.readConfirmed(grant, relativePath, assertFile);
     });
+  }
+
+  readConfirmed(grant: WorkspaceFolderGrant, relativePath: string, assertFile: (path: string) => void) {
+    const parts = relativePath.split(sep);
+    if (isAbsolute(relativePath) || !safeComponents(parts)) throw folderUnavailable();
+    try {
+      const root = this.assertRoot(grant), target = join(root.path, relativePath);
+      if (lexicalSensitiveFileReason(target)) throw folderUnavailable();
+      assertFile(target);
+      const inspect = () => {
+        let cursor = root.path;
+        return parts.map((part, index) => {
+          cursor = join(cursor, part);
+          const info = lstatSync(cursor);
+          if (!Number.isSafeInteger(info.ino) || !Number.isSafeInteger(info.dev)
+            || info.isSymbolicLink() || BigInt(info.dev) !== root.dev
+            || !(index === parts.length - 1 ? info.isFile() && info.nlink === 1 : info.isDirectory())) throw folderUnavailable();
+          return info;
+        });
+      };
+      const before = inspect();
+      const snapshot = readVerifiedRegularFileSnapshotSync(target, MAX_READ_BYTES, { expectedCanonicalPath: target });
+      const after = inspect();
+      this.assertRoot(grant);
+      if (after.some((info, i) => info.dev !== before[i]!.dev || info.ino !== before[i]!.ino)
+        || snapshot.dev !== after.at(-1)!.dev || snapshot.ino !== after.at(-1)!.ino) throw folderUnavailable();
+      assertFile(target);
+      return snapshot;
+    } catch (error) {
+      // Never expose a host path or raw system error to the model, even after a partial open.
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        try { this.assertRoot(grant); return null; } catch { /* Revoked/replaced roots are not missing files. */ }
+      }
+      throw folderUnavailable();
+    }
   }
 }
