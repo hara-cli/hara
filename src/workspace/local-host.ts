@@ -52,7 +52,7 @@ import { WorkspaceConnectionStoreV2, type ScopedConnection, type ScopedRunConnec
 import { closedWorkspaceHistory, WorkspaceConversationStore, type WorkspaceConversation, type WorkspaceUsage } from "./conversations.js";
 import { WorkspaceSessionLease } from "./session-lease.js";
 import { compactWorkspaceRoster, prepareWorkspaceManagementContext } from "./management-context.js";
-import { DEFAULT_WORKSPACE_RUN_BUDGET, INTERACTIVE_WORKSPACE_RUN_BUDGET, captureWorkspaceProjectIdentity, freezeWorkspaceRunBinding, workspaceAgentBindingHash, type WorkspaceRunBinding } from "./run-binding.js";
+import { DEFAULT_WORKSPACE_RUN_BUDGET, INTERACTIVE_WORKSPACE_RUN_BUDGET, captureWorkspaceProjectIdentity, freezeWorkspaceRunBinding, workspaceAgentBindingHash, workspaceProjectIdentityMatches, type WorkspaceRunBinding } from "./run-binding.js";
 import { createWorkspaceRunPermit, bindWorkspaceRunOptions, assertWorkspaceRunAdmission, assertWorkspaceRunContextCurrent, closeWorkspaceRunPermit, workspaceRunDrainProof, type WorkspaceRunPermit } from "./execution.js";
 import { WorkspaceBudgetAdmissionError, WorkspaceTreeBudget } from "./tree-budget.js";
 import { WorkspaceRequestJournal, type WorkspaceRequestOrigin } from "./request-journal.js";
@@ -351,7 +351,7 @@ export class LocalWorkspaceHost {
           const current = context.resources.agents.get(agentId), currentHome = context.homes.view(agentId);
           if (!current || current.state !== "active" || current.agentEpoch !== agent.agentEpoch || current.configRevision !== agent.configRevision
             || !main && (!currentHome.created || !currentHome.available)
-            || canonical(captureWorkspaceProjectIdentity(main ? context.project : currentHome.path)) !== canonical(identity)) {
+            || !workspaceProjectIdentityMatches(identity, captureWorkspaceProjectIdentity(main ? context.project : currentHome.path))) {
             throw new AgentBoundaryContractError("STALE_REVISION", "authority.resource");
           }
         });
@@ -2169,6 +2169,9 @@ export class LocalWorkspaceHost {
       job = { id: binding.runId, workspaceId, agentId, clientId, context, store, value, lease, controller, ...(channel ? { channelId: channel.id } : {}),
         signal: parent ? AbortSignal.any([controller.signal, parent.signal, ...(parentSignal ? [parentSignal] : [])]) : controller.signal, binding, promise: Promise.resolve(), closed: false };
       const owned = job, tree = new WorkspaceTreeBudget(context.storage, binding.lineage.rootRunId ?? binding.runId, binding.budget, binding.lineage.depth === 1);
+      const needsLegacyProject = !binding.project.volumeId || binding.agent.runtimeId === "codex";
+      const observedProject = needsLegacyProject ? captureWorkspaceProjectIdentity(binding.project.root) : binding.project;
+      const legacyProjectDev = needsLegacyProject && observedProject.volumeId ? context.homes.legacyDeviceForProject(agentId, observedProject) : undefined;
       owned.messageTiming = messageTiming; owned.requestId = requestId; owned.selectionEpoch = this.clients.get(clientId)?.epoch;
       try {
         const identity: MessageTimingIdentity = { workspaceId, resourceGeneration: context.storage.run(() => currentWorkspaceResourceBinding()!.generation),
@@ -2203,7 +2206,10 @@ export class LocalWorkspaceHost {
           resources: () => (tool.kind === "edit" ? ["read", "write"] as const : ["read"] as const).map(access => ({ resourceId: `project_${agentId}`, access })) })) }) : undefined;
       owned.commandControl = commandExecution?.control;
       owned.permit = createWorkspaceRunPermit({ binding, ...(agentBoundary ? { agentBoundary } : {}), catalog: this.catalog, resources: context.resources, storage: context.storage, connections: context.connections,
-        completionRecovery, lease, provider, cwd: binding.project.root, managedProjectRoot: context.project, signal: owned.signal, toolNames: ["task_intake", "task_checkpoint", "todo_write", "ask_user", ...tools.map(tool => tool.name)], usage: value.runUsage,
+        completionRecovery, lease, provider, cwd: binding.project.root, managedProjectRoot: context.project,
+        legacyManagedProject: legacyProjectDev !== undefined && observedProject.volumeId
+          ? { volumeId: observedProject.volumeId, dev: legacyProjectDev } : undefined,
+        signal: owned.signal, toolNames: ["task_intake", "task_checkpoint", "todo_write", "ask_user", ...tools.map(tool => tool.name)], usage: value.runUsage,
         modelHistory: { history: value.history, start: modelHistoryStart, retain: result => owned.receipts!.retain(result), recentConversation: recent.length > 0,
           usedTokens: () => { const usage = tree.read().usage; return usage.inputTokens + usage.outputTokens; } },
         observeContext: observation => { owned.lease.assertCurrent(); audit.append(observation); },

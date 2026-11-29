@@ -5,7 +5,7 @@ import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { workspaceResourceScopeKey } from "../dist/workspace/resource-context.js";
-import { captureWorkspaceProjectIdentity, serializeWorkspaceFileId, freezeWorkspaceRunBinding, isWorkspaceRunBinding, workspaceAgentBindingHash, workspaceFileIdMatches } from "../dist/workspace/run-binding.js";
+import { captureWorkspaceProjectIdentity, serializeWorkspaceFileId, freezeWorkspaceRunBinding, isWorkspaceRunBinding, workspaceAgentBindingHash, workspaceFileIdMatches, workspaceProjectIdentityMatches } from "../dist/workspace/run-binding.js";
 
 function binding(project = { root: resolve("."), dev: 1, ino: 2 }) {
   const scope = { schemaVersion: 1, workspaceId: `ws_${randomUUID()}`, authority: { kind: "local", localAuthorityId: randomUUID() } };
@@ -54,6 +54,19 @@ test("directory authority distinguishes adjacent native IDs even when Number wou
   assert.equal(workspaceFileIdMatches(Number(first), first), false, "already rounded numbers cannot regain authority");
   assert.equal(workspaceFileIdMatches(123, 123n), true, "old exact numeric bindings remain usable");
   assert.equal(workspaceFileIdMatches(123, 124n), false);
+});
+
+test("persistent project authority follows the same UUID across dev changes and rejects substitutes", () => {
+  const old = { root: resolve("."), dev: 16777231, ino: "9007199254740993", volumeId: "apfs:ab2717b1-4174-4f83-857b-bec74b293a05" };
+  const now = { ...old, dev: 16777229 };
+  assert.equal(workspaceProjectIdentityMatches(old, now), true);
+  assert.deepEqual(freezeWorkspaceRunBinding(binding(old)).project, old);
+  assert.equal(workspaceProjectIdentityMatches(old, { ...now, ino: "9007199254740992" }), false);
+  assert.equal(workspaceProjectIdentityMatches(old, { ...now, root: resolve("elsewhere") }), false);
+  assert.equal(workspaceProjectIdentityMatches(old, { ...old, volumeId: undefined }), false);
+  assert.equal(workspaceProjectIdentityMatches(old, { ...old, volumeId: "apfs:be696dc3-d55b-434d-9595-03531e5f6545" }), false);
+  assert.equal(workspaceProjectIdentityMatches({ root: old.root, dev: old.dev, ino: old.ino }, now), false);
+  assert.equal(isWorkspaceRunBinding(binding({ ...old, volumeId: "not-a-volume-id" })), false);
 });
 
 test("native directory capture freezes exact IDs and still rejects replacement and aliases", t => {

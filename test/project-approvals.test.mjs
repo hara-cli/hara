@@ -16,6 +16,7 @@ import {
   projectApprovalScope,
 } from "../dist/security/project-approvals.js";
 import { runAgent } from "../dist/agent/loop.js";
+import { fixtureVolume, simulateStartupVolume } from "./helpers/project-volume-fixture.mjs";
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "hara-project-approval-"));
@@ -105,6 +106,30 @@ test("project approvals persist privately and never store commands or tool input
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("remembered approval survives dev renumbering only with the original volume UUID", { skip: typeof process.getuid !== "function" }, t => {
+  const { root, project, home } = fixture();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  simulateStartupVolume(t, root);
+  const { key, legacyKey } = projectApprovalScope("bash", {}, project);
+  assert.notEqual(key, legacyKey);
+  projectApprovalPolicy(project, home).remember(key);
+  const path = join(home, ".hara", "project-approvals.json");
+  const state = JSON.parse(readFileSync(path, "utf8"));
+  const pinned = state.projects[0];
+  assert.equal(pinned.volumeId, fixtureVolume);
+  function store(project) { writeFileSync(path, JSON.stringify({ ...state, projects: [project] })); }
+  store({ ...pinned, dev: pinned.dev + 1 });
+  assert.equal(projectApprovalPolicy(project, home).has(key, legacyKey), true);
+  store({ ...pinned, volumeId: "apfs:7ffa928d-1ac5-4cc7-be23-2c1b4acba982" });
+  assert.equal(projectApprovalPolicy(project, home).has(key, legacyKey), false);
+  const { volumeId, ...unversioned } = pinned;
+  unversioned.grants = [{ ...pinned.grants[0], key: legacyKey }];
+  store(unversioned);
+  assert.equal(projectApprovalPolicy(project, home).has(key, legacyKey), true);
+  store({ ...unversioned, dev: unversioned.dev + 1 });
+  assert.equal(projectApprovalPolicy(project, home).has(key, legacyKey), false);
 });
 
 test("a replaced project directory cannot inherit the previous inode's grants", () => {

@@ -1,10 +1,18 @@
 import { createHash } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute } from "node:path";
+import { isProjectVolumeId, projectVolumeId } from "../security/project-volume.js";
 import { isWorkspaceAgentTaskBinding, type WorkspaceAgentTaskBinding } from "./agent-binding.js";
 import { isScopedRunConnection, type ScopedRunConnection } from "./scoped-connections.js";
 import { parseWorkspaceResourceScope, workspaceResourceScopeKey, type WorkspaceResourceScope } from "./resource-context.js";
 import { canonical, deepFreeze, exact, plain, positive, text, UUID } from "./local-state.js";
+
+export interface WorkspaceProjectIdentity {
+  root: string;
+  dev: string | number;
+  ino: string | number;
+  volumeId?: string;
+}
 
 export interface WorkspaceRunBinding {
   schemaVersion: 1;
@@ -13,7 +21,7 @@ export interface WorkspaceRunBinding {
   agentBindingHash: string;
   connection: Readonly<ScopedRunConnection>;
   runtimeContract: "hara-governed-pi-v1" | "hara-governed-runtime-v1";
-  project: { root: string; dev: string | number; ino: string | number };
+  project: WorkspaceProjectIdentity;
   sessionId: string;
   runId: string;
   lineage: { rootRunId: string | null; parentRunId: string | null; depth: number };
@@ -55,12 +63,37 @@ export function serializeWorkspaceFileId(native: bigint): string | number {
   }
   return native <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(native) : String(native);
 }
-export function captureWorkspaceProjectIdentity(root: string): WorkspaceRunBinding["project"] {
+export function isWorkspaceProjectIdentity(value: unknown): value is WorkspaceProjectIdentity {
+  return plain(value) && text(value.root, 4096) && isAbsolute(value.root)
+    && fileId(value.dev) && fileId(value.ino)
+    && (exact(value, ["root", "dev", "ino"])
+      || exact(value, ["root", "dev", "ino", "volumeId"]) && isProjectVolumeId(value.volumeId));
+}
+
+export function captureWorkspaceProjectIdentity(root: string): WorkspaceProjectIdentity {
   const info = lstatSync(root, { bigint: true });
   if (!isAbsolute(root) || !info.isDirectory() || info.isSymbolicLink() || realpathSync.native(root) !== root) {
     throw new Error("Workspace project grant identity changed");
   }
-  return { root, dev: serializeWorkspaceFileId(info.dev), ino: serializeWorkspaceFileId(info.ino) };
+  const volumeId = projectVolumeId(info.dev);
+  if (volumeId) {
+    const after = lstatSync(root, { bigint: true });
+    if (!after.isDirectory() || after.dev !== info.dev || after.ino !== info.ino || realpathSync.native(root) !== root) {
+      throw new Error("Workspace project grant identity changed");
+    }
+  }
+  return { root, dev: serializeWorkspaceFileId(info.dev), ino: serializeWorkspaceFileId(info.ino), ...(volumeId ? { volumeId } : {}) };
+}
+
+/** Compare an authority pin to a fresh observation. A pinned UUID can never fall back to st_dev. */
+export function workspaceProjectIdentityMatches(expected: WorkspaceProjectIdentity, actual: WorkspaceProjectIdentity): boolean {
+  return expected.root === actual.root && String(expected.ino) === String(actual.ino)
+    && (expected.volumeId === undefined ? String(expected.dev) === String(actual.dev) : expected.volumeId === actual.volumeId);
+}
+
+export function workspaceProjectIdentityCurrent(expected: WorkspaceProjectIdentity): boolean {
+  try { return workspaceProjectIdentityMatches(expected, captureWorkspaceProjectIdentity(expected.root)); }
+  catch { return false; }
 }
 function parse(value: unknown): WorkspaceRunBinding {
   const fail = (): never => { throw new Error("invalid or unsupported Workspace RunBinding; execution refused"); };
@@ -73,8 +106,7 @@ function parse(value: unknown): WorkspaceRunBinding {
     || !(value.lineage.depth === 0 ? value.lineage.rootRunId === null && value.lineage.parentRunId === null
       : value.lineage.depth === 1 && safeId(value.lineage.rootRunId) && safeId(value.lineage.parentRunId)
         && value.lineage.rootRunId !== value.runId && value.lineage.parentRunId !== value.runId)
-    || !plain(value.project) || !exact(value.project, ["root", "dev", "ino"]) || !text(value.project.root, 4096) || !isAbsolute(value.project.root)
-    || ![value.project.dev, value.project.ino].every(fileId)
+    || !isWorkspaceProjectIdentity(value.project)
     || typeof value.createdAt !== "string" || !Number.isFinite(Date.parse(value.createdAt))
     || !plain(value.host) || !exact(value.host, ["hostId", "hostEpoch", "grantId", "grantRevision", "actorId", "policyRevision"])
     || !text(value.host.hostId) || !text(value.host.grantId) || !text(value.host.actorId)

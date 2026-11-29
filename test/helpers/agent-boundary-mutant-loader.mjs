@@ -3,7 +3,7 @@ import { register } from "node:module";
 const mutation = process.env.HARA_BOUNDARY_TEST_MUTATION;
 const substitutions = {
   deny: ["agent-boundary-execution.js", "|| facts.boundary.tools.deny.some(ref => ref.toolId === reference.toolId && ref.connectorId === reference.connectorId)", ""],
-  inode: ["agent-boundary-execution.js", "|| canonical(captureWorkspaceProjectIdentity(root.root)) !== canonical(root)", ""],
+  inode: ["agent-boundary-execution.js", "|| !workspaceProjectIdentityCurrent(root)", ""],
   scoped: ["agent-boundary-execution.js", "!isWorkspaceScopedFileTool(item.tool) || ", ""],
   drainOwner: ["agent-command-control.js", "assertWorkspaceRunDrainOwner(proof, live.permit);", ""],
   unknown: ["agent-command-state.js", 'old.effect === "unknown" && row.effect !== "unknown"', "false"],

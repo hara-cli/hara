@@ -29,7 +29,7 @@ export interface AgentBoundaryResource {
   resourceId: string; agentId: string; revision: number; binding: WorkspaceResourceBinding;
   access: readonly ("read" | "write" | "execute")[]; assertCurrent(): void;
   /** Optional physical root from the SAME trusted registry entry; absence cannot grant file IO. */
-  project?: Readonly<{ root: string; dev: string | number; ino: string | number }>;
+  project?: Readonly<WorkspaceRunBinding["project"]>;
 }
 export interface AgentBoundaryTool {
   toolId: string; connectorId: string | null; catalogRevision: number; assertCurrent(): void;

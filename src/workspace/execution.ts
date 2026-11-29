@@ -25,7 +25,7 @@ import type { WorkspaceSessionLease } from "./session-lease.js";
 import { canonical, deepFreeze } from "./local-state.js";
 import { AgentBoundaryContractError } from "./agent-boundaries-contract.js";
 import { workspaceStateHome, type WorkspaceResourceStorage } from "./resource-context.js";
-import { freezeWorkspaceRunBinding, workspaceFileIdMatches, workspaceRunBindingsEqual, workspaceRunMatchesTask, type WorkspaceRunBinding } from "./run-binding.js";
+import { freezeWorkspaceRunBinding, workspaceProjectIdentityCurrent, workspaceRunBindingsEqual, workspaceRunMatchesTask, type WorkspaceProjectIdentity, type WorkspaceRunBinding } from "./run-binding.js";
 import type { WorkspaceUsage, WorkspaceConversation } from "./conversations.js";
 import { workspaceTaskHistory, workspaceTaskProjection, workspaceWakeData, type WorkspaceContextStats } from "./model-context.js";
 import { historyChars } from "../agent/context-budget.js";
@@ -55,6 +55,7 @@ interface PermitState {
   cwd: string;
   managedProject: boolean;
   managedLegacyRoot?: string;
+  legacyManagedProject?: { volumeId: string; dev: WorkspaceProjectIdentity["dev"] };
   hasLegacyToolPolicy: boolean;
   nativeConversationSafe: boolean;
   stateHome: string;
@@ -146,6 +147,8 @@ export function createWorkspaceRunPermit(input: {
   cwd: string;
   /** Only the Host that created this private project namespace may supply this proof. Never RPC input. */
   managedProjectRoot?: string;
+  /** Host-only compatibility hint from the verified private colleague-home ledger. */
+  legacyManagedProject?: { volumeId: string; dev: WorkspaceProjectIdentity["dev"] };
   signal: AbortSignal;
   toolNames: readonly string[];
   usage: WorkspaceUsage;
@@ -178,6 +181,9 @@ export function createWorkspaceRunPermit(input: {
   if (legacyIdentity && (!legacyIdentity.isDirectory() || legacyIdentity.isSymbolicLink() || realpathSync.native(legacyRoot) !== legacyRoot))
     throw new Error("Invalid managed Workspace project identity");
   if (input.managedProjectRoot !== undefined && !managedProject) throw new Error("Invalid managed Workspace project proof");
+  const legacyManagedProject = managedProject && input.legacyManagedProject ? Object.freeze({ ...input.legacyManagedProject }) : undefined;
+  const project = !binding.project.volumeId && legacyManagedProject && String(binding.project.dev) === String(legacyManagedProject.dev)
+    ? { ...binding.project, volumeId: legacyManagedProject.volumeId } : binding.project;
   if (cwd !== binding.project.root || canonical(input.resources.scope) !== canonical(binding.scope) || canonical(input.storage.scope) !== canonical(binding.scope)
     || input.lease.sessionId !== binding.sessionId || input.provider.model !== binding.connection.model
     || new Set(input.toolNames).size !== input.toolNames.length || input.toolNames.some(name => !/^[a-z][a-z0-9_]{0,63}$/.test(name))) {
@@ -198,9 +204,7 @@ export function createWorkspaceRunPermit(input: {
       if (!currentLegacy.isDirectory() || currentLegacy.isSymbolicLink() || realpathSync.native(legacyRoot) !== legacyRoot
         || currentLegacy.dev !== legacyIdentity.dev || currentLegacy.ino !== legacyIdentity.ino) throw new Error("Workspace legacy project identity changed");
     }
-    const project = lstatSync(cwd, { bigint: true });
-    if (!project.isDirectory() || project.isSymbolicLink() || realpathSync.native(cwd) !== cwd
-      || !workspaceFileIdMatches(binding.project.dev, project.dev) || !workspaceFileIdMatches(binding.project.ino, project.ino)) throw new Error("Workspace project grant identity changed");
+    if (!workspaceProjectIdentityCurrent(project)) throw new Error("Workspace project grant identity changed");
     input.storage.run(() => {});
     // Use one freshly verified catalog snapshot so host epoch and grant come from the same revision.
     const catalog = input.catalog.read(), row = catalog.workspaces.find(row => row.scope.workspaceId === binding.scope.workspaceId && row.active);
@@ -299,7 +303,7 @@ export function createWorkspaceRunPermit(input: {
       }
     },
   };
-  state = { completionEvidence: createWorkspaceCompletionEvidence(input.storage, binding, input.completionRecovery), nativeConversationSafe: true, compactionSource: input.compactionSource, onNativeRisks: input.onNativeRisks, storage: input.storage, assertLive, provider, cwd, managedProject, ...(managedProject ? { managedLegacyRoot: legacyRoot } : {}), hasLegacyToolPolicy: Boolean(input.resources.agents.resolveTask(binding.agent).toolPolicy), stateHome, signal: input.signal, tools: new Set(input.toolNames), usage: { ...input.usage },
+  state = { completionEvidence: createWorkspaceCompletionEvidence(input.storage, binding, input.completionRecovery), nativeConversationSafe: true, compactionSource: input.compactionSource, onNativeRisks: input.onNativeRisks, storage: input.storage, assertLive, provider, cwd, managedProject, ...(managedProject ? { managedLegacyRoot: legacyRoot, legacyManagedProject } : {}), hasLegacyToolPolicy: Boolean(input.resources.agents.resolveTask(binding.agent).toolPolicy), stateHome, signal: input.signal, tools: new Set(input.toolNames), usage: { ...input.usage },
     updateUsage: input.updateUsage, pending: new Set(), lease: input.lease, retired: false, started: false, wakeChars: 0,
     interaction: input.interaction, onQuestion: input.onQuestion, onInteractionChanged: input.onInteractionChanged, interactionUsage: input.interactionUsage, startedAt: started, toolTail: Promise.resolve(),
     audit: new WorkspaceExecutionAudit(input.storage, binding.runId, binding.agent.agentId),
@@ -388,6 +392,10 @@ export function workspaceRuntimeStorage(permit: WorkspaceRunPermit): WorkspaceRe
 /** Trusted Host facts, rechecked at use. Never exposed as a model/renderer capability. */
 export function workspaceCompactionSource(permit: WorkspaceRunPermit): WorkspaceConversation | null {
   const state = stateOf(permit); state.assertLive(); return state.compactionSource?.() ?? null;
+}
+export function workspaceLegacyManagedProject(permit: WorkspaceRunPermit) {
+  const state = stateOf(permit); state.assertLive();
+  return state.legacyManagedProject;
 }
 /** Native context reset is independent from UI history and task budgets. Boundaries retain absolute indices. */
 export function workspaceNativeSessionBoundary(permit: WorkspaceRunPermit, historyLength: number) {

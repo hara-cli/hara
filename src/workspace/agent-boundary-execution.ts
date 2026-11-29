@@ -9,7 +9,7 @@ import { decorateWorkspaceExtensionTool, isWorkspaceExtensionTool } from "./exte
 import { AgentBoundaryContractError, type AgentBoundaryCommand, type AgentBoundaryErrorCode } from "./agent-boundaries-contract.js";
 import type { AgentCommandGrant, AgentExecutionPolicy, AgentBoundaryResource, AgentBoundaryTool, WorkspaceAgentBoundaryAuthority } from "./agent-boundary-authority.js";
 import { canonical, deepFreeze } from "./local-state.js";
-import { captureWorkspaceProjectIdentity, freezeWorkspaceRunBinding, workspaceRunBindingsEqual, type WorkspaceRunBinding } from "./run-binding.js";
+import { freezeWorkspaceRunBinding, workspaceProjectIdentityCurrent, workspaceProjectIdentityMatches, workspaceRunBindingsEqual, type WorkspaceRunBinding } from "./run-binding.js";
 
 /** C3 implements this in trusted Host composition after durable command acceptance. No default issuer.
  * bind MUST reconcile commandId/digest and the exact run without replaying accepted/unknown work.
@@ -76,8 +76,8 @@ function resource(state: GateState, demand: AgentBoundaryEffectResource): void {
   const facts = current(state), approved = facts.boundary.resources.find(ref => ref.resourceId === demand.resourceId);
   if (!["read", "write", "execute"].includes(demand.access) || !approved?.access.includes(demand.access)) return fail("AUTHORIZATION_DENIED", "execution.resource");
   const item = state.authority.executionResources(state.policy).find(ref => ref.resourceId === demand.resourceId), root = state.roots.get(demand.resourceId);
-  if (!item?.project || !root || canonical(item.project) !== canonical(root)
-    || canonical(captureWorkspaceProjectIdentity(root.root)) !== canonical(root)) return fail("STALE_REVISION", "execution.resource");
+  if (!item?.project || !root || !workspaceProjectIdentityMatches(root, item.project)
+    || !workspaceProjectIdentityCurrent(root)) return fail("STALE_REVISION", "execution.resource");
   sync(() => item.assertCurrent());
 }
 /** Only controlled in-process Pi has complete effect mediation in C2. Native/full-protected engines
@@ -102,9 +102,8 @@ export function createAgentBoundaryExecutionGate(input: {
   if (lifecycle && typeof control.prepareQuiescence !== "function") return fail("AUTHORITY_UNVERIFIED", "lifecycle.quiescenceSink");
   const roots = new Map<string, Readonly<NonNullable<AgentBoundaryResource["project"]>>>();
   for (const item of input.authority.executionResources(input.grant)) if (item.project) {
-    const root = captureWorkspaceProjectIdentity(item.project.root);
-    if (canonical(root) !== canonical(item.project)) return fail("STALE_REVISION", "execution.resource");
-    roots.set(item.resourceId, Object.freeze({ ...root }));
+    if (!workspaceProjectIdentityCurrent(item.project)) return fail("STALE_REVISION", "execution.resource");
+    roots.set(item.resourceId, Object.freeze({ ...item.project }));
   }
   const names = new Set<string>();
   const tools = input.tools.map(item => {

@@ -20,7 +20,8 @@ import { redactToolSubprocessOutput } from "../security/subprocess-env.js";
 import { canonical, plain } from "../workspace/local-state.js";
 import type { WorkspaceResourceStorage } from "../workspace/resource-context.js";
 import { codexThreadState, recordCodexEmptyThreadReset, codexConversationKey, codexCompactionThreshold, nativeContextFull, nativeCodexId as nativeId, nativeTokenCount as count, type CodexThreadState } from "../workspace/codex-thread.js";
-import { assertWorkspaceRuntimeUsage, workspaceRuntimeStorage, type WorkspaceRunPermit } from "../workspace/execution.js";
+import { assertWorkspaceRuntimeUsage, workspaceLegacyManagedProject, workspaceRuntimeStorage, type WorkspaceRunPermit } from "../workspace/execution.js";
+import { captureWorkspaceProjectIdentity, workspaceProjectIdentityMatches, type WorkspaceProjectIdentity } from "../workspace/run-binding.js";
 import type { WorkspaceRuntimeInstaller } from "../workspace/runtime-install.js";
 import { inspectLocalRuntime } from "../workspace/runtime-detect.js";
 import type { ToolResult, TurnArgs, TurnResult } from "../providers/types.js";
@@ -52,6 +53,10 @@ export function codexStandingContext(args: Pick<TurnArgs, "system" | "systemPart
 const origin = (resolved: ReturnType<WorkspaceRuntimeInstaller["resolveBound"]>, project: unknown): string =>
   hash([resolved.command, inspectLocalRuntime(resolved.command)?.fingerprint ?? null, resolved.loginSource,
     resolved.env.HOME ?? null, resolved.env.CODEX_HOME ?? null, project]);
+function projectIdentity(permit: WorkspaceRunPermit): WorkspaceProjectIdentity {
+  const project = permit.binding.project;
+  return project.volumeId ? project : captureWorkspaceProjectIdentity(project.root);
+}
 const MAX_RESIDENT = 4, IDLE_MS = 5 * 60_000;
 interface ActiveTurn {
   id?: string; ready: Promise<string>; bind(id: string): void;
@@ -156,21 +161,32 @@ export class GovernedCodexSession {
   private systemDigests = new Map<string, string>();
   private readonly origin: string;
   private readonly mcpName: string;
-  private readonly project: { root: string; dev: string | number; ino: string | number };
+  private readonly project: WorkspaceProjectIdentity;
+  private readonly projectOrigin: Omit<WorkspaceProjectIdentity, "dev"> | WorkspaceProjectIdentity;
   constructor(private readonly installer: WorkspaceRuntimeInstaller, private permit: WorkspaceRunPermit, private readonly evict: () => void) {
     const b = permit.binding, resolved = installer.resolveBound("codex");
     this.mcpName = "hara_workspace_" + createHash("sha256").update(b.sessionId).digest("hex").slice(0, 24);
-    this.project = { ...b.project };
-    this.origin = origin(resolved, b.project);
+    this.project = projectIdentity(permit);
+    const { root, dev, ino, volumeId } = this.project;
+    this.projectOrigin = volumeId ? { root, ino, volumeId } : { root, ino, dev };
+    this.origin = origin(resolved, this.projectOrigin);
     this.state = codexThreadState(workspaceRuntimeStorage(permit), b.agent.agentId, b.sessionId, this.origin);
     this.value = this.state.read();
     this.compactions = new WorkspaceContextCompactions(workspaceRuntimeStorage(permit), b.agent.agentId, b.sessionId);
-    if (this.value.threadId !== null && this.value.origin !== this.origin) throw new Error("Saved Codex thread belongs to a different login or project origin; no fallback was selected");
-    if (this.value.threadId === null) this.value.origin = this.origin;
+    if (this.value.threadId !== null && this.value.origin !== this.origin) {
+      const migrated = volumeId ? workspaceLegacyManagedProject(permit) : undefined;
+      const legacyDev = migrated?.volumeId === volumeId ? migrated?.dev : undefined;
+      if (!volumeId || ![dev, legacyDev].some(candidate => candidate !== undefined
+        && this.value.origin === origin(resolved, { root, dev: candidate, ino }))) {
+        throw new Error("Saved Codex thread belongs to a different login or project origin; no fallback was selected");
+      }
+    }
+    this.value.origin = this.origin;
   }
   claim(permit: WorkspaceRunPermit, assertCurrent: () => void): void {
     assertCurrent();
     if (this.busy || this.closing) throw new Error("Codex conversation is busy or draining; no second writer was started");
+    if (!workspaceProjectIdentityMatches(this.project, projectIdentity(permit))) throw new Error("Codex project origin changed; no fallback was selected");
     this.settling = undefined; this.attemptEndpoint = undefined; this.nativeSucceeded = false;
     this.permit = permit; this.busy = true; clearTimeout(this.idleTimer); this.idleTimer = undefined;
     if (!this.client) this.token = randomBytes(32).toString("hex");
@@ -390,7 +406,7 @@ export class GovernedCodexSession {
     if (this.needsNewSession) return { ok: false, code: 1, timedOut: false, stdout: "", errorCode: "codex_context_limit_open_new_session" };
     this.attemptEndpoint = endpoint;
     const resolved = await this.installer.prepareBound("codex", input.signal);
-    if (input.cwd !== this.project.root || origin(resolved, this.project) !== this.origin) throw new Error("Codex login origin changed; no fallback was selected");
+    if (input.cwd !== this.project.root || origin(resolved, this.projectOrigin) !== this.origin) throw new Error("Codex login origin changed; no fallback was selected");
     const policyInput = workspaceRuntimePolicyInput(this.permit, "codex", resolved, "resident", this.installer);
     const { standing, turnParts, digest: standingHash } = codexStandingContext(args, input.model, input.effort,
       policyInput.tier, this.permit.binding.agent.configRevision);
@@ -480,7 +496,7 @@ export class GovernedCodexSession {
         // Async cold setup is never an authorization cache or a stale launch-profile grant.
         const current = this.installer.resolveBound("codex");
         const currentPolicy = workspaceRuntimePolicyInput(this.permit, "codex", current, "resident", this.installer);
-        if (origin(current, this.project) !== this.origin || workspaceRuntimeProcessKey(currentPolicy, current) !== processKey)
+        if (origin(current, this.projectOrigin) !== this.origin || workspaceRuntimeProcessKey(currentPolicy, current) !== processKey)
           throw new Error("Codex launch profile changed during preparation; no turn was sent");
       }
       if (endpoint.attemptMarker) visibleEnv.HARA_PREVIEW_ATTEMPT_TOKEN = endpoint.attemptMarker;
@@ -518,7 +534,7 @@ export class GovernedCodexSession {
             input.assertCurrent();
             const current = this.installer.resolveBound("codex");
             const currentPolicy = workspaceRuntimePolicyInput(this.permit, "codex", current, "resident", this.installer);
-            if (origin(current, this.project) !== this.origin || workspaceRuntimeProcessKey(currentPolicy, current) !== processKey)
+            if (origin(current, this.projectOrigin) !== this.origin || workspaceRuntimeProcessKey(currentPolicy, current) !== processKey)
               throw new Error("Codex launch profile changed during unload; no turn was sent");
             this.policy = createRuntimeExecutionPolicy(currentPolicy);
             beginWorkspaceNativePolicy(this.permit, this.policy); await this.policy.prepareAttempt();

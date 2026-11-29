@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { lstatSync, realpathSync } from "node:fs";
 import { findProjectRoot } from "../context/agents-md.js";
 import { isUnsafeProjectWorkspace } from "../context/workspace-scope.js";
+import { isProjectVolumeId, projectVolumeId } from "./project-volume.js";
 import {
   PrivateStateConflictError,
   bindPrivateHaraStateFile,
@@ -22,6 +23,7 @@ interface ProjectIdentity {
   rootKey: string;
   dev: number;
   ino: number;
+  volumeId?: string;
 }
 
 interface StoredGrant {
@@ -33,6 +35,7 @@ interface StoredProject {
   rootKey: string;
   dev: number;
   ino: number;
+  volumeId?: string;
   updatedAt: string;
   grants: StoredGrant[];
 }
@@ -45,12 +48,14 @@ interface ProjectApprovalState {
 export interface ProjectApprovalScope {
   /** Opaque, non-reversible identity. Commands, source code and paths never enter the state file. */
   key: string;
+  /** Same-device lookup for older approvals that did not record a volume UUID. */
+  legacyKey?: string;
   /** Safe text appended to the interactive approval question. */
   summary: string;
 }
 
 export interface ProjectApprovalPolicy {
-  has(key: string): boolean;
+  has(key: string, legacyKey?: string): boolean;
   remember(key: string): void;
 }
 
@@ -61,7 +66,7 @@ function boundedText(value: unknown, max: number): string | null {
 }
 
 function finiteIdentity(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
 function parseState(text: string): ProjectApprovalState {
@@ -85,8 +90,10 @@ function parseState(text: string): ProjectApprovalState {
     const rootKey = boundedText(item.rootKey, 80);
     const dev = finiteIdentity(item.dev);
     const ino = finiteIdentity(item.ino);
+    const volumeId = item.volumeId;
     const updatedAt = boundedText(item.updatedAt, 64);
     if (!rootKey || !PROJECT_KEY.test(rootKey) || dev === null || ino === null || !updatedAt || !Array.isArray(item.grants)) continue;
+    if (Object.hasOwn(item, "volumeId") && !isProjectVolumeId(volumeId)) continue;
     const grants: StoredGrant[] = [];
     const seen = new Set<string>();
     for (const rawGrant of item.grants.slice(0, MAX_GRANTS_PER_PROJECT)) {
@@ -98,7 +105,7 @@ function parseState(text: string): ProjectApprovalState {
       seen.add(key);
       grants.push({ key, createdAt });
     }
-    projects.push({ rootKey, dev, ino, updatedAt, grants });
+    projects.push({ rootKey, dev, ino, updatedAt, grants, ...(isProjectVolumeId(volumeId) ? { volumeId } : {}) });
   }
   return { version: STORE_VERSION, projects };
 }
@@ -108,19 +115,26 @@ function projectIdentity(cwd: string, home = homedir()): ProjectIdentity {
   if (isUnsafeProjectWorkspace(root, home)) {
     throw new Error("remembered approvals require an explicit project workspace");
   }
-  const info = lstatSync(root);
+  const info = lstatSync(root, { bigint: true });
   if (!info.isDirectory() || info.isSymbolicLink() || realpathSync.native(root) !== root) {
     throw new Error("project approval root is not a stable directory");
   }
+  const dev = finiteIdentity(Number(info.dev)), ino = finiteIdentity(Number(info.ino));
+  if (dev === null || ino === null) throw new Error("project approval file identity exceeds the supported range");
+  const volumeId = projectVolumeId(info.dev);
+  if (volumeId) {
+    const after = lstatSync(root, { bigint: true });
+    if (!after.isDirectory() || after.dev !== info.dev || after.ino !== info.ino || realpathSync.native(root) !== root) {
+      throw new Error("project approval root is not a stable directory");
+    }
+  }
   const rootKey = `p1:${createHash("sha256").update(root).digest("hex")}`;
-  return { root, rootKey, dev: info.dev, ino: info.ino };
+  return { root, rootKey, dev, ino, ...(volumeId ? { volumeId } : {}) };
 }
 
-function sameProject(
-  left: Pick<ProjectIdentity, "rootKey" | "dev" | "ino">,
-  right: Pick<ProjectIdentity, "rootKey" | "dev" | "ino">,
-): boolean {
-  return left.rootKey === right.rootKey && left.dev === right.dev && left.ino === right.ino;
+function sameProject(left: StoredProject, right: ProjectIdentity): boolean {
+  return left.rootKey === right.rootKey && left.ino === right.ino
+    && (left.volumeId === undefined ? left.dev === right.dev : left.volumeId === right.volumeId);
 }
 
 function serialized(state: ProjectApprovalState): string {
@@ -143,6 +157,7 @@ function fitProjects(projects: StoredProject[]): StoredProject[] {
 
 class DurableProjectApprovalPolicy implements ProjectApprovalPolicy {
   private grants = new Set<string>();
+  private acceptsLegacyKeys = false;
   private readonly identity: ProjectIdentity;
   private readonly binding: ReturnType<typeof bindPrivateHaraStateFile>;
   private loadError: Error | null = null;
@@ -155,14 +170,18 @@ class DurableProjectApprovalPolicy implements ProjectApprovalPolicy {
       if (!snapshot) return;
       const state = parseState(snapshot.text);
       const project = state.projects.find((entry) => sameProject(entry, this.identity));
-      if (project) this.grants = new Set(project.grants.map((grant) => grant.key));
+      if (project) {
+        this.grants = new Set(project.grants.map(grant => grant.key));
+        this.acceptsLegacyKeys = project.dev === this.identity.dev;
+      }
     } catch (error) {
       this.loadError = error instanceof Error ? error : new Error(String(error));
     }
   }
 
-  has(key: string): boolean {
-    return GRANT_KEY.test(key) && this.loadError === null && this.grants.has(key);
+  has(key: string, legacyKey?: string): boolean {
+    return GRANT_KEY.test(key) && this.loadError === null && (this.grants.has(key)
+      || this.acceptsLegacyKeys && legacyKey !== undefined && GRANT_KEY.test(legacyKey) && this.grants.has(legacyKey));
   }
 
   remember(key: string): void {
@@ -186,6 +205,7 @@ class DurableProjectApprovalPolicy implements ProjectApprovalPolicy {
         rootKey: this.identity.rootKey,
         dev: this.identity.dev,
         ino: this.identity.ino,
+        ...(this.identity.volumeId ? { volumeId: this.identity.volumeId } : {}),
         updatedAt: now,
         grants: grants.slice(-MAX_GRANTS_PER_PROJECT),
       };
@@ -203,6 +223,7 @@ class DurableProjectApprovalPolicy implements ProjectApprovalPolicy {
           ...(snapshot ? { expectedText: snapshot.text } : {}),
         });
         this.grants = new Set(nextProject.grants.map((grant) => grant.key));
+        this.acceptsLegacyKeys = true;
         return;
       } catch (error) {
         if (error instanceof PrivateStateConflictError && attempt < 2) continue;
@@ -248,28 +269,33 @@ export function projectApprovalScope(
   cwd: string,
 ): ProjectApprovalScope {
   const identity = projectIdentity(cwd);
-  const project = { rootKey: identity.rootKey, dev: identity.dev, ino: identity.ino };
+  const { rootKey, dev, ino, volumeId } = identity;
+  const legacyProject = { rootKey, dev, ino };
+  const keys = (operation: { kind: string; toolName?: string }) => {
+    const legacyKey = scopeKey({ version: 2, project: legacyProject, ...operation });
+    return volumeId ? { key: scopeKey({ version: 3, project: { rootKey, ino, volumeId }, ...operation }), legacyKey } : { key: legacyKey };
+  };
   if (toolName === "python") {
     return {
-      key: scopeKey({ version: 2, project, kind: "python" }),
+      ...keys({ kind: "python" }),
       summary: "Always grants Python execution for this project; protected-file and high-risk guards still apply.",
     };
   }
   if (toolName === "bash") {
     return {
-      key: scopeKey({ version: 2, project, kind: "bash" }),
+      ...keys({ kind: "bash" }),
       summary: "Always grants Bash commands for this project; protected-file, permission, and high-risk guards still apply.",
     };
   }
   if (toolName === "write_file" || toolName === "edit_file" || toolName === "apply_patch") {
     return {
-      key: scopeKey({ version: 2, project, kind: "file-change" }),
+      ...keys({ kind: "file-change" }),
       summary: "Always grants file changes inside this project; project and protected-file boundaries still apply.",
     };
   }
   const safeToolName = toolName.replace(/[^a-z0-9_.:-]/giu, "").slice(0, 80) || "this tool";
   return {
-    key: scopeKey({ version: 2, project, kind: "tool-family", toolName }),
+    ...keys({ kind: "tool-family", toolName }),
     summary: `Always grants ${safeToolName} actions for this project; independent safety boundaries still apply.`,
   };
 }

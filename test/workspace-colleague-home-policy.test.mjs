@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
-import {randomUUID} from "node:crypto";
+import {createHash,randomUUID} from "node:crypto";
 import {LocalWorkspaceCatalog} from "../dist/workspace/local-catalog.js";
 import {WorkspaceResources} from "../dist/workspace/resources.js";
 import {WorkspaceResourceStorage,workspaceStateHome} from "../dist/workspace/resource-context.js";
@@ -18,6 +18,10 @@ import {createRuntimeExecutionPolicy} from "../dist/agent-runtime/execution-poli
 import {beginWorkspaceNativePolicy,endWorkspaceNativePolicy} from "../dist/agent-runtime/workspace-native-policy.js";
 import {runExternalCommandCapture} from "../dist/external-sessions/process.js";
 import {DEFAULT_TIER,FULL_TIER_SKIP} from "./helpers/platform-tier.mjs";
+import {GovernedCodexSession} from "../dist/agent-runtime/codex-session.js";
+import {codexThreadState} from "../dist/workspace/codex-thread.js";
+import {canonical} from "../dist/workspace/local-state.js";
+import {fixtureVolume,simulateStartupVolume} from "./helpers/project-volume-fixture.mjs";
 
 function fixture(t,tier=DEFAULT_TIER){
  const root=fs.realpathSync(fs.mkdtempSync(join(tmpdir(),"hara-home-policy-"))),account=join(root,"account"),host=join(account,".hara/workspaces-v1"),home=join(host,"home"),policies=[],permits=[];
@@ -52,6 +56,31 @@ test("opaque managed proof admits only the Agent's derived cwd and pins the pare
  assert.throws(()=>createRuntimeExecutionPolicy({...a.policyInput,managedProjectPermit:undefined}),/protected Hara state/);
  const moved=f.legacy+"-retained";fs.renameSync(f.legacy,moved);fs.mkdirSync(f.legacy);
  assert.throws(()=>workspaceRunManagedProjectRoots(a.permit),/identity changed/);fs.rmdirSync(f.legacy);fs.renameSync(moved,f.legacy);
+});
+test("a verified managed legacy project preserves immutable run and Codex thread identity across reboot",
+ {skip:typeof process.getuid!=="function"},async t=>{
+ const f=fixture(t,"controlled");
+ simulateStartupVolume(t,f.root);
+ const a=f.make(),current=a.input.binding.project,{root,ino}=current;
+ assert.equal(current.volumeId,fixtureVolume);
+ const legacy={root,ino,dev:Number(current.dev)+1};
+ const {agent,sessionId}=a.input.binding;
+ const binding={...a.input.binding,project:legacy};
+ const resolved={command:join(f.root,"fixture-codex"),loginSource:"host",env:{HOME:f.account}};
+ const origin=createHash("sha256").update(canonical([resolved.command,null,"host",f.account,null,legacy])).digest("hex");
+ const thread=codexThreadState(f.storage,agent.agentId,sessionId);
+ thread.update(0,value=>({...value,threadId:"saved_fixture_thread",origin}));
+ const installer={resolveBound:()=>resolved};
+ const noProof={...a.input,binding};
+ assert.throws(()=>createWorkspaceRunPermit(noProof),/project grant identity changed/);
+ const permit=createWorkspaceRunPermit({...noProof,legacyManagedProject:{dev:legacy.dev,volumeId:fixtureVolume}});
+ try {
+  assert.deepEqual(permit.binding.project,legacy,"an existing durable run is never re-signed or retargeted");
+  assert.doesNotThrow(()=>new GovernedCodexSession(installer,permit,()=>{}));
+  const wrongLogin={resolveBound:()=>({...resolved,env:{HOME:join(f.root,"other-account")}})};
+  assert.throws(()=>new GovernedCodexSession(wrongLogin,permit,()=>{}),/different login or project origin/);
+  assert.equal(thread.read().origin,origin,"compatibility checks alone never write the thread receipt");
+ } finally {await closeWorkspaceRunPermit(permit);}
 });
 test("actual Seatbelt retains legacy writes but denies sibling homes, instruction aliases and settings",{skip:process.platform!=="darwin"},async t=>{
  const f=fixture(t),a=f.make(),b=f.make(),p=a.policy();assert.equal(p.workRoot,a.primary);assert.equal(p.evidenceRoot,f.legacy);

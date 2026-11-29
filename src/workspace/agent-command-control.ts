@@ -9,7 +9,7 @@ import { assertAgentBoundaryRuntimeSupported, type AgentBoundaryControlSource } 
 import { agentCommandMessageDigest, agentPolicyProposalDigest, agentCommandRunIdentity, agentCommandTargetEpoch, assertAgentCommandCapacity, commandDigest, commandId, nextCommandEpoch,
   type AgentCommandAudit, type AgentCommandControl, type AgentCommandHold, type AgentCommandRun, type AgentCommandState } from "./agent-command-state.js";
 import { canonical, deepFreeze, messageBody, plain, UUID } from "./local-state.js";
-import { captureWorkspaceProjectIdentity, freezeWorkspaceRunBinding, workspaceRunBindingsEqual, type WorkspaceRunBinding } from "./run-binding.js";
+import { freezeWorkspaceRunBinding, workspaceProjectIdentityCurrent, workspaceRunBindingsEqual, type WorkspaceRunBinding } from "./run-binding.js";
 import { WorkspaceSessionLease } from "./session-lease.js";
 import { newAgentLifecycleRun, parseAgentLifecycleRecovery, type AgentLifecycleOperation, type AgentLifecycleState, type AgentLifecycleRun, type AgentLifecycleRecoveryV1, type AgentLifecycleProjectionV1 } from "./agent-lifecycle-state.js";
 
@@ -230,7 +230,7 @@ export class WorkspaceAgentCommandControl implements AgentBoundaryControlSource 
     if (command.operation.action !== "task.dispatch" || command.operation.taskId !== binding.agent.taskId || command.operation.conversationId !== binding.sessionId
       || binding.agent.agentId !== command.agentId || !(lease instanceof WorkspaceSessionLease) || lease.sessionId !== binding.sessionId || !UUID.test(requestId)) return fail("CONTEXT_MISMATCH", "control.run");
     assertAgentBoundaryRuntimeSupported(binding); this.authority.assertCommandRunBinding(binding); lease.assertCurrent();
-    if (canonical(captureWorkspaceProjectIdentity(binding.project.root)) !== canonical(binding.project)) return fail("STALE_REVISION", "control.run");
+    if (!workspaceProjectIdentityCurrent(binding.project)) return fail("STALE_REVISION", "control.run");
     const preparation = Object.freeze({}) as AgentCommandRunPreparation;
     preparations.set(preparation, { intake: handle, binding, lease, requestId }); return preparation;
   }

@@ -3446,7 +3446,7 @@ async function runAgentInner(
       }
       const scopeAlreadyApproved = Boolean(
         approvalScope
-        && (opts.autoApprove?.has(approvalScope.key) || opts.projectApprovals?.has(approvalScope.key)),
+        && (opts.autoApprove?.has(approvalScope.key) || opts.projectApprovals?.has(approvalScope.key, approvalScope.legacyKey)),
       );
       const ordinaryConfirmationRequired = cmdDecision !== "allow" && needsConfirm(approvalKind, opts.approval) && !scopeAlreadyApproved;
       const taskCandidate = ordinaryConfirmationRequired && !actionGuardReviewReason && !alwaysGate && !organizationApprovalRequired
