@@ -52,9 +52,11 @@ const GENERIC_TOPICS = new Set(["and", "the", "for", "with", "from", "about", "r
   "directory", "project", "work", "memory", "notes", "note", "資料夾", "文件夹", "工作目錄", "工作目录",
   "記憶", "记忆", "筆記", "笔记", "資料", "资料"]);
 
-/** Only questions about the named folder get the exception. A later independent clause and an
- * instruction to leave the folder alone supply no topics for the exception. */
-export function workspaceFolderLookup(message: string, roots: readonly string[]): ((query: string) => boolean) | undefined {
+/** Recognize an explicit read request for a folder outside the admitted roots. A memory result
+ * gets a folder hint only when its query can be attributed to that same folder. */
+export function workspaceFolderReadRequest(message: string, roots: readonly string[]): {
+  matchesMemoryQuery?: (query: string) => boolean;
+} | undefined {
   const reference = outsideFolder(message, roots);
   if (!reference) return;
   const before = message.slice(0, reference.start).split(CLAUSE_BREAK);
@@ -63,8 +65,8 @@ export function workspaceFolderLookup(message: string, roots: readonly string[])
   const linked = CONTENT_LINK.test(following.trimStart()) ? following : "";
   if (EXCLUSION.test(direct) || EXCLUSION.test(linked) || FOLDER_WITHDRAWAL.test(message.slice(reference.end))
     || (!READ_REQUEST.test(direct) && !linked)) return;
-  // With a separate memory source, even the same search words cannot establish that the
-  // tool call is about the folder. Leave the ordinary lookup evidence and gate in charge.
+  // A separate memory source does not cancel the folder request. It does leave the source
+  // of each memory query unclear, even when the words match the folder topics.
   if ([...before, linked ? "" : following, ...remaining].some(clause => {
     const sources = [...clause.matchAll(OTHER_MEMORY_SOURCE)];
     if (!sources.length) return false;
@@ -76,12 +78,12 @@ export function workspaceFolderLookup(message: string, roots: readonly string[])
       const previous = sources[index];
       return !COORDINATED_MEMORY_SOURCES.test(clause.slice(previous.index + previous[0].length, source.index));
     });
-  })) return;
+  })) return {};
   const scope = (direct + " " + linked).normalize("NFKC").toLowerCase();
   const scopedTerms = new Set(topicTerms(scope));
-  return query => {
+  return { matchesMemoryQuery(query) {
     if (query.trim() === reference.path) return true;
     const terms = topicTerms(query).filter(term => !GENERIC_TOPICS.has(term));
     return terms.length > 0 && terms.every(term => scopedTerms.has(term) || (/\p{Script=Han}/u.test(term) && scope.includes(term)));
-  };
+  } };
 }

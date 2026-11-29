@@ -103,7 +103,7 @@ import { parseChatScheduleTime } from "./chat-schedule.js";
 import type { WorkspaceSchedule } from "./features.js";
 import { legacyPolicyAllowsTool } from "./legacy-role-policy.js";
 import { workspaceMemorySearchTool } from "./memory-tool.js";
-import { workspaceFolderLookup } from "./folder-reference.js";
+import { workspaceFolderReadRequest } from "./folder-reference.js";
 import { WorkspaceLegacyStartup, hasLegacyStartupSource, noLegacyStartup, type LegacyStartupStatus } from "./legacy-startup.js";
 import { WorkspaceLegacyBusiness } from "./legacy-business.js";
 import { WorkspaceLegacyResources } from "./legacy-resources.js";
@@ -2139,10 +2139,11 @@ export class LocalWorkspaceHost {
       // Ordinary C3 prepares dependencies before acceptance. C6 first binds the exclusive claim;
       // any later dependency failure uses the original C4 pre-issuance settlement, never another owner.
       const directRequest = (origin.source === "ui" && origin.channel === "rpc") || (origin.source === "cli" && origin.channel === "cli");
-      const folderLookup = directRequest && agent.kind === "colleague" && binding.agent.runtimeId === "pi" && !parent && !channel
-        ? workspaceFolderLookup(message, [binding.project.root, context.project]) : undefined;
-      const folderNotice = folderLookup ? coreText("core.workspace.folder_read_unavailable", replyCopyLanguage(message)) : undefined;
-      const folderAccessNotice = folderLookup ? (query: string) => folderLookup(query) ? folderNotice : undefined : undefined;
+      const folderRequest = directRequest && agent.kind === "colleague" && binding.agent.runtimeId === "pi" && !parent && !channel
+        ? workspaceFolderReadRequest(message, [binding.project.root, context.project]) : undefined;
+      const folderNotice = folderRequest ? coreText("core.workspace.folder_read_unavailable", replyCopyLanguage(message)) : undefined;
+      const matchesMemoryQuery = folderRequest?.matchesMemoryQuery;
+      const folderAccessNotice = matchesMemoryQuery ? (query: string) => matchesMemoryQuery(query) ? folderNotice : undefined : undefined;
       const interaction = new WorkspaceUserInteraction(context.storage, binding, task.id, replyCopyLanguage(task.objective));
       // A new task in a human's private conversation sees a bounded view of the same conversation
       // (see recentConversationEligible for each exclusion and its reason).
