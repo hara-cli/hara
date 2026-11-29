@@ -4,5 +4,7 @@
   "core.location.current": "目前空間目錄",
   "core.location.recent": "最近目錄",
   "core.location.other": "其它（輸入）",
-  "core.credentialStorage.windowsDesktopRequired": "在 Windows 上，請使用 Hara Desktop 安全儲存工作區模型金鑰。"
+  "core.credentialStorage.windowsDesktopRequired": "在 Windows 上，請使用 Hara Desktop 安全儲存工作區模型金鑰。",
+  "core.question.lookup_missing": "我查過目前工作區可用的資料，還無法確認你指的是哪位同事、哪個檔案或哪項內容。請提供名稱、舊稱或檔案位置，我會繼續查找。",
+  "core.workspace.folder_read_unavailable": "我沒有這個資料夾的讀取權限。要繼續讀取，需要先取得授權。你也可以在對話中分享相關資料，或改用已有讀取權限的同事。"
 }
