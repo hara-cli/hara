@@ -15,6 +15,7 @@ import { captureWorkspaceProjectIdentity, freezeWorkspaceRunBinding, workspaceAg
 import { WorkspaceSessionLease } from "../dist/workspace/session-lease.js";
 import { createWorkspaceRunPermit, bindWorkspaceRunOptions, beginWorkspaceGovernedRun, closeWorkspaceRunPermit, executeWorkspaceTool, prepareWorkspaceRunHistory, observeWorkspaceMessageTiming } from "../dist/workspace/execution.js";
 import { WorkspaceExecutionAudit } from "../dist/workspace/execution-audit.js";
+import { localWorkspaceFileTools } from "../dist/workspace/local-tools.js";
 import { createTaskExecution, finishTaskExecution } from "../dist/session/task.js";
 import { runConfiguredAgent, bindNewAgentTask } from "../dist/agent-runtime/dispatch.js";
 import { runAgent, deadlineCheckpointReminder, taskRoundCheckpointReminder } from "../dist/agent/loop.js";
@@ -196,17 +197,44 @@ test("governed tool failures retain safe per-call facts without retrying side ef
   await assert.rejects(fail(write, "/private/example/file.txt", "ETIMEDOUT"), new RegExp(privateText));
   await assert.rejects(fail(external, "/private/example/file.txt", "ECONNRESET"), new RegExp(privateText));
   assert.equal(await executeWorkspaceTool(a.permit, read.name, async () => "Error: EACCES raw tool reply"), "Error: EACCES raw tool reply");
-  const persisted = new WorkspaceExecutionAudit(a.storage, a.binding.runId, a.binding.agent.agentId).read();
+  await assert.rejects(fail(read, "/private/example/login.txt", "EAUTH"), new RegExp(privateText));
+  const audit = new WorkspaceExecutionAudit(a.storage, a.binding.runId, a.binding.agent.agentId);
+  const persisted = audit.read();
   assert.deepEqual(persisted.operations.map(({ name, call, toolFailure }) => [name, call, toolFailure]), [
    ["workspace_read", 1, { action: "read", target: "README.md", cause: "transient", outcome: "failed", retryable: true }],
    ["workspace_read", 2, { action: "read", cause: "permission", outcome: "failed", retryable: false }],
    ["workspace_write", 3, { action: "edit", target: "file.txt", cause: "unknown_outcome", outcome: "unknown", retryable: false }],
    ["external_read_fixture", 4, { action: "read", cause: "unknown_outcome", outcome: "unknown", retryable: false }],
    ["workspace_read", 5, { action: "read", cause: "unclassified", outcome: "failed", retryable: false }],
+   ["workspace_read", 6, { action: "read", target: "login.txt", cause: "auth", outcome: "failed", retryable: false }],
   ]);
   assert(persisted.operations.every(operation => Number.isSafeInteger(operation.endedAt)));
   const raw = JSON.stringify(persisted);
   for (const forbidden of ["/private/example", ".env", privateText, "raw tool reply"]) assert(!raw.includes(forbidden));
+  assert(audit.recentToolFailures().every(row => row.attempts === null));
+ } finally { await a.close(); }
+});
+
+test("blocked-card counts follow the same scoped file action across other successful calls", async () => {
+ const [read] = localWorkspaceFileTools("/fixture", () => {});
+ const a = fixture(async () => reply("unused"), [read]);
+ try {
+  beginWorkspaceGovernedRun(a.permit, a.options, "pi");
+  const audit = new WorkspaceExecutionAudit(a.storage, a.binding.runId, a.binding.agent.agentId);
+  const run = (path, fail) => executeWorkspaceTool(a.permit, read.name, async () => {
+   if (fail) throw Object.assign(new Error("opaque fixture"), { code: "ETIMEDOUT" });
+   return "ok";
+  }, undefined, { path });
+  await assert.rejects(run("directory-a/report.txt", true));
+  await run("other.txt", false);
+  await assert.rejects(run("directory-b/report.txt", true));
+  await assert.rejects(run("directory-a/report.txt", true));
+  const details = () => audit.recentToolFailures().map(({ call, attempts, target, retryable }) => [call, attempts, target, retryable]);
+  assert.deepEqual(details(), [[3, 1, "report.txt", true], [4, 2, "report.txt", true]]);
+  await assert.rejects(run("./directory-a/report.txt", true));
+  assert.deepEqual(details(), [[5, 3, "report.txt", true]]);
+  assert(audit.recentToolFailures().every(row => !("actionKey" in row)));
+  assert(!JSON.stringify(audit.read()).includes("directory-a"));
  } finally { await a.close(); }
 });
 

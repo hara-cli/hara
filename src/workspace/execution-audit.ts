@@ -1,4 +1,5 @@
-import { join } from "node:path";
+import { createHmac, randomBytes } from "node:crypto";
+import { join, normalize } from "node:path";
 import { withPrivateStateLockSync } from "../security/private-state.js";
 import { readdirSync, rmSync } from "./resource-fs.js";
 import { currentWorkspaceResourceBinding, inspectWorkspaceResourceFile, workspaceResourceDirectory, workspaceStateHome } from "./resource-context.js";
@@ -7,11 +8,15 @@ import type { Tool } from "../tools/registry.js";
 import { exact, plain, text, UUID, WorkspaceJsonState } from "./local-state.js";
 import { sameWorkspaceResourceBinding, type WorkspaceResourceBinding, type WorkspaceResourceStorage } from "./resource-context.js";
 import { isSafeRuntimeTargetLabel } from "./runtime-tool-label.js";
+import { isWorkspaceScopedFileTool } from "./scoped-tool-binding.js";
 
 type Outcome = "running" | "completed" | "error" | "cancelled";
 export type WorkspaceExecutionError = "provider_error" | "tool_error" | "thrown" | "cancelled" | "budget_exhausted" | null;
 const TOOL_ACTIONS = ["read", "edit", "exec", "computer", "other"] as const;
 const TOOL_FAILURE_CAUSES = ["transient", "permanent", "unknown_outcome", "permission", "auth", "unclassified"] as const;
+const actionEpoch = randomBytes(16).toString("hex");
+const actionSecret = randomBytes(32);
+const actionKeyShape = /^[a-f0-9]{32}:[a-f0-9]{64}$/u;
 export interface WorkspaceToolFailure {
   action: typeof TOOL_ACTIONS[number];
   cause: typeof TOOL_FAILURE_CAUSES[number];
@@ -31,10 +36,12 @@ export function describeWorkspaceToolFailure(tool: Tool | undefined, target: str
   try { if (error instanceof Error) code = Object.getOwnPropertyDescriptor(error, "code")?.value; }
   catch { /* Uninspectable errors stay unclassified. */ }
   let cause: WorkspaceToolFailure["cause"] = "unclassified";
-  if (code === "EACCES" || code === "EPERM" || code === "HARA_FOLDER_AUTHORIZATION_REQUIRED" || code === "HARA_FOLDER_CREDENTIAL_BLOCKED") cause = "permission";
+  if (code === "EACCES" || code === "EPERM" || code === "AUTHORIZATION_DENIED" || code === "HARA_PROTECTED_CONTEXT_FILE"
+    || code === "HARA_FOLDER_AUTHORIZATION_REQUIRED" || code === "HARA_FOLDER_CREDENTIAL_BLOCKED") cause = "permission";
+  else if (code === "EAUTH" || code === "AUTH_REQUIRED") cause = "auth";
   else if (code === "ETIMEDOUT" || code === "ECONNRESET" || code === "EAGAIN" || code === "EAI_AGAIN") cause = "transient";
-  else if (code === "ENOENT" || code === "ENOTDIR" || code === "HARA_INVALID_UTF8"
-    || code === "HARA_NOT_REGULAR_FILE" || code === "HARA_FILE_TOO_LARGE") cause = "permanent";
+  else if (code === "EINVAL" || code === "ENOENT" || code === "ENOTDIR" || code === "HARA_INVALID_UTF8"
+    || code === "HARA_NOT_REGULAR_FILE" || code === "HARA_FILE_TOO_LARGE" || code === "HARA_HARD_LINKED_FILE") cause = "permanent";
   return { action, ...visible, cause, outcome: "failed", retryable: cause === "transient" };
 }
 
@@ -52,6 +59,7 @@ export interface WorkspaceExecutionObservation {
   durationMs: number | null; outcome: Outcome; error: WorkspaceExecutionError;
   status: number | null; retryCount: number; retries: Retry[];
   toolFailure?: WorkspaceToolFailure;
+  actionKey?: string;
 }
 interface Audit { revision: number; resourceBinding: WorkspaceResourceBinding; runId: string; agentId: string; operations: WorkspaceExecutionObservation[] }
 const nonnegative = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
@@ -60,8 +68,9 @@ const nullableNumber = (value: unknown) => value === null || nonnegative(value);
 const keys = ["kind", "call", "name", "startedAt", "endedAt", "durationMs", "outcome", "error", "status", "retryCount", "retries"];
 const retryKeys = ["attempt", "nextAttempt", "kind", "delayMs", "elapsedMs", "status"];
 function valid(row: unknown): boolean {
-  return plain(row) && exact(row, Object.hasOwn(row, "toolFailure") ? [...keys, "toolFailure"] : keys)
+  return plain(row) && exact(row, [...keys, ...["toolFailure", "actionKey"].filter(key => Object.hasOwn(row, key))])
     && (!Object.hasOwn(row, "toolFailure") || row.kind === "tool" && row.outcome === "error" && validToolFailure(row.toolFailure))
+    && (!Object.hasOwn(row, "actionKey") || row.kind === "tool" && typeof row.actionKey === "string" && actionKeyShape.test(row.actionKey))
     && ["model", "tool"].includes(String(row.kind))
     && nonnegative(row.call) && row.call > 0 && typeof row.name === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(row.name)
     && nonnegative(row.startedAt) && nullableNumber(row.endedAt) && nullableNumber(row.durationMs)
@@ -127,8 +136,7 @@ export class WorkspaceExecutionAudit {
   }
   read(): Readonly<Audit> { return this.state.read(); }
   /** The consecutive failed calls that led to the current tool_problem gate. */
-  recentToolErrors() {
-    const rows = this.read().operations.filter(row => row.kind === "tool");
+  recentToolErrors(rows = this.read().operations.filter(row => row.kind === "tool")) {
     const errors: WorkspaceExecutionObservation[] = [];
     for (let index = rows.length - 1; index >= 0 && errors.length < 2; index--) {
       const row = rows[index]!;
@@ -138,12 +146,40 @@ export class WorkspaceExecutionAudit {
     return errors;
   }
 
-  start(kind: "model" | "tool", call: number, name: string): number {
+  recentToolFailures() {
+    const rows = this.read().operations.filter(row => row.kind === "tool");
+    const errors = this.recentToolErrors(rows);
+    return errors.flatMap((row, index) => {
+      const key = row.actionKey;
+      if (key && errors.slice(index + 1).some(later => later.actionKey === key)) return [];
+      const earlier = rows.slice(0, rows.indexOf(row) + 1).filter(call => call.name === row.name);
+      const attempts = key && earlier.every(call => call.actionKey?.slice(0, 32) === key.slice(0, 32))
+        ? earlier.filter(call => call.actionKey === key).length : null;
+      return [{ tool: row.name, call: row.call, lastAt: row.endedAt, durationMs: row.durationMs, attempts,
+        ...(row.toolFailure ?? { action: "other" as const, cause: "unclassified" as const, outcome: "unknown" as const, retryable: false }) }];
+    });
+  }
+
+  private fileActionKey(runId: string, tool: Tool | undefined, input: unknown): string | undefined {
+    if (!tool || !isWorkspaceScopedFileTool(tool)) return undefined;
+    try {
+      if (!plain(input) || Object.hasOwn(input, "grantId")) return undefined;
+      const path = Object.getOwnPropertyDescriptor(input, "path")?.value;
+      const root = Object.getOwnPropertyDescriptor(input, "root");
+      if (!text(path, 512) || root && (!("value" in root) || root.value !== "home" && root.value !== "legacy")) return undefined;
+      // Only correlate requests for the same scoped file. The process key never leaves the Host.
+      const digest = createHmac("sha256", actionSecret).update(JSON.stringify([runId, tool.name, root?.value ?? "home", normalize(path)])).digest("hex");
+      return actionEpoch + ":" + digest;
+    } catch { return undefined; }
+  }
+
+  start(kind: "model" | "tool", call: number, name: string, tool?: Tool, input?: unknown): number {
     const before = this.state.read(), index = before.operations.length;
     if (index >= 320) throw new Error("Workspace execution audit limit reached");
+    const actionKey = kind === "tool" ? this.fileActionKey(before.runId, tool, input) : undefined;
     this.state.update(before.revision, value => ({ ...value, operations: [...value.operations, {
       kind, call, name, startedAt: Date.now(), endedAt: null, durationMs: null, outcome: "running", error: null,
-      status: null, retryCount: 0, retries: [],
+      status: null, retryCount: 0, retries: [], ...(actionKey ? { actionKey } : {}),
     }] }));
     return index;
   }

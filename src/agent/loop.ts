@@ -3712,7 +3712,7 @@ async function runAgentInner(
         const asyncAsk = opts.workspaceRun && p.tool === askUserTool && isAsyncWorkspaceAsk(p.tu.input) && !askUserRequestsCredential(p.tu.input);
         const physicalTool = opts.workspaceRun
           ? executeWorkspaceTool(opts.workspaceRun, p.tool!.name, asyncAsk ? async input => postAsyncWorkspaceAsk(opts.workspaceRun!, input)
-            : input => p.tool!.run(input, executionToolCtx), () => structuredToolError, p.tu.input, p.tu.id)
+            : input => p.tool!.run(input, executionToolCtx), () => structuredToolError, p.tu.input, p.tu.id, p.tool)
           : p.tool!.run(p.tu.input, executionToolCtx);
         const observedTool = physicalTool.then(
           (value) => { settled = { ok: true, value }; return value; },

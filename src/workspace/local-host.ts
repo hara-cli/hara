@@ -1736,10 +1736,10 @@ export class LocalWorkspaceHost {
       && (!row.toolFailure || row.toolFailure.action === "read" && row.toolFailure.outcome === "failed"));
   }
   private toolQuestionFailures(context: WorkspaceHostContext, value: WorkspaceConversation, question: WorkspaceUserQuestion) {
-    return question.reason === "tool_problem" ? this.recentToolErrors(context, value, value.agentId).map(row => ({
-      tool: row.name, call: row.call, lastAt: row.endedAt, durationMs: row.durationMs,
-      ...(row.toolFailure ?? { action: "other" as const, cause: "unclassified" as const, outcome: "unknown" as const, retryable: false }),
-    })) : undefined;
+    const runId = value.task?.workspaceRunBinding?.runId;
+    if (question.reason !== "tool_problem" || !runId) return undefined;
+    try { return new WorkspaceExecutionAudit(context.storage, runId, value.agentId).recentToolFailures(); }
+    catch { return undefined; }
   }
   private recoveryQuestion(context: WorkspaceHostContext, value: WorkspaceConversation) {
     const interaction = this.interactionFor(context, value);

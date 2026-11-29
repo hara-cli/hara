@@ -99,11 +99,15 @@ test("Vera recovery discards a paused failed-read question durably; /continue re
   assert.deepEqual(before.pendingQuestion.failures.map(row => [row.tool, row.call]), [["workspace_read", 1], ["workspace_read", 2]]);
   assert.equal("step" in before.pendingQuestion, false);
   assert.equal(before.pendingQuestion.failures.some(row => row.target), false);
+  assert.deepEqual(before.pendingQuestion.failures.map(({ action, cause, outcome, retryable, attempts }) =>
+    [action, cause, outcome, retryable, attempts]), [["read", "permission", "failed", false, 1], ["read", "permission", "failed", false, 1]]);
+  assert(before.pendingQuestion.failures.every(row => Number.isSafeInteger(row.lastAt) && !("actionKey" in row)));
   a.host.pauseUserQuestion("client", ws.workspaceId, agent, before.pendingQuestion.id);
   const paused = a.host.snapshot(ws.workspaceId).conversation;
   assert.equal(paused.pendingQuestion, null);
   assert.equal(paused.recoveryQuestion.canContinue, true);
   assert.equal(paused.recoveryQuestion.messageKey, "core.question.tool_problem");
+  assert.deepEqual(paused.recoveryQuestion.failures, before.pendingQuestion.failures);
   await a.host.close();
   const reopened = new LocalWorkspaceHost(a.root, a.options);
   try {
@@ -130,7 +134,7 @@ test("focus is retained after potentially mutating failures until the user suppl
   const first = await a.host.start("client", ws.workspaceId, agent, "Write the synthetic report", randomUUID()); await a.host.wait(first.runId);
   const q = a.host.snapshot(ws.workspaceId).conversation.pendingQuestion;
   assert.equal(q.reason, "tool_problem");
-  assert(q.failures.every(row => row.outcome === "unknown" && row.retryable === false));
+  assert(q.failures.every(row => row.action === "edit" && row.cause === "unknown_outcome" && row.outcome === "unknown" && row.retryable === false));
   a.host.pauseUserQuestion("client", ws.workspaceId, agent, q.id);
   assert.equal(a.host.snapshot(ws.workspaceId).conversation.recoveryQuestion.canContinue, false);
   const bare = await a.host.start("client", ws.workspaceId, agent, "/continue", randomUUID(), true); await a.host.wait(bare.runId);

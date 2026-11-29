@@ -511,7 +511,7 @@ export function workspaceRunAsyncAnswers(permit: WorkspaceRunPermit): NeutralMsg
 export function workspaceRunBeginToolBatch(permit: WorkspaceRunPermit, names: readonly string[]): void {
   stateOf(permit).interaction?.beginBatch(names);
 }
-export function executeWorkspaceTool<T>(permit: WorkspaceRunPermit, name: string, execute: (input?: unknown) => Promise<T>, toolFailed?: (result: T) => boolean, toolInput?: unknown, toolCallId?: string): Promise<T> {
+export function executeWorkspaceTool<T>(permit: WorkspaceRunPermit, name: string, execute: (input?: unknown) => Promise<T>, toolFailed?: (result: T) => boolean, toolInput?: unknown, toolCallId?: string, selectedTool?: Tool): Promise<T> {
   const state = stateOf(permit); state.assertLive();
   // Serialize the governed dispatch boundary, including read lookups. A third queued search or a
   // sibling write cannot run past the second result that required a real user's answer.
@@ -521,11 +521,11 @@ export function executeWorkspaceTool<T>(permit: WorkspaceRunPermit, name: string
     if (name !== "ask_user" && state.interaction?.check(state.interactionUsage?.() ?? state.usage, Date.now() - state.startedAt)) throw new Error("Workspace is waiting for user input; tool not dispatched");
     state.interaction?.admit(name);
     publishUsage(state, { toolCalls: 1 });
-    const auditIndex = state.audit.start("tool", state.usage.toolCalls, name), callStarted = performance.now();
+    const tool = selectedTool?.name === name ? selectedTool : state.options?.extraTools?.find(tool => tool.name === name);
+    const auditIndex = state.audit.start("tool", state.usage.toolCalls, name, tool, toolInput), callStarted = performance.now();
     const targetLabel = runtimeToolTargetLabel(name, toolInput);
-    const observedTool = state.options?.extraTools?.find(tool => tool.name === name);
     const endStage = runtimeStageObserve(state, () => state.runtimeStages?.beginEvent("tool_call", {
-      call: state.usage.toolCalls, toolName: name, ...(targetLabel ? { targetLabel } : {}), ...(observedTool?.kind === "exec" ? { command: true } : {}),
+      call: state.usage.toolCalls, toolName: name, ...(targetLabel ? { targetLabel } : {}), ...(tool?.kind === "exec" ? { command: true } : {}),
     }));
     let outcome: "completed" | "error" | "cancelled" = "error", errorKind: WorkspaceExecutionError = "thrown";
     let failureError: unknown;
@@ -542,7 +542,7 @@ export function executeWorkspaceTool<T>(permit: WorkspaceRunPermit, name: string
       state.interaction?.observe(name, undefined, !(error instanceof WorkspaceFolderReadAccessDenied)); throw error;
     } finally {
       if (state.signal.aborted) { outcome = "cancelled"; errorKind = "cancelled"; }
-      const toolFailure = outcome === "error" ? describeWorkspaceToolFailure(observedTool, targetLabel, failureError) : undefined;
+      const toolFailure = outcome === "error" ? describeWorkspaceToolFailure(tool, targetLabel, failureError) : undefined;
       runtimeStageObserve(state, () => endStage?.(outcome, outcome === "error"
         ? toolFailure?.cause === "permission" ? "runtime_permission_denied" : "runtime_failed" : undefined));
       state.audit.finish(auditIndex, performance.now() - callStarted, outcome, errorKind, null, toolFailure);
@@ -555,7 +555,7 @@ export function executeWorkspaceTool<T>(permit: WorkspaceRunPermit, name: string
 export function workspaceRunEffectFacts(permit: WorkspaceRunPermit) {
   const state = stateOf(permit);
   let operations: ReturnType<WorkspaceExecutionAudit["read"]>["operations"] | null;
-  try { operations = state.audit.read().operations; } catch { operations = null; }
+  try { operations = state.audit.read().operations.map(({ actionKey: _actionKey, ...row }) => row); } catch { operations = null; }
   return deepFreeze({ binding: permit.binding, attemptId: state.lease.attemptId, started: state.started,
     modelCalls: state.usage.modelCalls, toolCalls: state.usage.toolCalls,
     effects: state.completionEvidence.effectReceipts(), operations });

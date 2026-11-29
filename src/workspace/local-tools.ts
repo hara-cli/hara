@@ -12,6 +12,10 @@ import { exact, plain, text } from "./local-state.js";
 import { assertFolderModelText, containsFolderCredentialValue, folderModelLabel, FolderCredentialBlocked, isFolderCredentialFile } from "./folder-model-safety.js";
 import { WorkspaceFolderReadAccessDenied } from "./folder-reference.js";
 
+class WorkspaceFileToolError extends Error {
+  constructor(readonly code: "EINVAL" | "EACCES", message: string) { super(message); }
+}
+
 /** Transport IDs are easy for a model to miscopy. Repeat the actual host-owned ID inside a successful
  * structured result; this is a citation hint, NOT evidence authority. The engine ledger still checks it. */
 export function withWorkspaceToolReceipts(tools: Tool[]): Tool[] {
@@ -36,18 +40,18 @@ export function localWorkspaceFileTools(project: string, assertCurrent: () => vo
   const selectedRoot = (root: unknown) => {
     if (root === undefined || root === "home") return project;
     if (root === "legacy" && managed) return managed.legacyProject;
-    throw new Error("Unsupported Workspace file root");
+    throw new WorkspaceFileToolError("EINVAL", "Unsupported Workspace file root");
   };
   const target = (value: unknown, root?: unknown, write = false): string => {
     assertLive();
     const project = selectedRoot(root);
-    if (!text(value, 512)) throw new Error("Workspace file path must be project-relative");
+    if (!text(value, 512)) throw new WorkspaceFileToolError("EINVAL", "Workspace file path must be project-relative");
     const path = resolve(project, value), rel = relative(project, path), parts = rel.split(sep);
     if (!write && (isAbsolute(rel) || rel === ".." || rel.startsWith(".." + sep))) throw new WorkspaceFolderReadAccessDenied();
-    if (isAbsolute(value)) throw new Error("Workspace file path must be project-relative");
+    if (isAbsolute(value)) throw new WorkspaceFileToolError("EINVAL", "Workspace file path must be project-relative");
     assertAgentBoundaryFileAccess(path, write ? "write" : "read");
     if (!rel || isAbsolute(rel) || parts.some(p => !p || p === ".." || p.startsWith(".") || p === "node_modules" || /[. ]$/.test(p) || p.includes(":"))
-      || /(?:^|[\\/])(?:credentials?|secrets?|id_rsa|id_ed25519)(?:\.|[\\/]|$)/i.test(rel)) throw new Error("Workspace file path is outside the granted safe project");
+      || /(?:^|[\\/])(?:credentials?|secrets?|id_rsa|id_ed25519)(?:\.|[\\/]|$)/i.test(rel)) throw new WorkspaceFileToolError("EACCES", "Workspace file path is outside the granted safe project");
     if (write && managed) {
       const inRoot = (base: string, child: string) => { const tail = relative(base, child); return !isAbsolute(tail) && tail !== ".." && !tail.startsWith(".." + sep); };
       const namespace = join(managed.legacyProject, "colleagues");
@@ -78,7 +82,7 @@ export function localWorkspaceFileTools(project: string, assertCurrent: () => vo
   };
   const schema = { type: "object" as const, properties: { path: { type: "string" }, ...(managed ? { root: { type: "string", enum: ["home", "legacy"] } } : {}) }, required: ["path"] };
   const read = (input: unknown) => {
-    if (!plain(input) || !exact(input, ["path", ...(Object.hasOwn(input, "root") && managed ? ["root"] : [])])) throw new Error("invalid Workspace read input");
+    if (!plain(input) || !exact(input, ["path", ...(Object.hasOwn(input, "root") && managed ? ["root"] : [])])) throw new WorkspaceFileToolError("EINVAL", "invalid Workspace read input");
     const path = target(input.path, input.root), snapshot = snapshotAt(path);
     assertLive();
     if (!snapshot) throw new Error("Workspace file does not exist");
@@ -123,9 +127,9 @@ export function localWorkspaceFileTools(project: string, assertCurrent: () => vo
     { name: "workspace_verify", description: "Read exact file bytes and compare with expected UTF-8 content; return file hash as evidence.", kind: "read",
       input_schema: { type: "object", properties: { ...schema.properties, expectedContent: { type: "string" } }, required: ["path", "expectedContent"] },
       async run(input) {
-        if (!plain(input) || !exact(input, ["path", "expectedContent", ...(Object.hasOwn(input, "root") && managed ? ["root"] : [])]) || typeof input.expectedContent !== "string" || input.expectedContent.length > 64_000) throw new Error("invalid Workspace verification input");
+        if (!plain(input) || !exact(input, ["path", "expectedContent", ...(Object.hasOwn(input, "root") && managed ? ["root"] : [])]) || typeof input.expectedContent !== "string" || input.expectedContent.length > 64_000) throw new WorkspaceFileToolError("EINVAL", "invalid Workspace verification input");
         const file = read({ path: input.path, ...(input.root ? { root: input.root } : {}) });
-        if (file.text !== input.expectedContent) throw new Error("Workspace file content did not match acceptance");
+        if (file.text !== input.expectedContent) throw new WorkspaceFileToolError("EINVAL", "Workspace file content did not match acceptance");
         return JSON.stringify({ path: file.path, sha256: file.sha256, bytes: file.bytes, verified: true });
       } },
   ];
