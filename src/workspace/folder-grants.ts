@@ -80,19 +80,21 @@ function namesEngineDirectory(home: string, path: string): boolean {
   return head === ".claude" || head === ".codex";
 }
 
-function insideEngineAlias(home: string, path: string): boolean {
+function engineAliasTargets(home: string): string[] {
   // Look only at the fixed engine namespaces. A physical target of a namespace alias
   // must not be admitted as an ordinary project directory through either spelling.
+  const targets: string[] = [];
   for (const name of [".claude", ".claude/projects", ".codex", ".codex/memories"]) {
     const root = join(home, name);
     try {
-      if (lstatSync(root).isSymbolicLink() && contains(realpathSync.native(root), path)) return true;
+      if (lstatSync(root).isSymbolicLink()) targets.push(realpathSync.native(root));
     } catch (error) {
       if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
     }
   }
-  return false;
+  return targets;
 }
+const insideEngineAlias = (targets: readonly string[], path: string) => targets.some(target => contains(target, path));
 
 export class WorkspaceFolderChangedError extends Error {
   constructor() { super("Workspace folder changed; review the new selection"); }
@@ -117,9 +119,10 @@ export class WorkspaceFolderGrants {
     const external = /^\/Volumes\/([^/]+)\/(.+)$/u.exec(path);
     const selected = external ? external[2]!.split(sep) : relative(home, path).split(sep);
     const memoryEngine = external ? undefined : engineMemoryRoot(home, path);
+    const engineAliases = engineAliasTargets(home);
     if ((!external && !contains(home, path)) || (!safeComponents(selected) && !memoryEngine)
       || (candidate !== path && (memoryEngine || namesEngineDirectory(home, candidate) || namesEngineDirectory(this.accountHome, candidate)))
-      || insideEngineAlias(home, path)
+      || insideEngineAlias(engineAliases, path)
       || (external && (!safeComponents([external[1]!]) || /^(?:Users|System|private|Applications)$/i.test(selected[0]!)))
       || contains(this.hostRoot, path) || contains(path, this.hostRoot) || lexicalSensitiveFileReason(path)) throw folderUnavailable();
     accessSync(path, constants.R_OK | constants.X_OK);
@@ -130,7 +133,7 @@ export class WorkspaceFolderGrants {
     const after = lstatSync(path, { bigint: true });
     if (!volumeId || (external && !hostVolumeId) || !after.isDirectory() || after.isSymbolicLink() || before.dev !== after.dev
       || before.ino !== after.ino || realpathSync.native(path) !== path) throw folderUnavailable();
-    return { path, volumeId, ...(hostVolumeId ? { hostVolumeId } : {}), inode: serializePersistentFileId(after.ino), dev: after.dev, memoryEngine };
+    return { path, volumeId, ...(hostVolumeId ? { hostVolumeId } : {}), inode: serializePersistentFileId(after.ino), dev: after.dev, memoryEngine, engineAliases };
   }
 
   private assertRoot(grant: WorkspaceFolderIdentity) {
@@ -159,7 +162,7 @@ export class WorkspaceFolderGrants {
   prepare(path: string, { allowEngineMemory = true } = {}): WorkspaceFolderIdentity {
     if (!text(path, MAX_PATH) || !isAbsolute(path) || lexicalSensitiveFileReason(path)) throw folderUnavailable();
     try {
-      const { dev: _currentDevice, memoryEngine, ...identity } = this.rootIdentity(path);
+      const { dev: _currentDevice, memoryEngine, engineAliases: _engineAliases, ...identity } = this.rootIdentity(path);
       if (memoryEngine && !allowEngineMemory) throw folderUnavailable();
       return Object.freeze(identity);
     } catch { throw folderUnavailable(); }
@@ -216,7 +219,7 @@ export class WorkspaceFolderGrants {
         if (root.memoryEngine && path.includes("/")) return [];
         try {
           const target = join(root.path, path);
-          if (lexicalSensitiveFileReason(target)) return [];
+          if (lexicalSensitiveFileReason(target) || insideEngineAlias(root.engineAliases, target)) return [];
           assertFile(target);
           const parts = path.split(sep);
           const before = this.inspectFile(root, parts), initial = before.at(-1)!;
@@ -227,8 +230,9 @@ export class WorkspaceFolderGrants {
             ? [{ path, bytes: final.size, modifiedAt: new Date(final.mtimeMs).toISOString() }] : [];
         } catch { return []; }
       });
-      this.assertRoot(grant);
-      return { entries, memoryOnly: Boolean(root.memoryEngine) };
+      const current = this.assertRoot(grant);
+      return { entries: entries.filter(row => !insideEngineAlias(current.engineAliases, join(root.path, row.path))),
+        memoryOnly: Boolean(current.memoryEngine) };
     } catch { throw folderUnavailable(); }
   }
 
@@ -252,12 +256,13 @@ export class WorkspaceFolderGrants {
       const root = this.assertRoot(grant), target = join(root.path, relativePath);
       if (root.memoryEngine && (parts.length !== 1 || !/^(?:README|[^.][^/]*\.md)$/iu.test(relativePath))) throw folderUnavailable();
       if (root.memoryEngine === "codex" && CODEX_SESSION_DATA.test(relativePath)) throw folderUnavailable();
-      if (lexicalSensitiveFileReason(target)) throw folderUnavailable();
+      if (lexicalSensitiveFileReason(target) || insideEngineAlias(root.engineAliases, target)) throw folderUnavailable();
       assertFile(target);
       const before = this.inspectFile(root, parts);
       const snapshot = readVerifiedRegularFileSnapshotSync(target, MAX_READ_BYTES, { expectedCanonicalPath: target });
       const after = this.inspectFile(root, parts);
-      this.assertRoot(grant);
+      const current = this.assertRoot(grant);
+      if (insideEngineAlias(current.engineAliases, target)) throw folderUnavailable();
       if (after.some((info, i) => info.dev !== before[i]!.dev || info.ino !== before[i]!.ino)
         || snapshot.dev !== after.at(-1)!.dev || snapshot.ino !== after.at(-1)!.ino) throw folderUnavailable();
       assertFile(target);

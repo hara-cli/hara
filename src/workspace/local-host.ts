@@ -1925,11 +1925,6 @@ export class LocalWorkspaceHost {
       input_schema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
       async run(input) {
         if (plain(input) && exact(input, ["path"]) && text(input.path, 4096)) return JSON.stringify(await access.ask(input.path));
-        if (plain(input) && exact(input, ["projectMemory", "grantId"]) && input.projectMemory === "claude"
-          && typeof input.grantId === "string" && UUID.test(input.grantId)) {
-          assertCurrent();
-          return JSON.stringify({ state: "unavailable", reason: "owner_selection_required" });
-        }
         throw new Error("Invalid Workspace folder request");
       },
     });

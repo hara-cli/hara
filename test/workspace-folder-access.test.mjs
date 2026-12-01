@@ -306,13 +306,15 @@ test("two projects with the same Claude encoding never produce a guessed engine 
   await a.respond(first.id, "allow_task");
   await a.settle();
   assert.equal(await a.card(), undefined);
-  const resultAt = (index, name) => JSON.parse(a.observed[index].history.findLast(row => row.role === "tool")
-    .results.find(row => row.name === name).content);
-  const metadata = resultAt(2, "workspace_project_memory");
+  const resultAt = (index, name) => a.observed[index].history.findLast(row => row.role === "tool")
+    .results.find(row => row.name === name);
+  const metadata = JSON.parse(resultAt(2, "workspace_project_memory").content);
   assert.equal(metadata.engineMemory.claude, "owner_selected_project_memory_only");
   assert(!JSON.stringify(metadata).includes(a.claudeMemory));
-  assert.deepEqual(resultAt(3, "workspace_folder_request"), { state: "unavailable", reason: "owner_selection_required" });
-  assert.deepEqual(resultAt(4, "workspace_folder_request"), { state: "unavailable" });
+  const legacy = resultAt(3, "workspace_folder_request");
+  assert.equal(legacy.isError, true);
+  assert.match(legacy.content, /path/);
+  assert.deepEqual(JSON.parse(resultAt(4, "workspace_folder_request").content), { state: "unavailable" });
   assert(a.observed.every(({ history }) => !JSON.stringify(history).includes("Synthetic engine memory")));
 });
 

@@ -164,6 +164,23 @@ test("engine aliases cannot convert an ordinary or retained grant into engine ac
   assert.deepEqual(store.list("reader").grants, []);
 });
 
+test("a broad project grant cannot read or list nested engine alias targets", mac, t => {
+  const { root, folder, home } = fixture(t);
+  const scope = new LocalWorkspaceCatalog(root).create("Nested alias", 1).scope;
+  const store = openStore(root, scope, home);
+  const engine = dir(join(folder, "memory"));
+  writeFileSync(join(engine, "MEMORY.md"), "Synthetic private engine data");
+  const [project] = store.register("reader", folder, 1).grants;
+  assert.deepEqual(store.projectMemory("reader", project.id, () => {}).entries.map(row => row.path), ["memory/MEMORY.md"]);
+  symlinkSync(engine, join(home, ".claude"), "dir");
+  assert.equal(store.list("reader").grants[0].status, "ready");
+  assert.deepEqual(store.projectMemory("reader", project.id, () => {}).entries, []);
+  let fenced = false;
+  assert.throws(() => store.read("reader", project.id, "memory/MEMORY.md", () => { fenced = true; }), /unavailable/);
+  assert.equal(fenced, false);
+  assert.equal(store.read("reader", project.id, "notes/readme.txt", () => {}).text, "synthetic authorized content");
+});
+
 test("granted reads refuse known credential names before opening and credential values before making a receipt", async () => {
   const apiKey = "synthetic-opaque/active-credential";
   const privatePath = "/host/private/sk-SYNTHETICdirectoryCanary01";
