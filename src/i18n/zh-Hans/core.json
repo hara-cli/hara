@@ -60,6 +60,8 @@
   "core.question.explicit": "请补充继续当前步骤所需的信息。",
   "core.question.why.explicit": "这一步需要你决定，才能继续。",
   "core.question.why.lookup_ambiguous": "在工作空间查到了多个可能的对象。",
+  "core.question.option.active_colleague": "仍在使用的同事",
+  "core.question.option.archived_colleague": "已归档的同事",
   "core.question.missing.lookup_ambiguous": "你指的是哪个对象。",
   "core.question.continue": "继续",
   "core.question.stop": "停止",

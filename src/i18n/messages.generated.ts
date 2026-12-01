@@ -407,6 +407,18 @@ export const CORE_MESSAGES: Record<string, Record<string, readonly unknown[]>> =
         "The workspace found more than one possible match."
       ]
     ],
+    "core.question.option.active_colleague": [
+      [
+        "text",
+        "Active colleague"
+      ]
+    ],
+    "core.question.option.archived_colleague": [
+      [
+        "text",
+        "Archived colleague"
+      ]
+    ],
     "core.question.missing.lookup_ambiguous": [
       [
         "text",
@@ -1949,6 +1961,18 @@ export const CORE_MESSAGES: Record<string, Record<string, readonly unknown[]>> =
         "在工作空间查到了多个可能的对象。"
       ]
     ],
+    "core.question.option.active_colleague": [
+      [
+        "text",
+        "仍在使用的同事"
+      ]
+    ],
+    "core.question.option.archived_colleague": [
+      [
+        "text",
+        "已归档的同事"
+      ]
+    ],
     "core.question.missing.lookup_ambiguous": [
       [
         "text",
@@ -3489,6 +3513,18 @@ export const CORE_MESSAGES: Record<string, Record<string, readonly unknown[]>> =
         "在工作空間查到了多個可能的對象。"
       ]
     ],
+    "core.question.option.active_colleague": [
+      [
+        "text",
+        "仍在使用的同事"
+      ]
+    ],
+    "core.question.option.archived_colleague": [
+      [
+        "text",
+        "已封存的同事"
+      ]
+    ],
     "core.question.missing.lookup_ambiguous": [
       [
         "text",
@@ -4705,6 +4741,8 @@ export const CORE_MESSAGE_PARAMS = {
   "core.question.explicit": [],
   "core.question.why.explicit": [],
   "core.question.why.lookup_ambiguous": [],
+  "core.question.option.active_colleague": [],
+  "core.question.option.archived_colleague": [],
   "core.question.missing.lookup_ambiguous": [],
   "core.question.continue": [],
   "core.question.stop": [],

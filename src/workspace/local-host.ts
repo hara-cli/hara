@@ -70,7 +70,7 @@ import { WorkspaceRealKeyLane, type ArkAcceptanceSlice } from "./real-key-provid
 import { WorkspaceContextReceipts } from "./context-receipts.js";
 import { WorkspaceContextAudit } from "./context-audit.js";
 import { pruneWorkspaceExecutionAudits, WorkspaceExecutionAudit } from "./execution-audit.js";
-import { prepareWorkspaceStartContext, WORKSPACE_START_CONTEXT_GOVERNANCE } from "./start-context.js";
+import { prepareWorkspaceStartContext, workspaceReferenceQuestionOptions, WORKSPACE_START_CONTEXT_GOVERNANCE } from "./start-context.js";
 import { prepareWorkspaceProjectLocations } from "./project-locations.js";
 import { WorkspaceColleagueReferences } from "./colleague-references.js";
 import { WorkspaceUserInteraction, workspacePermissionInteraction, workspaceQuestionOptions, type WorkspaceInteractionRequest, type WorkspaceUserQuestion } from "./user-interaction.js";
@@ -1847,7 +1847,14 @@ export class LocalWorkspaceHost {
     const explanation = question.reason === "lookup_ambiguous" ? { why: coreText("core.question.why.lookup_ambiguous", locale),
       missing: coreText("core.question.missing.lookup_ambiguous", locale) } : question.reason === "explicit"
       ? { why: coreText("core.question.why.explicit", locale), missing: question.question } : {};
-    return { ...question, ...explanation, ...(question.options.length ? { optionDetails: workspaceQuestionOptions(question) } : {}),
+    let optionDetails = workspaceQuestionOptions(question);
+    if (question.reason === "lookup_ambiguous" && question.options.length) {
+      try {
+        const references = new WorkspaceColleagueReferences(context.storage, () => context.resources.agents.references()).read();
+        optionDetails = workspaceReferenceQuestionOptions(question, references, context.resources.agents.list().mainAgentId, locale);
+      } catch { /* Legacy labels remain available if current roster evidence cannot be read. */ }
+    }
+    return { ...question, ...explanation, ...(optionDetails.length ? { optionDetails } : {}),
       ...(checked.length ? { checked } : {}), ...(question.reason === "tool_problem" ? {}
       : { step: boundWorkspaceText(value.task?.checkpoint?.blockedStep ?? value.task?.checkpoint?.currentStep ?? value.task?.objective ?? "", 600) }),
       ...(interactive && this.supportsQuestionDecisions(value) && canContinueWithAssumption(question) ? { canContinueWithAssumption: true as const } : {}),
@@ -1894,8 +1901,9 @@ export class LocalWorkspaceHost {
     const asks = this.interactionFor(context, value)?.pendingInteractions().filter(row => row.metadata.reason !== "lookup_missing") ?? [];
     return [...cards.map(card => workspacePermissionInteraction({ id: card.id, kind: card.kind, runId: card.runId, expiresAt: card.expiresAt, draft: { displayName: card.kind === "schedule_create" ? (card.draft as { title: string }).title : card.kind === "group_create" ? (card.draft as GroupCreateDraft).name : card.kind === "instruction_update" ? (card.draft as InstructionDraft).file : card.kind === "memory_promote" ? "Shared memory" : (card.draft as { displayName: string }).displayName } })), ...asks.map(ask => {
       if (pending?.id !== ask.requestId) return ask;
-      const { failures, choices, headingTarget, canContinueWithAssumption, why, missing, checked } = pending;
-      return { ...ask, metadata: { ...ask.metadata,
+      const { failures, choices, headingTarget, canContinueWithAssumption, why, missing, checked, optionDetails } = pending;
+      return { ...ask, ...(optionDetails ? { questions: ask.questions.map(question => ({ ...question, optionDetails })) } : {}),
+        metadata: { ...ask.metadata,
         ...(failures ? { failures, headingTarget } : {}), ...(choices ? { choices } : {}),
         ...(canContinueWithAssumption ? { canContinueWithAssumption } : {}),
         ...(why ? { why, missing } : {}), ...(checked ? { checked } : {}) } };

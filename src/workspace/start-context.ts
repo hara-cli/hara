@@ -7,7 +7,9 @@ import { redactSensitiveText } from "../security/secrets.js";
 import { readWorkspaceResourceText, type WorkspaceResourceStorage } from "./resource-context.js";
 import type { Tool } from "../tools/registry.js";
 import { exact, plain, text } from "./local-state.js";
-import { workspaceRenameTargetQuestion } from "./user-interaction.js";
+import { workspaceQuestionOptions, workspaceRenameTargetQuestion, type WorkspaceUserQuestion } from "./user-interaction.js";
+import { coreText } from "../i18n/messages.js";
+import type { Locale } from "../i18n/locale.js";
 import type { WorkspaceProjectLocations } from "./project-locations.js";
 import { distinctiveConversationTerm } from "./context-compaction.js";
 
@@ -35,6 +37,38 @@ export function boundContextUtf8(value: string, limit: number): string {
 }
 function clean(value: string, max: number): string {
   return boundContextUtf8(redactSensitiveText(sanitizeMemoryForPrompt(value).text).text, max);
+}
+function cleanReference(row: WorkspaceColleagueReference): WorkspaceColleagueReference {
+  return { ...row, name: clean(row.name, 384), aliases: row.aliases.slice(0, 64).map(alias => clean(alias, 384)),
+    ...(row.title ? { title: clean(row.title, 160) } : {}) };
+}
+function referenceLabel(row: WorkspaceColleagueReference): string {
+  const discriminator = row.aliases.find(alias => normalize(alias) !== normalize(row.name)) ?? row.agentId;
+  return `${boundContextUtf8(row.name, 120)} (${boundContextUtf8(discriminator, 120)})`;
+}
+
+export function workspaceReferenceQuestionOptions(question: WorkspaceUserQuestion, references: readonly WorkspaceColleagueReference[],
+  mainAgentId: string | null, locale: Locale) {
+  const options = workspaceQuestionOptions(question);
+  if (question.reason !== "lookup_ambiguous") return options;
+  const roster = new Map<string, WorkspaceColleagueReference | null>();
+  for (const row of references) {
+    if (row.mergedInto || row.agentId === mainAgentId || (row.state !== "active" && row.state !== "archived")) continue;
+    const label = referenceLabel(cleanReference(row));
+    roster.set(label, roster.has(label) ? null : row);
+  }
+  const active = options.filter(option => roster.get(option.label)?.state === "active");
+  // Rename accepts active colleagues only. General ambiguity and unmatched/stale choices have no recommendation.
+  const recommended = question.intent === "rename_target" && active.length === 1 && options.length >= 2
+    && new Set(options.map(option => option.label)).size === options.length
+    && options.every(option => roster.get(option.label)) ? active[0] : undefined;
+  const details = options.map(option => {
+    const state = roster.get(option.label)?.state;
+    return { ...option, ...(state ? { note: coreText(state === "active" ? "core.question.option.active_colleague" : "core.question.option.archived_colleague", locale) } : {}),
+      ...(option === recommended ? { recommended: true as const } : {}) };
+  });
+  const first = details.find(option => option.recommended);
+  return first ? [first, ...details.filter(option => option !== first)] : details;
 }
 /** Exact owner-composed personal source, never model paths, process HOME or account/team data.
  * Read-only: reject aliases/foreign owners and recheck every parent identity; never chmod/migrate. */
@@ -100,16 +134,11 @@ export function prepareWorkspaceStartContext(input: {
       catch (error: any) { if (error?.code !== "ENOENT") unavailable = true; }
     }
   });
-  const references = input.references.slice(0, 512).map(row => ({ ...row, name: clean(row.name, 384), aliases: row.aliases.slice(0, 64).map(alias => clean(alias, 384)),
-    ...(row.title ? { title: clean(row.title, 160) } : {}) }));
+  const references = input.references.slice(0, 512).map(cleanReference);
   const rename = workspaceRenameIntent(input.objective);
   const rosterTruncated = input.references.length > references.length || input.references.slice(0, 512).some(row => row.aliases.length > 64);
   truncated ||= rosterTruncated;
-  const label = (row: WorkspaceColleagueReference): string => {
-    const target = references.find(item => item.agentId === row.mergedInto) ?? row;
-    const discriminator = target.aliases.find(alias => normalize(alias) !== normalize(target.name)) ?? target.agentId;
-    return `${boundContextUtf8(target.name, 120)} (${boundContextUtf8(discriminator, 120)})`;
-  };
+  const label = (row: WorkspaceColleagueReference): string => referenceLabel(references.find(item => item.agentId === row.mergedInto) ?? row);
   const lookup = (query: string) => {
     const needle = normalize(query);
     // The new name is supplied by the user. Only the existing colleague needs resolution.

@@ -5,7 +5,7 @@ import fs from "node:fs";
 import { join } from "node:path";
 import { WorkspaceResources } from "../dist/workspace/resources.js";
 import { WorkspaceConversationStore } from "../dist/workspace/conversations.js";
-import { prepareWorkspaceStartContext } from "../dist/workspace/start-context.js";
+import { prepareWorkspaceStartContext, workspaceReferenceQuestionOptions } from "../dist/workspace/start-context.js";
 import { WorkspaceColleagueReferences } from "../dist/workspace/colleague-references.js";
 import {
   WorkspaceUserInteraction, assertWorkspaceInteractionDelivery, workspacePermissionInteraction, workspacePlanReviewInteraction, MAX_ASYNC_QUESTIONS,
@@ -50,7 +50,8 @@ test("async asks do not gate dispatch, cap at the limit, answer once, and close 
   assert.equal(a.interaction.question(), null); a.interaction.admit("workspace_write");
   const [view] = a.interaction.pendingInteractions();
   assert.deepEqual(view, { requestId: one.id, kind: "ask_user_question", delivery: "async",
-    questions: [{ question: "Which format?", header: "Format", options: ["PDF", "Markdown"] }],
+    questions: [{ question: "Which format?", header: "Format", options: ["PDF", "Markdown"],
+      optionDetails: [{ label: "PDF" }, { label: "Markdown" }] }],
     metadata: { reason: "explicit", taskId: one.taskId, runId: one.runId } });
   const rest = Array.from({ length: MAX_ASYNC_QUESTIONS - 1 }, (_, i) => a.interaction.requestAsync(`Question ${i}?`));
   assert.throws(() => a.interaction.requestAsync("One too many?"), /At most/);
@@ -108,6 +109,36 @@ test("an ambiguous rename target still opens a choice card and a double miss rem
   b.interaction.observe("workspace_context_lookup", JSON.stringify(plain.lookup("Mori")), false);
   b.interaction.observe("workspace_context_lookup", JSON.stringify(plain.lookup("Mori")), false);
   assert.equal(b.interaction.question(), null);
+});
+
+test("rename option notes come from the current roster and recommend only the sole eligible colleague", async t => {
+  const a = hostFixture(t, () => ({ text: "Unexpected provider request.", toolUses: [], stop: "end" }));
+  const ws = a.workspace.workspaceId, agents = a.host.context(ws).resources.agents;
+  const former = agents.create({ username: "former", profile: { displayName: "Mori" } }, agents.list().revision);
+  const renamed = agents.rename(former.agentId, "Former Mori", former.configRevision, former.agentEpoch);
+  await a.host.setAgentArchived(ws, renamed.agentId, true, renamed.configRevision, renamed.agentEpoch);
+  const current = agents.create({ username: "current", profile: { displayName: "Mori" } }, agents.list().revision);
+  const run = await a.host.start("client", ws, a.workspace.selectedAgentId, "Rename Mori to Aurora", randomUUID());
+  await a.host.wait(run.runId);
+  const before = a.host.snapshot(ws).conversation;
+  const question = before.pendingQuestion;
+  assert.equal(question.intent, "rename_target");
+  assert.deepEqual(question.options, ["Former Mori (former)", "Mori (current)"]);
+  assert.deepEqual(question.optionDetails, [
+    { label: "Mori (current)", note: "Active colleague", recommended: true },
+    { label: "Former Mori (former)", note: "Archived colleague" },
+  ]);
+  assert.deepEqual(before.pendingInteractions[0].questions[0].optionDetails, question.optionDetails);
+  assert.equal(a.turns.length, 0);
+  for (const ordinary of [{ ...question, reason: "explicit" }, { ...question, intent: undefined }]) {
+    assert.equal(workspaceReferenceQuestionOptions(ordinary, agents.references(), agents.list().mainAgentId, "en")
+      .some(option => option.recommended), false);
+  }
+  await a.host.setAgentArchived(ws, current.agentId, true, current.configRevision, current.agentEpoch);
+  const changed = a.host.snapshot(ws).conversation.pendingQuestion;
+  assert.equal(changed.id, question.id);
+  assert.deepEqual(changed.options, question.options);
+  assert(changed.optionDetails.every(option => option.note === "Archived colleague" && !option.recommended));
 });
 
 test("Host: a sync ask_user enters the unified channel with its header and stops dispatch", async t => {

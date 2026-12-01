@@ -59,6 +59,8 @@
   "core.question.explicit": "請補充繼續目前步驟所需的資訊。",
   "core.question.why.explicit": "這一步需要你決定，才能繼續。",
   "core.question.why.lookup_ambiguous": "在工作空間查到了多個可能的對象。",
+  "core.question.option.active_colleague": "仍在使用的同事",
+  "core.question.option.archived_colleague": "已封存的同事",
   "core.question.missing.lookup_ambiguous": "你指的是哪個對象。",
   "core.question.continue": "繼續",
   "core.question.stop": "停止",

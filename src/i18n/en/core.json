@@ -60,6 +60,8 @@
   "core.question.explicit": "Please provide the information needed to continue this step.",
   "core.question.why.explicit": "A decision from you is needed before work can continue.",
   "core.question.why.lookup_ambiguous": "The workspace found more than one possible match.",
+  "core.question.option.active_colleague": "Active colleague",
+  "core.question.option.archived_colleague": "Archived colleague",
   "core.question.missing.lookup_ambiguous": "Which match you meant.",
   "core.question.continue": "Continue",
   "core.question.stop": "Stop",
