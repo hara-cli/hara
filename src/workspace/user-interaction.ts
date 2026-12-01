@@ -7,6 +7,8 @@ import { exact, plain, text, UUID, WorkspaceJsonState } from "./local-state.js";
 import { sameWorkspaceResourceBinding, type WorkspaceResourceBinding, type WorkspaceResourceStorage } from "./resource-context.js";
 import type { WorkspaceRunBinding } from "./run-binding.js";
 import type { WorkspaceUsage } from "./conversations.js";
+import type { WorkspaceQuestionCheck, WorkspaceToolRecoveryAction } from "./question-decisions.js";
+import type { WorkspaceExecutionAudit } from "./execution-audit.js";
 
 export type WorkspaceQuestionReason = "lookup_missing" | "lookup_ambiguous" | "tool_problem" | "budget_warning" | "runaway_guard" | "explicit";
 /** Optional purpose of a question. rename_target: choose which existing colleague receives a requested new name. */
@@ -24,11 +26,16 @@ export type WorkspaceInteractionDelivery = "sync" | "async";
 export type WorkspaceInteractionDismissReason = "paused" | "aborted" | "run_ended" | "superseded";
 export interface WorkspaceAskUserQuestionRequest {
   requestId: string; kind: "ask_user_question"; delivery: WorkspaceInteractionDelivery;
-  questions: { question: string; header?: string; options: string[] }[];
-  metadata: { reason: WorkspaceQuestionReason; intent?: WorkspaceQuestionIntent; taskId: string; runId: string };
+  questions: { question: string; header?: string; options: string[]; optionDetails?: WorkspaceQuestionOption[] }[];
+  metadata: { reason: WorkspaceQuestionReason; intent?: WorkspaceQuestionIntent; taskId: string; runId: string;
+    failures?: ReturnType<WorkspaceExecutionAudit["recentToolFailures"]>; choices?: { action: WorkspaceToolRecoveryAction; recommended: boolean }[];
+    headingTarget?: string; canContinueWithAssumption?: true; why?: string; missing?: string; checked?: WorkspaceQuestionCheck[] };
 }
+export interface WorkspaceQuestionOption { label: string; note?: string; recommended?: true }
+export const workspaceQuestionOptions = (question: WorkspaceUserQuestion): WorkspaceQuestionOption[] =>
+  question.options.map(label => ({ label }));
 export interface WorkspacePermissionRequest {
-  requestId: string; kind: "permission"; delivery: "sync"; action: string; summary: string; metadata: { runId: string };
+  requestId: string; kind: "permission"; delivery: "sync"; action: string; summary: string; expiresAt?: string; metadata: { runId: string };
 }
 export interface WorkspacePlanReviewRequest {
   requestId: string; kind: "plan_review"; delivery: "sync"; plan: string; metadata: { taskId: string; runId: string };
@@ -46,13 +53,15 @@ export function assertWorkspaceInteractionDelivery(kind: WorkspaceInteractionKin
 }
 export function workspaceAskInteraction(q: WorkspaceUserQuestion): WorkspaceAskUserQuestionRequest {
   return { requestId: q.id, kind: "ask_user_question", delivery: q.delivery ?? "sync",
-    questions: [{ question: q.question, ...(q.header ? { header: q.header } : {}), options: [...q.options] }],
+    questions: [{ question: q.question, ...(q.header ? { header: q.header } : {}), options: [...q.options],
+      ...(q.options.length ? { optionDetails: workspaceQuestionOptions(q) } : {}) }],
     metadata: { reason: q.reason, ...(q.intent ? { intent: q.intent } : {}), taskId: q.taskId, runId: q.runId } };
 }
-export function workspacePermissionInteraction(card: { id: string; kind: string; runId: string; draft?: { displayName?: unknown } }): WorkspacePermissionRequest {
+export function workspacePermissionInteraction(card: { id: string; kind: string; runId: string; expiresAt?: string; draft?: { displayName?: unknown } }): WorkspacePermissionRequest {
   assertWorkspaceInteractionDelivery("permission", "sync");
   const name = typeof card.draft?.displayName === "string" ? card.draft.displayName : "";
-  return { requestId: card.id, kind: "permission", delivery: "sync", action: card.kind, summary: name ? `${card.kind}: ${name}` : card.kind, metadata: { runId: card.runId } };
+  return { requestId: card.id, kind: "permission", delivery: "sync", action: card.kind, summary: name ? `${card.kind}: ${name}` : card.kind,
+    ...(card.expiresAt ? { expiresAt: card.expiresAt } : {}), metadata: { runId: card.runId } };
 }
 /** plan_review has a reserved slot only; no Workspace producer or resolver exists yet. */
 export function workspacePlanReviewInteraction(): never {

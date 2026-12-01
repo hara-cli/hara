@@ -72,7 +72,8 @@ import { pruneWorkspaceExecutionAudits, WorkspaceExecutionAudit } from "./execut
 import { prepareWorkspaceStartContext, WORKSPACE_START_CONTEXT_GOVERNANCE } from "./start-context.js";
 import { prepareWorkspaceProjectLocations } from "./project-locations.js";
 import { WorkspaceColleagueReferences } from "./colleague-references.js";
-import { WorkspaceUserInteraction, workspacePermissionInteraction, type WorkspaceInteractionRequest, type WorkspaceUserQuestion } from "./user-interaction.js";
+import { WorkspaceUserInteraction, workspacePermissionInteraction, workspaceQuestionOptions, type WorkspaceInteractionRequest, type WorkspaceUserQuestion } from "./user-interaction.js";
+import { workspaceQuestionChecks, workspaceToolRecoveryChoices, type WorkspaceQuestionDecision } from "./question-decisions.js";
 import { boundWorkspaceText } from "./model-context.js";
 import { createWorkspaceProvider } from "./provider.js";
 import { legacyWorkspaceProviderFailure, WorkspaceProviderAdmissionError, WorkspaceProviderRecovery } from "./provider-recovery.js";
@@ -119,6 +120,10 @@ import { codexSessionPool } from "../agent-runtime/codex-session.js";
 import { codexThreadState, codexThreadView } from "./codex-thread.js";
 
 const ZERO_USAGE = (): WorkspaceUsage => ({ modelCalls: 0, toolCalls: 0, inputTokens: 0, outputTokens: 0 });
+const RECOVERY_READ_TOOLS = new Set(["workspace_read", "workspace_context_lookup", "workspace_memory_search", "workspace_project_memory", "agent_list"]);
+const stoppedToolProblem = (value: WorkspaceConversation) =>
+  value.attempt?.state === "cancelled" && value.task?.status === "blocked" && value.task.lastOutcome === "halted";
+const canContinueWithAssumption = (question: WorkspaceUserQuestion) => question.reason === "explicit" || question.reason === "lookup_ambiguous";
 /** Which runs may see the bounded recent view of their private conversation. Only a human's (ui/cli)
  * new task in a private conversation. Excluded, each for a stated reason:
  * - channel: a group run's audience is the channel, which carries its own transcript;
@@ -814,8 +819,8 @@ export class LocalWorkspaceHost {
     const participants = new Set(snapshot.turns.flatMap(turn => turn.replies
       .filter(reply => reply.started).map(reply => reply.agentId)));
     const questions = channel.memberIds.filter(agentId => participants.has(agentId)).flatMap(agentId => {
-      const value = new WorkspaceConversationStore(context.storage, agentId, channelId).read(), pendingQuestion = this.pendingUserQuestion(context, value);
-      const pendingInteractions = this.pendingInteractions(context, value, []);
+      const value = new WorkspaceConversationStore(context.storage, agentId, channelId).read(), pendingQuestion = this.pendingUserQuestion(context, value, false);
+      const pendingInteractions = this.pendingInteractions(context, value, [], false);
       if (!pendingQuestion && !pendingInteractions.length) return [];
       const live = value.task?.workspaceRunBinding ? this.jobs.get(value.task.workspaceRunBinding.runId) : undefined;
       return [{ agentId, displayName: context.resources.agents.get(agentId)?.identity.displayName ?? agentId,
@@ -1631,7 +1636,7 @@ export class LocalWorkspaceHost {
   }
   private resumeAdmission(context: WorkspaceHostContext, value: WorkspaceConversation, channelId?: string) {
     const binding = value.task?.workspaceRunBinding;
-    if (!binding || value.task?.status === "completed") return { allowed: false, reason: "no_resumable_task" };
+    if (!binding || value.task?.status === "completed" || stoppedToolProblem(value)) return { allowed: false, reason: "no_resumable_task" };
     const failure = this.resumeProviderFailure(context, value, channelId);
     if (failure) return { allowed: false, reason: failure };
     try { new WorkspaceTreeBudget(context.storage, binding.lineage.rootRunId ?? binding.runId, binding.budget, binding.lineage.depth === 1).assertResumeAdmission(value.runUsage); return { allowed: true, reason: null }; }
@@ -1741,16 +1746,29 @@ export class LocalWorkspaceHost {
     try { return new WorkspaceExecutionAudit(context.storage, runId, value.agentId).recentToolFailures(); }
     catch { return undefined; }
   }
+  private toolQuestionDetails(context: WorkspaceHostContext, value: WorkspaceConversation, question: WorkspaceUserQuestion, interactive = true): {
+    failures?: ReturnType<WorkspaceExecutionAudit["recentToolFailures"]>;
+    choices?: ReturnType<typeof workspaceToolRecoveryChoices>;
+    headingTarget?: string;
+  } {
+    const failures = this.toolQuestionFailures(context, value, question);
+    if (!failures?.length) return {};
+    const choices = interactive && this.supportsQuestionDecisions(value) ? workspaceToolRecoveryChoices(failures) : undefined;
+    return { failures, ...(choices ? { choices } : {}),
+      ...(failures.length === 1 ? { headingTarget: failures[0]!.target ?? failures[0]!.tool } : {}) };
+  }
+  private supportsQuestionDecisions(value: WorkspaceConversation) {
+    return !this.options.boundaryCommandControl && value.task?.workspaceRunBinding?.agent.runtimeId === "pi";
+  }
   private recoveryQuestion(context: WorkspaceHostContext, value: WorkspaceConversation) {
     const interaction = this.interactionFor(context, value);
     const question = interaction?.isDismissed() ? interaction.retainedQuestion() : null;
     if (!question) return null;
-    const failures = this.toolQuestionFailures(context, value, question);
     return { id: question.id, reason: question.reason, messageKey: question.messageKey,
       canContinue: question.reason === "tool_problem" && value.task?.status === "paused" && this.readOnlyToolRecovery(context, value, value.agentId),
-      ...(failures?.length ? { failures } : {}) };
+      ...this.toolQuestionDetails(context, value, question) };
   }
-  private pendingUserQuestion(context: WorkspaceHostContext, value: WorkspaceConversation) {
+  private pendingUserQuestion(context: WorkspaceHostContext, value: WorkspaceConversation, interactive = true) {
     const interaction = this.interactionFor(context, value); if (!interaction) return null;
     interaction.reconcile(value.task?.decisions);
     if (interaction.isDismissed() || interaction.retainedQuestion()?.reason === "lookup_missing") return null;
@@ -1759,10 +1777,17 @@ export class LocalWorkspaceHost {
       interaction.request("explicit", completion.dependency.detail, completion.dependency.options);
     }
     const question = interaction.question();
-    const failures = question && this.toolQuestionFailures(context, value, question);
-    return question ? { ...question, ...(question.reason === "tool_problem" ? {}
+    if (!question) return null;
+    const locale = replyCopyLanguage(value.task?.objective ?? "");
+    const checked = workspaceQuestionChecks(value.history);
+    const explanation = question.reason === "lookup_ambiguous" ? { why: coreText("core.question.why.lookup_ambiguous", locale),
+      missing: coreText("core.question.missing.lookup_ambiguous", locale) } : question.reason === "explicit"
+      ? { why: coreText("core.question.why.explicit", locale), missing: question.question } : {};
+    return { ...question, ...explanation, ...(question.options.length ? { optionDetails: workspaceQuestionOptions(question) } : {}),
+      ...(checked.length ? { checked } : {}), ...(question.reason === "tool_problem" ? {}
       : { step: boundWorkspaceText(value.task?.checkpoint?.blockedStep ?? value.task?.checkpoint?.currentStep ?? value.task?.objective ?? "", 600) }),
-      ...(failures?.length ? { failures } : {}) } : null;
+      ...(interactive && this.supportsQuestionDecisions(value) && canContinueWithAssumption(question) ? { canContinueWithAssumption: true as const } : {}),
+      ...this.toolQuestionDetails(context, value, question, interactive) };
   }
   pauseUserQuestion(clientId: string, workspaceId: string, agentId: string, questionId: string, channelId?: string) {
     if (channelId) this.channelView(clientId, workspaceId, channelId);
@@ -1800,10 +1825,17 @@ export class LocalWorkspaceHost {
     interaction.closeAsync(job.signal.aborted ? "aborted" : "run_ended");
     if (job.signal.aborted && interaction.question()) interaction.dismiss("aborted");
   }
-  private pendingInteractions(context: WorkspaceHostContext, value: WorkspaceConversation, cards: readonly LocalWorkspaceApproval[]): WorkspaceInteractionRequest[] {
-    this.pendingUserQuestion(context, value); // reconcile/materialize the retained sync ask first
+  private pendingInteractions(context: WorkspaceHostContext, value: WorkspaceConversation, cards: readonly LocalWorkspaceApproval[], interactive = true): WorkspaceInteractionRequest[] {
+    const pending = this.pendingUserQuestion(context, value, interactive);
     const asks = this.interactionFor(context, value)?.pendingInteractions().filter(row => row.metadata.reason !== "lookup_missing") ?? [];
-    return [...cards.map(card => workspacePermissionInteraction({ id: card.id, kind: card.kind, runId: card.runId, draft: { displayName: card.kind === "schedule_create" ? (card.draft as { title: string }).title : card.kind === "group_create" ? (card.draft as GroupCreateDraft).name : card.kind === "instruction_update" ? (card.draft as InstructionDraft).file : card.kind === "memory_promote" ? "Shared memory" : (card.draft as { displayName: string }).displayName } })), ...asks];
+    return [...cards.map(card => workspacePermissionInteraction({ id: card.id, kind: card.kind, runId: card.runId, expiresAt: card.expiresAt, draft: { displayName: card.kind === "schedule_create" ? (card.draft as { title: string }).title : card.kind === "group_create" ? (card.draft as GroupCreateDraft).name : card.kind === "instruction_update" ? (card.draft as InstructionDraft).file : card.kind === "memory_promote" ? "Shared memory" : (card.draft as { displayName: string }).displayName } })), ...asks.map(ask => {
+      if (pending?.id !== ask.requestId) return ask;
+      const { failures, choices, headingTarget, canContinueWithAssumption, why, missing, checked } = pending;
+      return { ...ask, metadata: { ...ask.metadata,
+        ...(failures ? { failures, headingTarget } : {}), ...(choices ? { choices } : {}),
+        ...(canContinueWithAssumption ? { canContinueWithAssumption } : {}),
+        ...(why ? { why, missing } : {}), ...(checked ? { checked } : {}) } };
+    })];
   }
   private questionCheckpoint(task: TaskExecution, question: WorkspaceUserQuestion): TaskExecution {
     if (task.status === "paused" && freshTaskCompletion(task)?.state === "awaiting_user"
@@ -2113,10 +2145,18 @@ export class LocalWorkspaceHost {
   async start(clientId: string, workspaceId: string, agentId: string, message: string, requestId: string, resume = false, parent?: LocalJob, parentSignal?: AbortSignal,
     origin: WorkspaceRequestOrigin = { source: "host", channel: "internal", clientId }, channel?: { id: string; context: string }, questionId?: string,
     scheduledConnection?: ScopedRunConnection, timing?: { receivedAt: number; client?: MessageTimingInput },
-    commandExecution?: { control: WorkspaceAgentCommandControl; intake: AgentCommandIntake }, assertTransport?: () => void, startFresh = false) {
+    commandExecution?: { control: WorkspaceAgentCommandControl; intake: AgentCommandIntake }, assertTransport?: () => void, startFresh = false,
+    decision?: WorkspaceQuestionDecision) {
     if (this.closing || this.updateLease || !messageBody(message) || !UUID.test(requestId)) throw new Error("invalid Workspace message or closing/updating Host");
     // The request keeps its original view while credentials are resolved and the run is admitted.
     const selectionEpoch = this.clients.get(clientId)?.epoch;
+    if (decision) {
+      const selection = this.clients.get(clientId);
+      assertTransport?.();
+      if (!resume || !questionId || channel || parent || origin.source !== "ui" || origin.channel !== "rpc"
+        || selection?.workspaceId !== workspaceId || selection.agentId !== agentId || selection.channelId)
+        throw new Error("Workspace question decision belongs to another view");
+    }
     if (this.lifecycleChanges.has(JSON.stringify([workspaceId, agentId]))) throw new Error("Colleague lifecycle is changing; no new attempt admitted");
     if (this.options.boundaryCommandControl && !commandExecution) throw new AgentBoundaryContractError("AUTHORITY_UNVERIFIED", "control.commandRequired");
     const commandFacts = commandExecution && agentCommandIntakeFacts(commandExecution.intake, commandExecution.control);
@@ -2142,7 +2182,8 @@ export class LocalWorkspaceHost {
     const bareContinue = /^(?:\/continue|continue|resume|go on|继续|繼續|继续原任务|繼續原任務)[.!。！]?$/iu.test(message.trim());
     const isContinue = !startFresh && !commandExecution && (message.trim() === "/continue" || !questionId && (bareContinue || requestsTaskContinuation(message)));
     resume ||= isContinue; // A typed command must not silently open a new task/budget.
-    const store = new WorkspaceConversationStore(context.storage, agentId, channel?.id), digest = createHash("sha256").update(canonical(startFresh ? [message, resume, "fresh"] : questionId ? [message, resume, questionId] : [message, resume])).digest("hex");
+    const store = new WorkspaceConversationStore(context.storage, agentId, channel?.id), digest = createHash("sha256").update(canonical(decision
+      ? [message, resume, questionId, decision] : startFresh ? [message, resume, "fresh"] : questionId ? [message, resume, questionId] : [message, resume])).digest("hex");
     if (commandFacts && (commandFacts.command.operation.action !== "task.dispatch" || !UUID.test(commandFacts.command.operation.taskId)
       || commandFacts.command.operation.conversationId !== store.sessionId)) throw new AgentBoundaryContractError("RUNTIME_UNSUPPORTED", "control.target");
     const duplicate = store.read().requests.find(request => request.requestId === requestId);
@@ -2166,6 +2207,7 @@ export class LocalWorkspaceHost {
       if ([...this.jobs.values()].some(job => !job.closed && job.workspaceId === workspaceId && job.store.sessionId === store.sessionId)) throw new Error("Agent is still running or draining");
       lease = WorkspaceSessionLease.acquire(context.storage, store.sessionId);
       let value = store.read(); // lock BEFORE loading the resumable state
+      if (resume && stoppedToolProblem(value)) throw new Error("This Workspace task was stopped; start a new task");
       const pendingQuestion = this.pendingUserQuestion(context, value);
       const savedInteraction = this.interactionFor(context, value);
       const retainedQuestion = savedInteraction?.retainedQuestion();
@@ -2180,6 +2222,37 @@ export class LocalWorkspaceHost {
         : paused?.reason === "tool_problem" ? paused : null);
       if (questionId && (!resume || answerableQuestion?.id !== questionId || isContinue)) {
         throw new Error("Workspace question changed or has no answer; refresh before answering");
+      }
+      let readOnlyRecovery = false;
+      if (decision?.kind === "continue_with_assumption") {
+        if (!pendingQuestion || !canContinueWithAssumption(pendingQuestion)) throw new Error("This Workspace question requires a direct answer");
+        // An assumption resolves the question, but is not a confirmation to invoke a side effect.
+        if (!this.supportsQuestionDecisions(value)) throw new Error("Assumption continuation requires the Pi runtime");
+        readOnlyRecovery = true;
+      } else if (decision?.kind === "tool_problem") {
+        if (answerableQuestion?.reason !== "tool_problem") throw new Error("This Workspace question is not a tool failure");
+        const { choices, failures } = this.toolQuestionDetails(context, value, answerableQuestion);
+        if (!choices?.some(choice => choice.action === decision.action)) throw new Error("This Workspace tool recovery is unavailable");
+        if (decision.action === "stop") {
+          const task = value.task!;
+          const waiting = { ...task, status: "running" as const };
+          const answered = recordAwaitingTaskDecision(finishTaskExecution(this.questionCheckpoint(waiting, answerableQuestion), { status: "completed" })!,
+            message, new Date(), questionId);
+          if (!answered.ok) throw new Error(answered.reason);
+          const stopped = finishTaskExecution(answered.task, undefined, [], true)!;
+          const { completion: _completion, blockedStep: _blocked, nextStep: _next, blockReason: _reason, ...retained } = stopped.checkpoint!;
+          value.task = { ...stopped, status: "blocked", lastOutcome: "halted", checkpoint: retained };
+          value.history.push({ role: "user", content: message });
+          if (value.attempt) value.attempt = { ...value.attempt, state: "cancelled", endedAt: new Date().toISOString() };
+          const runId = task.workspaceRunBinding!.runId;
+          value.requests.push({ requestId, digest, taskId: task.id, runId });
+          store.save(value.revision, value);
+          journal.settle(requestId, "accepted", { taskId: task.id, runId });
+          savedInteraction!.answer(questionId!);
+          lease.release(); this.changed(workspaceId, agentId); return { runId, duplicate: false };
+        }
+        readOnlyRecovery = decision.action === "retry" || decision.action === "retry_all" || decision.action === "check_outcome"
+          || Boolean(failures?.some(failure => failure.outcome === "unknown"));
       }
       const discardPaused = !questionId && bareContinue && paused?.reason === "tool_problem"
         && this.readOnlyToolRecovery(context, value, agentId);
@@ -2400,7 +2473,8 @@ export class LocalWorkspaceHost {
       const configuration = context.resources.agents.resolveTask(binding.agent);
       const tools = (commandExecution ? localWorkspaceFileTools(binding.project.root, () => { assertWorkspaceRunAdmission(owned.permit, owned.options!, binding.agent.runtimeId); },
         { legacyProject: context.project, ownHome: context.homes.path(agentId), beginWrite: () => beginWorkspaceHostWrite(context.project), onWrite: () => invalidateWorkspaceNativeEvidenceForHostWrite(context.project) }) : this.jobTools(owned, agent, folderAccessNotice, connection.apiKey))
-        .filter(tool => (!commandExecution || isWorkspaceScopedFileTool(tool))
+        .filter(tool => (!readOnlyRecovery || RECOVERY_READ_TOOLS.has(tool.name) && tool.kind === "read" && !tool.classify && tool.trustBoundary !== "external")
+        && (!commandExecution || isWorkspaceScopedFileTool(tool))
         && legacyPolicyAllowsTool(configuration.toolPolicy, tool.name, tool.kind));
       const agentBoundary = commandExecution ? createAgentBoundaryExecutionGate({ binding, authority: this.authorityForContext(context),
         grant: commandExecution.control.executionGrant(binding.runId), control: commandExecution.control,

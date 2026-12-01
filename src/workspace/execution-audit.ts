@@ -155,7 +155,7 @@ export class WorkspaceExecutionAudit {
       const earlier = rows.slice(0, rows.indexOf(row) + 1).filter(call => call.name === row.name);
       const attempts = key && earlier.every(call => call.actionKey?.slice(0, 32) === key.slice(0, 32))
         ? earlier.filter(call => call.actionKey === key).length : null;
-      return [{ tool: row.name, call: row.call, lastAt: row.endedAt, durationMs: row.durationMs, attempts,
+      return [{ tool: row.name, call: row.call, lastAt: row.endedAt, durationMs: row.durationMs, attempts, technicalCode: row.error,
         ...(row.toolFailure ?? { action: "other" as const, cause: "unclassified" as const, outcome: "unknown" as const, retryable: false }) }];
     });
   }

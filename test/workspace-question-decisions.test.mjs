@@ -1,0 +1,130 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { parseWorkspaceQuestionDecision, workspaceQuestionDecisionMessage, workspaceToolRecoveryChoices } from "../dist/workspace/question-decisions.js";
+import { hostFixture, tools } from "./helpers/workspace-user-interaction.mjs";
+import { fixture as colleagueRpcFixture } from "./helpers/workspace-colleague-rpc.mjs";
+
+const failures = () => tools(["workspace_write", { path: "/denied-one", content: "test" }],
+  ["workspace_write", { path: "../denied-two", content: "test" }]);
+const done = { text: "Here is the evidence I could verify.", toolUses: [], stop: "end" };
+
+function decide(fixture, questionId, raw, requestId = randomUUID(), clientId = "client") {
+  const { workspace, host } = fixture;
+  const decision = parseWorkspaceQuestionDecision(raw);
+  return host.start(clientId, workspace.workspaceId, workspace.selectedAgentId, workspaceQuestionDecisionMessage(decision), requestId, true,
+    undefined, undefined, { source: "ui", channel: "rpc", clientId },
+    undefined, questionId, undefined, undefined, undefined, undefined, false, decision);
+}
+
+async function start(fixture) {
+  const { workspace, host } = fixture;
+  const run = await host.start("client", workspace.workspaceId, workspace.selectedAgentId, "Write the synthetic report", randomUUID());
+  await host.wait(run.runId);
+  return { runId: run.runId, conversation: host.snapshot(workspace.workspaceId).conversation };
+}
+
+test("recovery only recommends a known retryable read before the third attempt", () => {
+  const transient = { retryable: true, attempts: 2, outcome: "failed" };
+  const verify = { retryable: false, attempts: null, outcome: "unknown" };
+  const choices = rows => workspaceToolRecoveryChoices(rows).map(row => row.action);
+  assert.deepEqual(choices([transient]), ["retry", "change_approach", "skip_step", "stop"]);
+  assert.deepEqual(choices([transient, transient]), ["change_approach", "retry_all", "skip_step", "stop"]);
+  assert.deepEqual(choices([transient, verify]), ["check_outcome", "skip_step", "stop"]);
+  assert.deepEqual(choices([{ ...transient, attempts: 3 }]), ["change_approach", "skip_step", "stop"]);
+  assert.deepEqual(choices([{ ...transient, attempts: null }]), ["change_approach", "skip_step", "stop"]);
+  assert.equal(workspaceToolRecoveryChoices([]), undefined);
+  assert.deepEqual(workspaceToolRecoveryChoices([transient]).filter(row => row.recommended).map(row => row.action), ["retry"]);
+  assert.throws(() => parseWorkspaceQuestionDecision({ kind: "tool_problem", action: "constructor" }));
+  assert.throws(() => parseWorkspaceQuestionDecision({ kind: "tool_problem", action: "check_outcome", path: "target" }));
+});
+
+test("checking an unknown outcome keeps the same run and cannot dispatch a write", async t => {
+  const a = hostFixture(t, n => n === 1 ? failures() : n === 2
+    ? tools(["workspace_write", { path: "must-not-exist", content: "test" }]) : done);
+  const { runId, conversation } = await start(a);
+  const q = conversation.pendingQuestion;
+  assert.equal(q?.reason, "tool_problem", JSON.stringify(conversation.history));
+  assert.equal(q.failures.length, 2);
+  assert(q.failures.every(row => row.technicalCode === "thrown"));
+  assert.equal(q.step, undefined);
+  assert.deepEqual(q.choices.map(row => row.action), ["check_outcome", "skip_step", "stop"]);
+  assert.deepEqual(conversation.pendingInteractions[0].metadata.choices, q.choices);
+  await assert.rejects(decide(a, q.id, { kind: "tool_problem", action: "retry" }), /unavailable/);
+  await assert.rejects(decide(a, q.id, { kind: "continue_with_assumption", assumption: "Unknown" }), /direct answer/);
+  await assert.rejects(decide(a, q.id, { kind: "tool_problem", action: "check_outcome" }, randomUUID(), "unselected"), /another view/);
+  assert.equal(a.turns.length, 1);
+  const requestId = randomUUID(), decision = { kind: "tool_problem", action: "check_outcome" };
+  const verified = await decide(a, q.id, decision, requestId);
+  await a.host.wait(verified.runId);
+  assert.equal(verified.runId, runId);
+  assert(!a.turns[1].tools.some(tool => tool.name === "workspace_write"));
+  assert.equal(existsSync(join(a.root, "project", a.workspace.workspaceId, "must-not-exist")), false);
+  assert.equal((await decide(a, q.id, decision, requestId)).duplicate, true);
+  await assert.rejects(decide(a, q.id, decision), /changed|no answer/);
+});
+
+test("stopping retains history and leaves no resumable attempt or provider call", async t => {
+  const a = hostFixture(t, failures);
+  const { runId, conversation } = await start(a);
+  assert(conversation.pendingQuestion, JSON.stringify(conversation.history));
+  assert.equal((await decide(a, conversation.pendingQuestion.id, { kind: "tool_problem", action: "stop" })).runId, runId);
+  const { workspace: ws } = a;
+  const after = a.host.snapshot(ws.workspaceId).conversation;
+  assert.equal(after.state, "cancelled");
+  assert.equal(after.pendingQuestion, null);
+  assert.equal(after.recoveryQuestion, null);
+  assert.equal(after.resumeAdmission.allowed, false);
+  assert(after.history.some(row => row.role === "user" && row.content === "Write the synthetic report"));
+  await assert.rejects(a.host.start("client", ws.workspaceId, ws.selectedAgentId, "/continue", randomUUID(), true), /task was stopped/);
+  assert.equal(a.turns.length, 1);
+});
+
+test("an explicit assumption is retained with the question and gives no write authority", async t => {
+  const a = hostFixture(t, n => {
+    if (n === 1) return tools(["workspace_memory_search", { query: "Private synthetic query" }]);
+    if (n === 2) return tools(["ask_user", { question: "Which source should be used?", options: ["March roster", "April roster"],
+      checked: [{ query: "forged", source: "forged", result: "resolved" }] }]);
+    return done;
+  });
+  const { runId, conversation } = await start(a);
+  assert.equal(conversation.pendingQuestion.canContinueWithAssumption, true);
+  assert.equal(conversation.pendingQuestion.missing, "Which source should be used?");
+  assert.match(conversation.pendingQuestion.why, /decision from you/);
+  assert.deepEqual(conversation.pendingQuestion.optionDetails, [{ label: "March roster" }, { label: "April roster" }]);
+  const checked = [{ source: "workspace_memory_search", query: null, result: "missing" }];
+  assert.deepEqual(conversation.pendingQuestion.checked, checked);
+  assert.deepEqual(conversation.pendingInteractions[0].metadata.checked, checked);
+  const continued = await decide(a, conversation.pendingQuestion.id, { kind: "continue_with_assumption", assumption: "The March roster is provisional." });
+  await a.host.wait(continued.runId);
+  assert.equal(continued.runId, runId);
+  assert(a.turns[2].history.some(row => row.role === "user" && row.content.includes("The March roster is provisional.")));
+  assert(!a.turns[2].tools.some(tool => tool.name === "workspace_write"));
+  assert.equal(a.host.snapshot(a.workspace.workspaceId).conversation.pendingQuestion, null);
+});
+
+test("the decision RPC requires the current resource generation, selected view and typed input", async t => {
+  const a = await colleagueRpcFixture(t);
+  const agentId = a.a.agentId;
+  const selected = await a.select(agentId);
+  const agent = selected.agents.find(row => row.agentId === agentId);
+  await a.rpc("workspace.agents.setPermissionTier", { ...a.scope, agentId, permissionTier: "controlled",
+    agentEpoch: agent.agentEpoch, configRevision: agent.configRevision });
+  a.setAction({ name: "ask_user", input: { question: "Which source should be used?" } });
+  const first = await a.send("Summarize the report");
+  const q = (await a.settle()).conversation.pendingQuestion;
+  assert(q);
+  const decide = overrides => a.rpc("workspace.session.decide", { ...a.scope, agentId,
+    questionId: q.id, requestId: randomUUID(),
+    decision: { kind: "continue_with_assumption", assumption: "Use the available summary." }, ...overrides });
+  await assert.rejects(decide({ expectedGeneration: randomUUID() }), /generation|binding|refresh|resource/i);
+  await assert.rejects(decide({ decision: { kind: "continue_with_assumption", assumption: "Use it", approved: true } }), /decision/i);
+  await a.select(a.b.agentId);
+  await assert.rejects(decide({}), /another view/);
+  await a.select(agentId);
+  a.setAction(null);
+  assert.equal((await decide({})).runId, first.runId);
+  assert.equal((await a.settle()).conversation.pendingQuestion, null);
+});

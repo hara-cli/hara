@@ -395,6 +395,24 @@ export const CORE_MESSAGES: Record<string, Record<string, readonly unknown[]>> =
         "Please provide the information needed to continue this step."
       ]
     ],
+    "core.question.why.explicit": [
+      [
+        "text",
+        "A decision from you is needed before work can continue."
+      ]
+    ],
+    "core.question.why.lookup_ambiguous": [
+      [
+        "text",
+        "The workspace found more than one possible match."
+      ]
+    ],
+    "core.question.missing.lookup_ambiguous": [
+      [
+        "text",
+        "Which match you meant."
+      ]
+    ],
     "core.question.continue": [
       [
         "text",
@@ -1465,6 +1483,24 @@ export const CORE_MESSAGES: Record<string, Record<string, readonly unknown[]>> =
         "请补充继续当前步骤所需的信息。"
       ]
     ],
+    "core.question.why.explicit": [
+      [
+        "text",
+        "这一步需要你决定，才能继续。"
+      ]
+    ],
+    "core.question.why.lookup_ambiguous": [
+      [
+        "text",
+        "在工作空间查到了多个可能的对象。"
+      ]
+    ],
+    "core.question.missing.lookup_ambiguous": [
+      [
+        "text",
+        "你指的是哪个对象。"
+      ]
+    ],
     "core.question.continue": [
       [
         "text",
@@ -2529,6 +2565,24 @@ export const CORE_MESSAGES: Record<string, Record<string, readonly unknown[]>> =
         "請補充繼續目前步驟所需的資訊。"
       ]
     ],
+    "core.question.why.explicit": [
+      [
+        "text",
+        "這一步需要你決定，才能繼續。"
+      ]
+    ],
+    "core.question.why.lookup_ambiguous": [
+      [
+        "text",
+        "在工作空間查到了多個可能的對象。"
+      ]
+    ],
+    "core.question.missing.lookup_ambiguous": [
+      [
+        "text",
+        "你指的是哪個對象。"
+      ]
+    ],
     "core.question.continue": [
       [
         "text",
@@ -3279,6 +3333,9 @@ export const CORE_MESSAGE_PARAMS = {
   "core.question.budget_warning": [],
   "core.question.runaway_guard": [],
   "core.question.explicit": [],
+  "core.question.why.explicit": [],
+  "core.question.why.lookup_ambiguous": [],
+  "core.question.missing.lookup_ambiguous": [],
   "core.question.continue": [],
   "core.question.stop": [],
   "core.question.rename": [
