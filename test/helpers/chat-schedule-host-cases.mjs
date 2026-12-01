@@ -58,6 +58,8 @@ async function fixture(events, repeat) {
       } });
     } });
   const workspace = host.createWorkspace("Fixture", host.list().revision), workspaceId = workspace.workspaceId, agentId = workspace.selectedAgentId;
+  const agents = host.context(workspaceId).resources.agents, agent = agents.get(agentId);
+  agents.setPermissionTier(agentId, "controlled", agent.configRevision, agent.agentEpoch);
   await host.configureConnection(workspaceId, { ...SYNTHETIC_CONNECTION }, 0); host.select("client", workspaceId, host.list().revision);
   return { host, workspaceId, agentId };
 }
