@@ -29,7 +29,7 @@ export interface WorkspaceAskUserQuestionRequest {
   questions: { question: string; header?: string; options: string[]; optionDetails?: WorkspaceQuestionOption[] }[];
   metadata: { reason: WorkspaceQuestionReason; intent?: WorkspaceQuestionIntent; taskId: string; runId: string;
     failures?: ReturnType<WorkspaceExecutionAudit["recentToolFailures"]>; choices?: { action: WorkspaceToolRecoveryAction; recommended: boolean }[];
-    headingTarget?: string; canContinueWithAssumption?: true; why?: string; missing?: string; checked?: WorkspaceQuestionCheck[] };
+    headingTarget?: string; displayId?: string; canContinueWithAssumption?: true; why?: string; missing?: string; checked?: WorkspaceQuestionCheck[] };
 }
 export interface WorkspaceQuestionOption { label: string; note?: string; recommended?: true }
 export const workspaceQuestionOptions = (question: WorkspaceUserQuestion): WorkspaceQuestionOption[] =>
@@ -268,7 +268,7 @@ export class WorkspaceUserInteraction {
     if (this.retainedQuestion()) throw new Error("Workspace is waiting for the user's answer; no action was dispatched");
     if (this.lookupBatch && !LOOKUPS.has(name) && name !== "ask_user") throw new Error("Resolve context in a separate lookup batch before executing other tools");
   }
-  observe(name: string, result: unknown, failed: boolean): void {
+  observe(name: string, result: unknown, failed: boolean, confirmedRetry = false): void {
     if (!failed && name === "workspace_context_lookup") {
       let parsed: Record<string, unknown> = {};
       try { const value: unknown = JSON.parse(typeof result === "string" ? result : ""); if (plain(value)) parsed = value; } catch { /* A malformed lookup is not proof of resolution. */ }
@@ -289,7 +289,7 @@ export class WorkspaceUserInteraction {
       return;
     }
     const s = this.state.read(); if (s.question) return;
-    const next = this.state.update(s.revision, value => ({ ...value, failures: Math.min(2, value.failures + 1) }));
+    const next = this.state.update(s.revision, value => ({ ...value, failures: confirmedRetry ? 2 : Math.min(2, value.failures + 1) }));
     if (next.failures >= 2) this.request("tool_problem");
   }
 }

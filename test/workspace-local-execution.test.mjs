@@ -212,6 +212,7 @@ test("governed tool failures retain safe per-call facts without retrying side ef
   const raw = JSON.stringify(persisted);
   for (const forbidden of ["/private/example", ".env", privateText, "raw tool reply"]) assert(!raw.includes(forbidden));
   assert(audit.recentToolFailures().every(row => row.attempts === null));
+  assert.equal(audit.recentToolProblem().displayId, undefined);
  } finally { await a.close(); }
 });
 
@@ -231,8 +232,23 @@ test("blocked-card counts follow the same scoped file action across other succes
   await assert.rejects(run("directory-a/report.txt", true));
   const details = () => audit.recentToolFailures().map(({ call, attempts, target, retryable }) => [call, attempts, target, retryable]);
   assert.deepEqual(details(), [[3, 1, "report.txt", true], [4, 2, "report.txt", true]]);
+  const combined = audit.recentToolProblem();
+  assert.match(combined.displayId, /^[a-f0-9]{64}$/);
+  assert.equal(combined.retryActionKey, undefined);
   await assert.rejects(run("./directory-a/report.txt", true));
   assert.deepEqual(details(), [[5, 3, "report.txt", true]]);
+  const firstId = audit.recentToolProblem().displayId;
+  assert.notEqual(firstId, combined.displayId);
+  await run("other.txt", false);
+  await assert.rejects(run("directory-a/report.txt", true));
+  assert.equal(audit.recentToolProblem().displayId, firstId);
+  await assert.rejects(run("directory-b/report.txt", true));
+  assert.equal(audit.recentToolProblem().displayId, combined.displayId);
+  await assert.rejects(run("directory-b/report.txt", true));
+  assert.notEqual(audit.recentToolProblem().displayId, firstId);
+  await run("directory-a/report.txt", false);
+  await assert.rejects(run("directory-a/report.txt", true));
+  assert.notEqual(audit.recentToolProblem().displayId, firstId);
   assert(audit.recentToolFailures().every(row => !("actionKey" in row)));
   assert(!JSON.stringify(audit.read()).includes("directory-a"));
  } finally { await a.close(); }

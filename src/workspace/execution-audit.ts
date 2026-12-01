@@ -1,4 +1,4 @@
-import { createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { join, normalize } from "node:path";
 import { withPrivateStateLockSync } from "../security/private-state.js";
 import { readdirSync, rmSync } from "./resource-fs.js";
@@ -149,9 +149,14 @@ export class WorkspaceExecutionAudit {
   }
 
   recentToolFailures() {
-    const rows = this.read().operations.filter(row => row.kind === "tool");
+    return this.recentToolProblem().failures;
+  }
+
+  recentToolProblem() {
+    const audit = this.read();
+    const rows = audit.operations.filter(row => row.kind === "tool");
     const errors = this.recentToolErrors(rows);
-    return errors.flatMap((row, index) => {
+    const failures = errors.flatMap((row, index) => {
       const key = row.actionKey;
       if (key && errors.slice(index + 1).some(later => later.actionKey === key)) return [];
       const earlier = rows.slice(0, rows.indexOf(row) + 1).filter(call => call.name === row.name);
@@ -160,6 +165,24 @@ export class WorkspaceExecutionAudit {
       return [{ tool: row.name, call: row.call, lastAt: row.endedAt, durationMs: row.durationMs, attempts, technicalCode: row.error,
         ...(row.toolFailure ?? { action: "other" as const, cause: "unclassified" as const, outcome: "unknown" as const, retryable: false }) }];
     });
+    const readKeys = errors.flatMap(row => row.name === "workspace_read" && row.actionKey
+      && row.toolFailure?.action === "read" && row.toolFailure.outcome === "failed" ? [row.actionKey] : []);
+    if (!readKeys.length || readKeys.length !== errors.length) return { failures, displayId: undefined, retryActionKey: undefined };
+
+    // The path alone identifies a scoped read. Writes and comparisons can have other operands.
+    // A successful read closes that incident; other tools do not change its display identity.
+    const keys = [...new Set(readKeys)].sort();
+    const lastSuccess = new Map<string, number>();
+    for (const row of rows) {
+      if (row.actionKey && row.outcome === "completed") lastSuccess.set(row.actionKey, row.call);
+    }
+    const incidents = keys.map(key => [key, lastSuccess.get(key) ?? 0]);
+    const displayId = createHash("sha256").update(JSON.stringify([audit.runId, incidents])).digest("hex");
+    return { failures, displayId, retryActionKey: keys.length === 1 ? keys[0] : undefined };
+  }
+
+  matchesReadAction(runId: string, tool: Tool | undefined, input: unknown, expected: string) {
+    return tool?.name === "workspace_read" && this.fileActionKey(runId, tool, input) === expected;
   }
 
   private fileActionKey(runId: string, tool: Tool | undefined, input: unknown): string | undefined {

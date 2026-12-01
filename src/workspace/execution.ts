@@ -86,6 +86,7 @@ interface PermitState {
   firstStageToken: boolean;
   onRuntimeStageChanged?: () => void;
   interaction?: WorkspaceUserInteraction;
+  retryActionKey?: string;
   onQuestion?: (question: WorkspaceUserQuestion) => void;
   onInteractionChanged?: () => void;
   interactionUsage?: () => Readonly<WorkspaceUsage>;
@@ -167,6 +168,7 @@ export function createWorkspaceRunPermit(input: {
   onNativeRisks?(risks: readonly RuntimeRiskEvent[]): void;
   compactionSource?(): WorkspaceConversation;
   interaction?: WorkspaceUserInteraction;
+  retryActionKey?: string;
   onQuestion?(question: WorkspaceUserQuestion): void;
   /** Host view refresh after an ask card is posted (async cards do not pass through a checkpoint). */
   onInteractionChanged?(): void;
@@ -308,7 +310,7 @@ export function createWorkspaceRunPermit(input: {
   };
   state = { completionEvidence: createWorkspaceCompletionEvidence(input.storage, binding, input.completionRecovery), nativeConversationSafe: true, compactionSource: input.compactionSource, onNativeRisks: input.onNativeRisks, storage: input.storage, assertLive, provider, cwd, managedProject, ...(managedProject ? { managedLegacyRoot: legacyRoot, legacyManagedProject } : {}), hasLegacyToolPolicy: Boolean(input.resources.agents.resolveTask(binding.agent).toolPolicy), stateHome, signal: input.signal, tools: new Set(input.toolNames), usage: { ...input.usage },
     updateUsage: input.updateUsage, pending: new Set(), lease: input.lease, retired: false, started: false, wakeChars: 0,
-    interaction: input.interaction, onQuestion: input.onQuestion, onInteractionChanged: input.onInteractionChanged, interactionUsage: input.interactionUsage, startedAt: started, toolTail: Promise.resolve(),
+    interaction: input.interaction, retryActionKey: input.retryActionKey, onQuestion: input.onQuestion, onInteractionChanged: input.onInteractionChanged, interactionUsage: input.interactionUsage, startedAt: started, toolTail: Promise.resolve(),
     audit: new WorkspaceExecutionAudit(input.storage, binding.runId, binding.agent.agentId),
     runtimeStages: input.runtimeStages, messageTiming: input.messageTiming, firstStageToken: false, onRuntimeStageChanged: input.onRuntimeStageChanged,
     ...(input.modelHistory ? { modelHistory: { ...input.modelHistory,
@@ -523,6 +525,8 @@ export function executeWorkspaceTool<T>(permit: WorkspaceRunPermit, name: string
     publishUsage(state, { toolCalls: 1 });
     const tool = selectedTool?.name === name ? selectedTool : state.options?.extraTools?.find(tool => tool.name === name);
     const auditIndex = state.audit.start("tool", state.usage.toolCalls, name, tool, toolInput), callStarted = performance.now();
+    const confirmedRetry = state.retryActionKey !== undefined && state.audit.matchesReadAction(permit.binding.runId, tool, toolInput, state.retryActionKey);
+    if (confirmedRetry) state.retryActionKey = undefined;
     const targetLabel = runtimeToolTargetLabel(name, toolInput);
     const endStage = runtimeStageObserve(state, () => state.runtimeStages?.beginEvent("tool_call", {
       call: state.usage.toolCalls, toolName: name, ...(targetLabel ? { targetLabel } : {}), ...(tool?.kind === "exec" ? { command: true } : {}),
@@ -535,7 +539,7 @@ export function executeWorkspaceTool<T>(permit: WorkspaceRunPermit, name: string
         ? await state.boundaryExecution.runTool(name, toolInput, toolCallId, input => execute(input), toolFailed)
         : await execute(toolInput);
       const failed = Boolean(toolFailed?.(result) || (typeof result === "string" && /^Error:/i.test(result)));
-      state.interaction?.observe(name, result, failed);
+      state.interaction?.observe(name, result, failed, confirmedRetry && !state.signal.aborted);
       outcome = failed ? "error" : "completed"; errorKind = failed ? "tool_error" : null; return result;
     } catch (error) {
       failureError = error;
@@ -543,7 +547,7 @@ export function executeWorkspaceTool<T>(permit: WorkspaceRunPermit, name: string
         // An authorization request is neither a successful tool nor a tool_problem strike.
         errorKind = "tool_error";
       } else {
-        state.interaction?.observe(name, undefined, true);
+        state.interaction?.observe(name, undefined, true, confirmedRetry && !state.signal.aborted);
       }
       throw error;
     } finally {

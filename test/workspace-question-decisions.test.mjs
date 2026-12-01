@@ -7,6 +7,7 @@ import { LocalWorkspaceHost } from "../dist/workspace/local-host.js";
 import { WorkspaceConversationStore } from "../dist/workspace/conversations.js";
 import { WorkspaceRequestJournal } from "../dist/workspace/request-journal.js";
 import { parseChatScheduleTime } from "../dist/workspace/chat-schedule.js";
+import { decorateWorkspaceScopedTool } from "../dist/workspace/scoped-tool-binding.js";
 import { parseWorkspaceQuestionDecision, requestsRecoveryContinuation, workspaceQuestionDecisionMessage, workspaceToolRecoveryChoices } from "../dist/workspace/question-decisions.js";
 import { hostFixture, tools } from "./helpers/workspace-user-interaction.mjs";
 import { fixture as colleagueRpcFixture } from "./helpers/workspace-colleague-rpc.mjs";
@@ -56,6 +57,47 @@ test("recovery only recommends a known retryable read before the third attempt",
   assert.deepEqual(workspaceToolRecoveryChoices([transient]).filter(row => row.recommended).map(row => row.action), ["retry"]);
   assert.throws(() => parseWorkspaceQuestionDecision({ kind: "tool_problem", action: "constructor" }));
   assert.throws(() => parseWorkspaceQuestionDecision({ kind: "tool_problem", action: "check_outcome", path: "target" }));
+});
+
+test("retrying the same scoped read refreshes its blocked card with a fresh answer id", async t => {
+  const read = path => ["workspace_read", { path }];
+  const a = hostFixture(t, n => n === 1 ? tools(read("first/report.txt"), read("./first/report.txt"))
+    : n === 2 ? tools(read("first/report.txt")) : done);
+  const jobTools = a.host.jobTools;
+  let reads = 0;
+  a.host.jobTools = function (...args) {
+    return jobTools.apply(this, args).map(tool => tool.name !== "workspace_read" ? tool : decorateWorkspaceScopedTool(tool, {
+      ...tool, async run() {
+        reads++;
+        throw Object.assign(new Error("synthetic read timeout"), { code: "ETIMEDOUT" });
+      },
+    }));
+  };
+  const { runId, conversation } = await start(a);
+  const first = conversation.pendingQuestion;
+  assert.equal(first.reason, "tool_problem");
+  assert.match(first.displayId, /^[a-f0-9]{64}$/);
+  assert.equal(first.failures[0].attempts, 2);
+  assert.deepEqual(first.choices[0], { action: "retry", recommended: true });
+  assert.equal(conversation.pendingInteractions.find(row => row.requestId === first.id)?.metadata.displayId, first.displayId);
+
+  const retry = await decide(a, first.id, { kind: "tool_problem", action: "retry" });
+  assert.equal(retry.runId, runId);
+  await a.host.wait(runId);
+  const current = a.host.snapshot(a.workspace.workspaceId, a.workspace.selectedAgentId).conversation;
+  const second = current.pendingQuestion;
+  assert.equal(a.turns.length, 2);
+  assert.equal(reads, 3);
+  assert.equal(second.reason, "tool_problem");
+  assert.notEqual(second.id, first.id);
+  assert.equal(second.displayId, first.displayId);
+  assert.equal(second.failures[0].attempts, 3);
+  assert.deepEqual(second.choices[0], { action: "change_approach", recommended: true });
+  assert.equal(second.choices.some(choice => choice.action === "retry"), false);
+  assert.equal(current.pendingInteractions.find(row => row.requestId === second.id)?.metadata.displayId, first.displayId);
+  assert.doesNotMatch(JSON.stringify({ question: second, interactions: current.pendingInteractions }), /first\/report.txt|actionKey|synthetic read timeout/);
+  await assert.rejects(decide(a, first.id, { kind: "tool_problem", action: "skip_step" }), /use the current question card/);
+  await assert.rejects(decide(a, second.id, { kind: "tool_problem", action: "retry" }), /recovery is unavailable/);
 });
 
 test("checking an unknown outcome keeps the same run and cannot dispatch a write", async t => {

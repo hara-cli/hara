@@ -1803,22 +1803,24 @@ export class LocalWorkspaceHost {
     return errors.length === 2 && errors.every(row => row.name === "workspace_read"
       && (!row.toolFailure || row.toolFailure.action === "read" && row.toolFailure.outcome === "failed"));
   }
-  private toolQuestionFailures(context: WorkspaceHostContext, value: WorkspaceConversation, question: WorkspaceUserQuestion) {
+  private toolQuestionEvidence(context: WorkspaceHostContext, value: WorkspaceConversation, question: WorkspaceUserQuestion) {
     const runId = value.task?.workspaceRunBinding?.runId;
     if (question.reason !== "tool_problem" || !runId) return undefined;
-    try { return new WorkspaceExecutionAudit(context.storage, runId, value.agentId).recentToolFailures(); }
+    try { return new WorkspaceExecutionAudit(context.storage, runId, value.agentId).recentToolProblem(); }
     catch { return undefined; }
   }
-  private toolQuestionDetails(context: WorkspaceHostContext, value: WorkspaceConversation, question: WorkspaceUserQuestion, interactive = true): {
+  private toolQuestionDetails(context: WorkspaceHostContext, value: WorkspaceConversation, question: WorkspaceUserQuestion,
+    interactive = true, evidence = this.toolQuestionEvidence(context, value, question)): {
     failures?: ReturnType<WorkspaceExecutionAudit["recentToolFailures"]>;
     choices?: ReturnType<typeof workspaceToolRecoveryChoices>;
     headingTarget?: string;
+    displayId?: string;
   } {
     if (question.reason !== "tool_problem") return {};
-    const failures = this.toolQuestionFailures(context, value, question);
+    const { failures, displayId } = evidence ?? {};
     const choices = interactive && this.supportsQuestionDecisions(value)
       ? workspaceToolRecoveryChoices(failures ?? [], value.recoveryRestriction?.kind === "unknown_outcome") : undefined;
-    return { ...(failures?.length ? { failures } : {}), ...(choices ? { choices } : {}),
+    return { ...(failures?.length ? { failures } : {}), ...(choices ? { choices } : {}), ...(displayId ? { displayId } : {}),
       ...(failures?.length === 1 ? { headingTarget: failures[0]!.target ?? failures[0]!.tool } : {}) };
   }
   private supportsQuestionDecisions(value: WorkspaceConversation) {
@@ -1901,10 +1903,10 @@ export class LocalWorkspaceHost {
     const asks = this.interactionFor(context, value)?.pendingInteractions().filter(row => row.metadata.reason !== "lookup_missing") ?? [];
     return [...cards.map(card => workspacePermissionInteraction({ id: card.id, kind: card.kind, runId: card.runId, expiresAt: card.expiresAt, draft: { displayName: card.kind === "schedule_create" ? (card.draft as { title: string }).title : card.kind === "group_create" ? (card.draft as GroupCreateDraft).name : card.kind === "instruction_update" ? (card.draft as InstructionDraft).file : card.kind === "memory_promote" ? "Shared memory" : (card.draft as { displayName: string }).displayName } })), ...asks.map(ask => {
       if (pending?.id !== ask.requestId) return ask;
-      const { failures, choices, headingTarget, canContinueWithAssumption, why, missing, checked, optionDetails } = pending;
+      const { failures, choices, headingTarget, canContinueWithAssumption, why, missing, checked, optionDetails, displayId } = pending;
       return { ...ask, ...(optionDetails ? { questions: ask.questions.map(question => ({ ...question, optionDetails })) } : {}),
         metadata: { ...ask.metadata,
-        ...(failures ? { failures, headingTarget } : {}), ...(choices ? { choices } : {}),
+        ...(failures ? { failures, headingTarget } : {}), ...(choices ? { choices } : {}), ...(displayId ? { displayId } : {}),
         ...(canContinueWithAssumption ? { canContinueWithAssumption } : {}),
         ...(why ? { why, missing } : {}), ...(checked ? { checked } : {}) } };
     })];
@@ -2304,6 +2306,7 @@ export class LocalWorkspaceHost {
       }
       let recoveryRestriction = resume ? value.recoveryRestriction?.kind : undefined;
       let readOnlyRetry = false;
+      let retryActionKey: string | undefined;
       if (decision?.kind === "continue_with_assumption") {
         if (!pendingQuestion || !canContinueWithAssumption(pendingQuestion)) throw new Error("This Workspace question requires a direct answer");
         // An assumption resolves the question, but is not a confirmation to invoke a side effect.
@@ -2311,7 +2314,8 @@ export class LocalWorkspaceHost {
         recoveryRestriction ??= "assumption";
       } else if (decision?.kind === "tool_problem") {
         if (answerableQuestion?.reason !== "tool_problem") throw new Error("This Workspace question is not a tool failure");
-        const { choices, failures } = this.toolQuestionDetails(context, value, answerableQuestion);
+        const evidence = this.toolQuestionEvidence(context, value, answerableQuestion);
+        const { choices, failures } = this.toolQuestionDetails(context, value, answerableQuestion, true, evidence);
         if (!choices?.some(choice => choice.action === decision.action)) throw new Error("This Workspace tool recovery is unavailable");
         if (decision.action === "stop") {
           const task = value.task!;
@@ -2334,6 +2338,7 @@ export class LocalWorkspaceHost {
         if (decision.action === "check_outcome" || failures?.some(failure => failure.outcome === "unknown"))
           recoveryRestriction = "unknown_outcome";
         readOnlyRetry = decision.action === "retry" || decision.action === "retry_all";
+        if (decision.action === "retry") retryActionKey = evidence?.retryActionKey;
       }
       const discardPaused = !questionId && standaloneContinue && paused?.reason === "tool_problem"
         && this.readOnlyToolRecovery(context, value, agentId);
@@ -2599,10 +2604,10 @@ export class LocalWorkspaceHost {
         },
         onRuntimeStageChanged: () => { this.saveRuntimeStages(owned); this.changed(owned.workspaceId, owned.agentId); },
         compactionSource: () => owned.value,
-        interaction: owned.interaction, interactionUsage: () => tree.read().usage,
+        interaction: owned.interaction, interactionUsage: () => tree.read().usage, retryActionKey,
         onQuestion: question => {
           if (!owned.channelId && this.supportsQuestionDecisions(owned.value)
-            && this.toolQuestionFailures(context, owned.value, question)?.some(failure => failure.outcome === "unknown"))
+            && this.toolQuestionEvidence(context, owned.value, question)?.failures.some(failure => failure.outcome === "unknown"))
             owned.value.recoveryRestriction = { runId: binding.runId, kind: "unknown_outcome" };
           this.commit(owned, this.questionCheckpoint(owned.value.task!, question));
         },
