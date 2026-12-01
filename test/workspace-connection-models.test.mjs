@@ -5,6 +5,7 @@ import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
+import { randomUUID } from "node:crypto";
 import { listModelsWithSource } from "../dist/providers/models.js";
 import { connectionModelEfforts } from "../dist/workspace/connection-models.js";
 import { LocalWorkspaceHost } from "../dist/workspace/local-host.js";
@@ -146,11 +147,12 @@ test("connection model RPC advertises capability, keeps key in Core, and selects
     const scope = { workspaceId: created.workspaceId, expectedGeneration: created.resourceGeneration };
     const catalog = await request("workspace.list");
     await request("workspace.select", { workspaceId: scope.workspaceId, expectedRevision: catalog.revision });
-    await request("workspace.connection.add", { ...scope, expectedRevision: 0,
+    const saved = await request("workspace.connection.add", { ...scope, expectedRevision: 0,
       input: { label: "Fixture", provider: "openai", baseURL: `http://127.0.0.1:${server.address().port}/v1`, apiKey: key, defaultModel: "gpt-5.6-sol" } });
     assert.deepEqual(calls, [], "saving never triggers a provider test");
     const view = await request("workspace.snapshot", { workspaceId: scope.workspaceId, agentId: null });
     const connectionId = view.connections.connections[0].id, agentId = view.agents.find(row => row.kind === "main").agentId;
+    assert.deepEqual(saved, { configured: true, connectionId });
     const listed = await request("workspace.connection.listModels", { ...scope, agentId, connectionId });
     assert.equal(listed.source, "live");
     assert.deepEqual(listed.models.map(row => row.id), ["gpt-5.6-sol"]);
@@ -268,4 +270,45 @@ test("a probe respects its deadline before dispatch and while awaiting its only 
     assert.equal(calls, 1);
     assert.equal(fences, 1);
   } finally { server.closeAllConnections(); server.close(); await once(server, "close"); }
+});
+
+test("saving and checking a second connection keeps the selected connection and resolves the saved Workspace proxy", async () => {
+  const root = dir(), attempts = [];
+  let onConnect;
+  const proxy = http.createServer();
+  proxy.on("connect", (request, socket) => {
+    attempts.push(request.url);
+    onConnect?.();
+    socket.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+  });
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  const host = new LocalWorkspaceHost(root, { mode: "workspace", hostHome: root, legacySourceHome: root, credentialVault: new MemoryCredentialVault() });
+  try {
+    const workspace = host.createWorkspace("Proxy fixture", host.list().revision), workspaceId = workspace.workspaceId;
+    const agents = host.context(workspaceId).resources.agents, main = agents.get(workspace.selectedAgentId);
+    agents.setPermissionTier(main.agentId, "controlled", main.configRevision, main.agentEpoch);
+    const settings = model => ({ label: "Same label", provider: "openai", baseURL: `https://${model}.example.invalid/v1`,
+      apiKey: "synthetic-key", defaultModel: "fixture-model" });
+    const currentId = await host.configureConnection(workspaceId, settings("current"), 0);
+    const savedId = await host.configureConnection(workspaceId, settings("alternate"), 1);
+    assert.notEqual(savedId, currentId);
+    host.select("settings", workspaceId, host.list().revision, true);
+    host.setRuntimeProxy(workspaceId, `http://127.0.0.1:${proxy.address().port}`, 0);
+    const view = () => host.snapshot(workspaceId);
+    const input = () => { const current = view(); return probeInput(current, current.connections.connections.find(row => row.id === savedId)); };
+    const request = { clientId: "settings", assertCurrent() {} };
+    assert.deepEqual(attempts, [], "saving never sends a probe");
+    assert.notEqual((await host.probeConnection(workspaceId, input(), request)).outcome.kind, "available");
+    assert.deepEqual(attempts, ["alternate.example.invalid:443"]);
+    assert.equal(view().connections.activeConnectionId, currentId);
+    assert(view().connections.connections.some(row => row.id === savedId && row.keySaved));
+
+    const run = await host.start("ui", workspaceId, main.agentId, "hello", randomUUID());
+    await host.wait(run.runId);
+    assert.deepEqual(attempts, ["alternate.example.invalid:443", "current.example.invalid:443"]);
+    onConnect = () => host.setRuntimeProxy(workspaceId, null, 1);
+    await assert.rejects(host.probeConnection(workspaceId, input(), request), /proxy changed/);
+    assert.equal(attempts.length, 3, "discard a late response without repeating the request");
+  } finally { await host.close(); proxy.closeAllConnections(); proxy.close(); await once(proxy, "close"); }
 });

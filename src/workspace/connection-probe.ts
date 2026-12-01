@@ -2,7 +2,7 @@ import { providerErrorMetadata } from "../providers/retry.js";
 import type { TurnResult } from "../providers/types.js";
 import { workspaceProviderFailure } from "./provider-recovery.js";
 import { workspaceProviderOutcome, type WorkspaceProviderOutcome } from "./provider-outcome.js";
-import { createWorkspaceProvider } from "./provider.js";
+import { createWorkspaceProvider, fetchWorkspaceConnection } from "./provider.js";
 import type { ScopedConnection, ScopedRunConnection } from "./scoped-connections.js";
 
 export const WORKSPACE_CONNECTION_PROBE_CAPABILITY = "workspace.connection-probe.v1";
@@ -20,7 +20,7 @@ export async function probeWorkspaceConnection(connection: ScopedConnection, bin
     assertCurrent();
     if (dispatched) throw new Error("Workspace connection probe already dispatched");
     dispatched = true;
-    return globalThis.fetch(input, { ...init, redirect: "manual", signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal });
+    return fetchWorkspaceConnection(input, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal });
   };
   let result: TurnResult;
   try {

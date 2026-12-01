@@ -5,6 +5,7 @@ import { workspaceAgentCommandProtected } from "./agent-command-protection.js";
 import { publicErrorData, publicErrorMessage } from "../i18n/errors.js";
 import { replyCopyLanguage } from "../i18n/reply-language.js";
 import { coreText } from "../i18n/messages.js";
+import { withWorkspaceModelProxy } from "../network/model-fetch.js";
 import { runtimeFailureKind } from "../agent-runtime/failure-envelope.js";
 import { WorkspaceColleagueHomes, WorkspacePrimaryDirectoryError } from "./colleague-homes.js";
 import { WorkspaceColleagueInstructions, COLLEAGUE_INSTRUCTION_FILES, type InstructionDraft, type ColleagueInstructionFile } from "./colleague-instructions.js";
@@ -1241,12 +1242,16 @@ export class LocalWorkspaceHost {
     if (!(store instanceof WorkspaceSecureConnections) || this.agentCommandProtectionActive(workspaceId))
       throw new Error("Connection probe requires the saved Workspace connection");
     const call = this.credentialCall(workspaceId, context, request);
+    const proxy = context.runtimes.proxy.read();
     const assertView = () => {
       assertCredentialCall(call);
       const latest = store.list(), row = latest.connections.find(item => item.id === input.connectionId && item.status === "active");
       if (this.clients.get(request.clientId) !== selection || latest.readOnly || latest.revision !== input.expectedRevision
         || !row || row.revision !== input.expectedConnectionRevision || row.credentialGeneration !== input.expectedCredentialGeneration)
         throw new Error("Workspace connection view changed; refresh before testing");
+      const currentProxy = context.runtimes.proxy.read();
+      if (currentProxy.readOnly || currentProxy.revision !== proxy.revision || currentProxy.proxyUrl !== proxy.proxyUrl)
+        throw new Error("Workspace proxy changed or requires recovery; refresh before testing");
     };
     assertView();
     const key = `${workspaceId}:${input.connectionId}`;
@@ -1258,7 +1263,7 @@ export class LocalWorkspaceHost {
       try {
         const connection = await store.resolve(binding, { signal, assertCurrent: assertView });
         assertView();
-        outcome = await probeWorkspaceConnection(connection, binding, signal, assertView);
+        outcome = await withWorkspaceModelProxy(proxy.proxyUrl, () => probeWorkspaceConnection(connection, binding, signal, assertView));
       } catch (error) {
         if (!signal.aborted) throw error;
         outcome = workspaceConnectionProbeTimeout;
@@ -1419,13 +1424,15 @@ export class LocalWorkspaceHost {
     if (!(store instanceof WorkspaceConnectionStoreV2)) throw new Error("Acceptance connection requires its isolated lane");
     store.add(this.realKey.connectionInput(), expectedRevision); this.queueUsageRefresh(workspaceId); this.changed(workspaceId);
   }
-  async configureConnection(workspaceId: string, input: unknown, expectedRevision: number, request?: CredentialRequest): Promise<void> {
+  async configureConnection(workspaceId: string, input: unknown, expectedRevision: number, request?: CredentialRequest): Promise<string> {
     if (this.realKey) throw new Error("This acceptance lane only permits its approved file-reference connection");
     if (!plain(input)) throw new Error("invalid connection input");
     const context = this.context(workspaceId), store = context.connections, value = input as unknown as Parameters<WorkspaceConnectionStoreV2["add"]>[0];
-    if (store instanceof WorkspaceSecureConnections) await store.add(value, expectedRevision, this.credentialCall(workspaceId, context, request, true));
-    else store.add(value, expectedRevision);
+    const saved = store instanceof WorkspaceSecureConnections
+      ? await store.add(value, expectedRevision, this.credentialCall(workspaceId, context, request, true))
+      : store.add(value, expectedRevision);
     this.queueUsageRefresh(workspaceId); this.changed(workspaceId);
+    return saved.id;
   }
   async revokeConnection(workspaceId: string, connectionId: string, expectedRevision: number, request?: CredentialRequest): Promise<void> {
     const context = this.context(workspaceId), store = context.connections;
@@ -2540,9 +2547,13 @@ export class LocalWorkspaceHost {
         : context.connections.resolve(binding.connection);
       if (context.connections instanceof WorkspaceSecureConnections) checkAdmission();
       const providerConnection = connectionForObjective(connection, binding.connection, task.objective);
+      const workspaceProxy = this.options.mode === "workspace" && !this.options.providerFactory
+        && (binding.agent.runtimeId === "pi" || binding.agent.runtimeId === "hara") ? context.runtimes.proxy.read() : undefined;
+      if (workspaceProxy?.readOnly) throw new Error("Workspace model proxy requires recovery");
       const selectedProvider = this.realKey ? this.realKey.createProvider(connection, providerConnection)
         : (this.options.providerFactory ?? (this.options.mode === "workspace" ? (saved, frozen) => createWorkspaceProvider(saved, frozen, {
           assertCurrent() { assertWorkspaceRunContextCurrent(job!.permit!); },
+          proxyUrl: workspaceProxy?.proxyUrl,
         }) : createWorkspaceSyntheticProvider))(connection, providerConnection,
           { agent, objective: task.objective, colleagues: () => { const all = context.resources.agents.list().agents;
             return commandFacts?.routingChannelId ? all.filter(row => this.localChannels(workspaceId).routingAudience(commandFacts.routingChannelId!).memberIds.includes(row.agentId)) : all; } });
