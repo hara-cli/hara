@@ -7,6 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocket } from "ws";
 import { startLocalWorkspaceServe } from "../dist/serve/local-workspace.js";
+import { WorkspaceFolderAccess } from "../dist/workspace/folder-access.js";
+import { WorkspaceFolderChangedError } from "../dist/workspace/folder-grants.js";
 import { MemoryCredentialVault } from "../dist/workspace/credential-vault.js";
 import { adaptCredentialVault } from "../dist/workspace/credential-vault-host.js";
 
@@ -23,6 +25,39 @@ async function until(callback) {
   }
   throw new Error("Folder access fixture did not settle");
 }
+
+test("a changed folder reuses the original request's trust policy when preparing a replacement card", async () => {
+  const candidate = "/synthetic/project";
+  const checks = [];
+  const access = new WorkspaceFolderAccess({
+    agentId: "fixture",
+    signal: new AbortController().signal,
+    assertController() {},
+    changed() {},
+    store: {
+      prepare(path, { allowEngineMemory }) {
+        assert.equal(path, candidate);
+        checks.push(allowEngineMemory);
+        return { path };
+      },
+      confirm() { throw new WorkspaceFolderChangedError(); },
+    },
+  });
+  try {
+    const pending = access.ask(candidate);
+    const initial = access.card();
+    assert.equal(initial.source.kind, "unverified_context");
+    assert.deepEqual(access.respond(initial.id, "allow_kept"), { state: "review" });
+    const replacement = access.card();
+    assert.notEqual(replacement.id, initial.id);
+    assert.equal(replacement.source.kind, "unverified_context");
+    assert.deepEqual(checks, [false, false]);
+    access.close();
+    assert.equal((await pending).state, "closed");
+  } finally {
+    access.close();
+  }
+});
 
 async function fixture(t, { beforeAdmission, firstTurnGate, projectMemory = false } = {}) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), "hara-folder-access-")));

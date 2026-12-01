@@ -69,12 +69,12 @@ export class WorkspaceFolderAccess {
   dismiss() { this.finish({ state: "closed" }); }
   close() { this.grants.clear(); this.dismiss(); }
 
-  private prepare(path: string, allowEngineMemory = true): WorkspaceFolderIdentity {
+  private prepare(path: string, source: Source): WorkspaceFolderIdentity {
     const assertDisplayable = (candidate: string) => {
       if (containsFolderCredentialValue(candidate, this.input.apiKey)) throw new Error("Workspace folder selection may expose credentials");
     };
     assertDisplayable(path);
-    const identity = this.input.store.prepare(path, { allowEngineMemory });
+    const identity = this.input.store.prepare(path, { allowEngineMemory: source.kind !== "unverified_context" });
     assertDisplayable(identity.path);
     return identity;
   }
@@ -87,7 +87,7 @@ export class WorkspaceFolderAccess {
     try {
       this.input.assertController();
       if (this.pending || this.requestCount >= 8) return Promise.resolve({ state: "unavailable" });
-      folder = this.prepare(path, source.kind === "user_message");
+      folder = this.prepare(path, source);
     } catch { return Promise.resolve({ state: "unavailable" }); }
     if (this.declined.has(folder.path)) return Promise.resolve({ state: "declined" });
     return new Promise(resolve => {
@@ -106,9 +106,10 @@ export class WorkspaceFolderAccess {
     if (!pending || pending.card.id !== id) throw new Error("Workspace folder request changed; refresh before answering");
     if (decision === "change_folder") {
       if (this.requestCount >= 8) throw new Error("Workspace folder request limit reached");
-      const identity = this.prepare(path!);
+      const source = { kind: "folder_picker" } as const;
+      const identity = this.prepare(path!, source);
       this.requestCount++;
-      this.pending = { ...pending, identity, card: this.offer(identity, { kind: "folder_picker" }) };
+      this.pending = { ...pending, identity, card: this.offer(identity, source) };
       this.input.changed();
       return { state: "review" };
     }
@@ -129,7 +130,7 @@ export class WorkspaceFolderAccess {
       if (!(error instanceof WorkspaceFolderChangedError)) throw error;
       if (this.requestCount < 8) {
         let identity: WorkspaceFolderIdentity | undefined;
-        try { identity = this.prepare(pending.card.path); } catch { /* Removed or unsafe. */ }
+        try { identity = this.prepare(pending.card.path, pending.card.source); } catch { /* Removed or unsafe. */ }
         if (identity) {
           this.requestCount++;
           this.pending = { ...pending, identity, card: this.offer(identity, pending.card.source) };
