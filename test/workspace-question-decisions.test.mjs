@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { LocalWorkspaceHost } from "../dist/workspace/local-host.js";
 import { WorkspaceConversationStore } from "../dist/workspace/conversations.js";
 import { parseChatScheduleTime } from "../dist/workspace/chat-schedule.js";
-import { parseWorkspaceQuestionDecision, workspaceQuestionDecisionMessage, workspaceToolRecoveryChoices } from "../dist/workspace/question-decisions.js";
+import { parseWorkspaceQuestionDecision, requestsRecoveryContinuation, workspaceQuestionDecisionMessage, workspaceToolRecoveryChoices } from "../dist/workspace/question-decisions.js";
 import { hostFixture, tools } from "./helpers/workspace-user-interaction.mjs";
 import { fixture as colleagueRpcFixture } from "./helpers/workspace-colleague-rpc.mjs";
 
@@ -28,6 +28,19 @@ async function start(fixture) {
   await host.wait(run.runId);
   return { runId: run.runId, conversation: host.snapshot(workspace.workspaceId, workspace.selectedAgentId).conversation };
 }
+
+test("recovery recognizes polite continuation in both idle messages and card answers", () => {
+  for (const text of ["請繼續", "繼續吧！", "接著做", "繼續原任務", "请继续", "继续 吧", "接着做",
+    "please continue", "Continue, please.", "keep going", "go on please", "Resume the previous task", "/continue"]) {
+    assert.equal(requestsRecoveryContinuation(text), true, text);
+    assert.equal(requestsRecoveryContinuation(text, "standalone"), true, text);
+  }
+  for (const text of ["繼續，請使用第二份報告", "继续，改用第二份报告", "Continue, use the second draft.",
+    "Please continue by consulting the summary.", "keep going with the alternate report"]) {
+    assert.equal(requestsRecoveryContinuation(text, "standalone"), false, text);
+  }
+  assert.equal(requestsRecoveryContinuation("/continue deploy", "standalone"), true);
+});
 
 test("recovery only recommends a known retryable read before the third attempt", () => {
   const transient = { retryable: true, attempts: 2, outcome: "failed" };
@@ -131,10 +144,12 @@ for (const kind of ["unknown_outcome", "assumption"]) test(`B: ${kind} recovery 
     const automatic = { source: "automatic_retry", channel: "rpc", clientId };
     await assert.rejects(reopened.start(clientId, workspaceId, selectedAgentId, "Replay the original request", randomUUID(),
       false, undefined, undefined, automatic), /must resume/);
-    for (const message of ["/continue", kind === "unknown_outcome" ? "繼續吧" : "keep going"]) {
-      const normal = await reopened.start(clientId, workspaceId, selectedAgentId, message, randomUUID(),
-        false, undefined, undefined, { source: "ui", channel: "rpc", clientId });
-      assert.equal(normal.runId, runId);
+    const conversationalResume = kind === "unknown_outcome" ? "繼續吧" : "keep going";
+    const resumeRequestId = randomUUID();
+    const send = (message, requestId) => reopened.start(clientId, workspaceId, selectedAgentId, message, requestId,
+      false, undefined, undefined, { source: "ui", channel: "rpc", clientId });
+    for (const [message, requestId] of [["/continue", randomUUID()], [conversationalResume, resumeRequestId]]) {
+      assert.equal((await send(message, requestId)).runId, runId);
       await reopened.wait(runId);
     }
     const retry = await reopened.start(clientId, workspaceId, selectedAgentId, "Retry from the saved task", randomUUID(),
@@ -152,6 +167,8 @@ for (const kind of ["unknown_outcome", "assumption"]) test(`B: ${kind} recovery 
     assert.notEqual(fresh.runId, runId);
     assert(a.turns[5].tools.some(tool => tool.name === "workspace_write"));
     assert.equal(readConversation(a).recoveryRestriction, undefined);
+    assert.deepEqual(await send(conversationalResume, resumeRequestId), { runId, duplicate: true });
+    assert.equal(a.turns.length, 6);
   } finally { await reopened.close(); }
 });
 
@@ -186,7 +203,7 @@ test("delegation and Host schedules preserve a colleague's retained read-only co
   const a = hostFixture(t, n => {
     if (n === 1) return failures();
     if (n === 2) return { text: "", toolUses: [], stop: "error", errorMsg: "ECONNRESET" };
-    if (n === 3) return tools(["agent_contact", { agentId: colleagueId, task: "Summarize the synthetic notes" }]);
+    if (n === 3) return tools(["agent_contact", { agentId: colleagueId, task: "Please continue with the synthetic notes" }]);
     return done;
   });
   const { workspaceId, selectedAgentId } = a.workspace;
@@ -212,7 +229,7 @@ test("delegation and Host schedules preserve a colleague's retained read-only co
 
   const count = a.turns.length, now = Date.now();
   const scheduleId = "recovery-fixture";
-  context.features.saveSchedule({ id: scheduleId, name: "Synthetic check", task: "Summarize the synthetic notes",
+  context.features.saveSchedule({ id: scheduleId, name: "Synthetic check", task: "請繼續 整理報告",
     agentId: colleagueId, schedule: parseChatScheduleTime({ delay_seconds: 10 }, now, "UTC").schedule, enabled: true }, context.features.list().revision);
   await a.host.tickSchedules(now + 20_000);
   const receipt = context.scheduler.list().runs.find(row => row.scheduleId === scheduleId);

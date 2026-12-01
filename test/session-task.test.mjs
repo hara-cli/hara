@@ -577,22 +577,10 @@ test("idle continuation detection is explicit instead of hijacking every new mes
   for (const text of ["继续", "继续，补测试", "重新执行", "现在去执行任务", "go on", "resume: verify it", "/continue deploy"]) {
     assert.equal(requestsTaskContinuation(text), true, text);
   }
-  for (const text of ["review another project", "修复桌面端", "继续教育模块要改名", "the resume parser is broken", "/resume deadbeef"]) {
+  for (const text of ["review another project", "修复桌面端", "继续教育模块要改名", "the resume parser is broken", "/resume deadbeef",
+    "請繼續", "繼續吧", "Please continue with chapter two", "請繼續，寫第二章", "keep going"]) {
     assert.equal(requestsTaskContinuation(text), false, text);
   }
-});
-
-test("polite continuation is recognized in both idle messages and card answers", () => {
-  for (const text of ["請繼續", "繼續吧！", "接著做", "繼續原任務", "请继续", "继续 吧", "接着做",
-    "please continue", "Continue, please.", "keep going", "go on please", "Resume the previous task", "/continue"]) {
-    assert.equal(requestsTaskContinuation(text), true, text);
-    assert.equal(requestsTaskContinuation(text, "standalone"), true, text);
-  }
-  for (const text of ["繼續，請使用第二份報告", "继续，改用第二份报告", "Continue, use the second draft.",
-    "Please continue by consulting the summary.", "keep going with the alternate report"]) {
-    assert.equal(requestsTaskContinuation(text, "standalone"), false, text);
-  }
-  assert.equal(requestsTaskContinuation("/continue deploy", "standalone"), true);
 });
 
 test("a queued steer with no executable task falls forward to a normal turn without changing its id", () => {

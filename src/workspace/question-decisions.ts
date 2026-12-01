@@ -3,6 +3,21 @@ import { redactSensitiveText } from "../security/secrets.js";
 import type { NeutralMsg } from "../providers/types.js";
 
 export const WORKSPACE_QUESTION_DECISIONS_CAPABILITY = "workspace.question-decisions.v1";
+
+/** Match additional phrases only for interactive Workspace requests with retained read-only recovery. */
+export function requestsRecoveryContinuation(text: string, mode: "prefix" | "standalone" = "prefix"): boolean {
+  const value = text.trim().toLocaleLowerCase();
+  if (!value) return false;
+  const standalone = value.replace(/[\s\p{P}]+$/u, "");
+  if (standalone === "/continue" || /^\/continue(?:\s|$)/u.test(value)) return true;
+  const english = /^(?:please[,\s]+)?(?:continue|resume|go\s+on|keep\s+going)(?:\s+(?:the\s+)?(?:(?:current|original|previous)\s+)?task)?(?:[,\s]+please)?$/u;
+  const chinese = /^(?:(?:[请請](?:你|您|[帮幫]我)?|麻[烦煩](?:你|您)?)\s*)?(?:[继繼][续續](?:\s*(?:原任[务務]|做|[处處]理|[执執]行))?|接[着著](?:\s*做)?|重新[执執]行|[现現]在去[执執]行任[务務])(?:\s*(?:一下|下去))?(?:\s*[吧呀啊])?$/u;
+  if (english.test(standalone) || chinese.test(standalone)) return true;
+  // A card requires a whole-phrase match so a substantive answer can lift the restriction.
+  if (mode === "standalone") return false;
+  return /^(?:please[,\s]+)?(?:continue|resume|go\s+on|keep\s+going)(?:[\s,.:;!?，。：；！？]|$)/u.test(value)
+    || /^(?:[请請]\s*)?(?:[继繼][续續](?:[处處]理)?|接[着著]做?|重新[执執]行|[现現]在去[执執]行任[务務])(?:[\s,.:;!?，。：；！？]|$)/u.test(value);
+}
 const RECOVERY_TEXT = {
   retry: "Try the failed read once more. If it still fails, explain what remains missing.",
   retry_all: "Try each of the failed reads once more. Explain any material that is still missing.",

@@ -1140,18 +1140,10 @@ export function hasPendingTaskSteering(task: TaskExecution | undefined): boolean
 
 /** Idle messages start a new task by default. Only an explicit continuation phrase resumes an unfinished
  *  execution, matching Codex's separation between steering an active turn and starting the next task. */
-export function requestsTaskContinuation(text: string, mode: "prefix" | "standalone" = "prefix"): boolean {
+export function requestsTaskContinuation(text: string): boolean {
   const value = text.trim().toLocaleLowerCase();
   if (!value) return false;
-  const standalone = value.replace(/[\s\p{P}]+$/u, "");
-  if (standalone === "/continue" || /^\/continue(?:\s|$)/u.test(value)) return true;
-  const english = /^(?:please[,\s]+)?(?:continue|resume|go\s+on|keep\s+going)(?:\s+(?:the\s+)?(?:(?:current|original|previous)\s+)?task)?(?:[,\s]+please)?$/u;
-  const chinese = /^(?:(?:[请請](?:你|您|[帮幫]我)?|麻[烦煩](?:你|您)?)\s*)?(?:[继繼][续續](?:\s*(?:原任[务務]|做|[处處]理|[执執]行))?|接[着著](?:\s*做)?|重新[执執]行|[现現]在去[执執]行任[务務])(?:\s*(?:一下|下去))?(?:\s*[吧呀啊])?$/u;
-  if (english.test(standalone) || chinese.test(standalone)) return true;
-  // Only the idle path treats an opening phrase followed by other instructions as a resume.
-  if (mode === "standalone") return false;
-  return /^(?:please[,\s]+)?(?:continue|resume|go\s+on|keep\s+going)(?:[\s,.:;!?，。：；！？]|$)/u.test(value)
-    || /^(?:[请請]\s*)?(?:[继繼][续續](?:[处處]理)?|接[着著]做?|重新[执執]行|[现現]在去[执執]行任[务務])(?:[\s,.:;!?，。：；！？]|$)/u.test(value);
+  return /^(?:\/continue(?:\s|$)|(?:continue|resume|go\s+on)(?:[\s,.:;!?，。：；！？]|$)|(?:继续|接着|接着做|继续处理|重新执行|现在去执行任务)(?:[\s,.:;!?，。：；！？]|$))/.test(value);
 }
 
 /** A non-interactive channel can close one turn while retaining an engine-owned question. The next message

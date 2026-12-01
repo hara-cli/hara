@@ -74,7 +74,7 @@ import { prepareWorkspaceStartContext, WORKSPACE_START_CONTEXT_GOVERNANCE } from
 import { prepareWorkspaceProjectLocations } from "./project-locations.js";
 import { WorkspaceColleagueReferences } from "./colleague-references.js";
 import { WorkspaceUserInteraction, workspacePermissionInteraction, workspaceQuestionOptions, type WorkspaceInteractionRequest, type WorkspaceUserQuestion } from "./user-interaction.js";
-import { workspaceQuestionChecks, workspaceToolRecoveryChoices, type WorkspaceQuestionDecision } from "./question-decisions.js";
+import { requestsRecoveryContinuation, workspaceQuestionChecks, workspaceToolRecoveryChoices, type WorkspaceQuestionDecision } from "./question-decisions.js";
 import { boundWorkspaceText } from "./model-context.js";
 import { createWorkspaceProvider } from "./provider.js";
 import { legacyWorkspaceProviderFailure, workspaceProviderBlockReason, WorkspaceProviderAdmissionError, WorkspaceProviderRecovery } from "./provider-recovery.js";
@@ -2177,10 +2177,12 @@ export class LocalWorkspaceHost {
     if (startFresh && (resume || questionId || commandExecution || parent || channel || scheduledConnection || origin.source === "automatic_retry")) {
       throw new Error("Fresh Workspace tasks require a new private user message");
     }
-    const standaloneContinue = requestsTaskContinuation(message, "standalone");
-    const isContinue = !startFresh && !commandExecution && (message.trim() === "/continue"
-      || !questionId && (standaloneContinue || requestsTaskContinuation(message)));
-    resume ||= isContinue; // A typed command must not silently open a new task/budget.
+    const bareContinue = /^(?:\/continue|continue|resume|go on|继续|繼續|继续原任务|繼續原任務)[.!。！]?$/iu.test(message.trim());
+    const canRecognizeContinue = !startFresh && !commandExecution;
+    let isContinue = canRecognizeContinue && (message.trim() === "/continue"
+      || !questionId && (bareContinue || requestsTaskContinuation(message)));
+    resume ||= isContinue;
+    // Preserve the request identity even if recovery is resolved before the caller retries this nonce.
     const store = new WorkspaceConversationStore(context.storage, agentId, channel?.id), digest = createHash("sha256").update(canonical(decision
       ? [message, resume, questionId, decision] : startFresh ? [message, resume, "fresh"] : questionId ? [message, resume, questionId] : [message, resume])).digest("hex");
     if (commandFacts && (commandFacts.command.operation.action !== "task.dispatch" || !UUID.test(commandFacts.command.operation.taskId)
@@ -2206,6 +2208,13 @@ export class LocalWorkspaceHost {
       if ([...this.jobs.values()].some(job => !job.closed && job.workspaceId === workspaceId && job.store.sessionId === store.sessionId)) throw new Error("Agent is still running or draining");
       lease = WorkspaceSessionLease.acquire(context.storage, store.sessionId);
       let value = store.read(); // lock BEFORE loading the resumable state
+      const matchRecovery = canRecognizeContinue && value.recoveryRestriction
+        && origin.channel !== "internal" && !parent && !scheduledConnection;
+      const standaloneContinue = bareContinue || Boolean(matchRecovery && requestsRecoveryContinuation(message, "standalone"));
+      if (matchRecovery && !questionId && !isContinue && (standaloneContinue || requestsRecoveryContinuation(message))) {
+        isContinue = true;
+        resume = true;
+      }
       if (!resume && value.recoveryRestriction) {
         if (origin.source === "automatic_retry") throw new Error("Automatic retry must resume the existing read-only recovery");
         if (parent || origin.channel === "internal") throw new WorkspaceRecoveryPendingError();
