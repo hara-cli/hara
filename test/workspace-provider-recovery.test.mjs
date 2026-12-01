@@ -9,7 +9,8 @@ import { localeDescriptor, withClientLocale } from "../dist/i18n/locale.js";
 import { LocalWorkspaceHost } from "../dist/workspace/local-host.js";
 import { MemoryCredentialVault } from "../dist/workspace/credential-vault.js";
 import { WorkspaceResourceStorage, workspaceStateHome } from "../dist/workspace/resource-context.js";
-import { legacyWorkspaceProviderFailure, workspaceProviderFailure, WorkspaceProviderRecovery } from "../dist/workspace/provider-recovery.js";
+import { legacyWorkspaceProviderFailure, workspaceProviderFailure, workspaceProviderSubscriptionOrBillingRejection,
+  WorkspaceProviderRecovery } from "../dist/workspace/provider-recovery.js";
 
 const temporary = () => fs.realpathSync.native(fs.mkdtempSync(join(tmpdir(), "hara-provider-recovery-")));
 function useControlledProvider(host, workspace) {
@@ -220,4 +221,81 @@ test("a real loopback provider 404 makes one request; continuation refuses witho
     await assert.rejects(() => host.start("ui", w.workspaceId, w.selectedAgentId, "/continue", randomUUID(), true), /no new model call/);
     assert.deepEqual(requests, [{ path: "/v1/chat/completions", model: "fixture-model" }]);
   } finally { await host.close();server.closeAllConnections();await new Promise(done => server.close(done));fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("only explicit provider HTTP 400 subscription or billing messages get the billing classification", () => {
+  for (const [status, reason] of [
+    [400, "賬號没有有效的 CodingPlan 訂閱，或訂閱已過期"], [400, "订阅无效"],
+    [400, "Your Coding Plan subscription has expired."], [400, "The account is in arrears."],
+    [400, "Billing is disabled."], [400, "帳戶欠費"],
+  ]) {
+    assert.equal(workspaceProviderSubscriptionOrBillingRejection(`[openai error] ${status} ${status} ${reason}`), true);
+    assert.equal(workspaceProviderFailure(reason, { status }), null);
+  }
+  for (const reason of [
+    "[openai error] 400 Missing required field subscription_id",
+    "[openai error] 400 Invalid messages: the subscription has expired is an example",
+    "[openai error] 401 Subscription has expired", "[openai error] 429 Billing is disabled",
+    "[openai error] 400 hara_runtime_failure_v1 {\"kind\":\"runtime_failed\"} Subscription has expired",
+    "400 Subscription has expired",
+  ]) assert.equal(workspaceProviderSubscriptionOrBillingRejection(reason), false, reason);
+});
+
+test("an HTTP 400 subscription refusal is masked before storage and projected only for the failed Workspace attempt", async () => {
+  const root = temporary();
+  const requests = [];
+  const privateBody = "賬號没有有效的 CodingPlan 訂閱，或訂閱已過期。AccountId: fake-private-account RequestId: fake-private-request https://invalid.example/private";
+  const privateFields = /fake-private-account|fake-private-request|invalid\.example/;
+  const server = createServer((request, response) => {
+    request.resume();
+    const message = requests.length === 0 ? privateBody : "Missing required field subscription_id";
+    requests.push(request.url);
+    response.writeHead(400, { "content-type": "application/json" });
+    response.end(JSON.stringify({ error: { message, code: "INVALID_REQUEST" } }));
+  });
+  await new Promise(done => server.listen(0, "127.0.0.1", done));
+  const options = { mode: "workspace", credentialVault: new MemoryCredentialVault(), legacySourceHome: root, hostHome: root };
+  let host = new LocalWorkspaceHost(root, options);
+  try {
+    const w = host.createWorkspace("Request rejection fixture", host.list().revision);
+    useControlledProvider(host, w);
+    await host.configureConnection(w.workspaceId, { label: "Loopback fixture", provider: "openai",
+      baseURL: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "fixture-only-credential", defaultModel: "fixture-model" }, 0);
+    const first = await host.start("ui", w.workspaceId, w.selectedAgentId, "hello", randomUUID());
+    await host.wait(first.runId);
+    assert.deepEqual(requests, ["/v1/chat/completions"]);
+    const path = files(host, w).conversation;
+    const persisted = fs.readFileSync(path);
+    assert.doesNotMatch(persisted.toString(), privateFields);
+    await host.close();
+    host = new LocalWorkspaceHost(root, options);
+    for (const [locale, copy] of [["en", /subscription or billing status/i], ["zh-Hans", /订阅或计费状态/u], ["zh-Hant", /訂閱或計費狀態/u]]) {
+      const snapshot = withClientLocale(localeDescriptor(locale), () => host.snapshot(w.workspaceId).conversation);
+      assert.deepEqual(snapshot.providerRequestRejection, { kind: "subscription_or_billing", httpStatus: 400 });
+      assert.match(snapshot.blockReason, copy);
+      assert.match(snapshot.blockReason, /HTTP 400/);
+      assert.doesNotMatch(JSON.stringify(snapshot), privateFields);
+      assert.equal(snapshot.resumeAdmission.allowed, true);
+      assert.equal(snapshot.runtimeStages.at(-1).errorKind, "runtime_failed");
+    }
+    assert.deepEqual(fs.readFileSync(path), persisted);
+    const legacy = JSON.parse(persisted);
+    legacy.task.checkpoint.blockReason = `[openai error] 400 400 ${privateBody}`;
+    const legacyBytes = JSON.stringify(legacy);
+    fs.writeFileSync(path, legacyBytes, { mode: 0o600 });
+    const historical = host.snapshot(w.workspaceId).conversation;
+    assert.deepEqual(historical.providerRequestRejection, { kind: "subscription_or_billing", httpStatus: 400 });
+    assert.doesNotMatch(JSON.stringify(historical), privateFields);
+    assert.equal(fs.readFileSync(path, "utf8"), legacyBytes);
+    const second = await host.start("ui", w.workspaceId, w.selectedAgentId, "/continue", randomUUID(), true);
+    assert.equal(second.runId, first.runId);
+    await host.wait(second.runId);
+    assert.deepEqual(requests, ["/v1/chat/completions", "/v1/chat/completions"]);
+    assert.equal(host.snapshot(w.workspaceId).conversation.providerRequestRejection, undefined);
+  } finally {
+    await host.close();
+    server.closeAllConnections();
+    await new Promise(done => server.close(done));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

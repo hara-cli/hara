@@ -114,5 +114,6 @@
   "core.provider.context_overflow": "目前對話超出模型的上下文上限。請開啟新對話或縮短輸入。",
   "core.provider.runtime_proxy": "Hara 無法使用引擎代理。請先檢查代理設定再試。",
   "core.provider.circuit_open": "此模型連線連續失敗，已暫時暫停。請等連線檢查完成或選擇其他已授權的連線。",
-  "core.provider.failed": "模型請求失敗。請檢查已儲存的連線和任務狀態後再試。"
+  "core.provider.failed": "模型請求失敗。請檢查已儲存的連線和任務狀態後再試。",
+  "core.provider.subscription_or_billing": "模型供應商因訂閱或計費狀態拒絕了這次請求（HTTP 400）。請檢查訂閱或帳務，或切換到可用的連線或模型。"
 }

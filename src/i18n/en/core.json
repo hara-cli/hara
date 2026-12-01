@@ -113,5 +113,6 @@
   "core.provider.context_overflow": "The current conversation exceeds the model’s context limit. Start a new conversation or reduce the input.",
   "core.provider.runtime_proxy": "Hara could not use the runtime proxy. Check the proxy settings before retrying.",
   "core.provider.circuit_open": "The model connection is temporarily paused after repeated failures. Wait for its health check or choose another authorized connection.",
-  "core.provider.failed": "The model request failed. Check the saved connection and the task state before trying again."
+  "core.provider.failed": "The model request failed. Check the saved connection and the task state before trying again.",
+  "core.provider.subscription_or_billing": "The model provider rejected this request because of its subscription or billing status (HTTP 400). Check your plan or billing, or choose an available connection or model."
 }
