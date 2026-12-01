@@ -2419,10 +2419,12 @@ export class LocalWorkspaceHost {
         references: new WorkspaceColleagueReferences(context.storage, () => context.resources.agents.references()).read(), objective: task.objective,
         includeProjectLocations: colleagueCreateIntent(task.objective) });
       interaction.prepared();
-      if (resume && obsoleteLookup && !answeredQuestionId) interaction.supersedeLookupMiss(obsoleteLookup.id);
-      if (startContext.initialQuestion && !interaction.hasReferenceAnswer()) {
-        const q = startContext.initialQuestion; interaction.request(q.reason, q.question, q.options, q.intent ? { intent: q.intent } : {});
-      }
+      const supersededLookup = resume && !answeredQuestionId ? obsoleteLookup : null;
+      const requestInitialQuestion = () => {
+        const q = startContext.initialQuestion;
+        if (q && !interaction.hasReferenceAnswer()) interaction.request(q.reason, q.question, q.options, q.intent ? { intent: q.intent } : {});
+      };
+      if (!supersededLookup) requestInitialQuestion();
       acceptCommand();
       const modelHistoryStart = value.history.length;
       value.history.push({ role: "user", content: message }); value.task = task;
@@ -2431,6 +2433,11 @@ export class LocalWorkspaceHost {
         commandFacts?.recovery ? commandExecution!.control.claimProjection(commandExecution!.intake) : undefined);
       journal.settle(requestId, "accepted", { taskId: task.id, runId: binding.runId });
       messageTiming.mark("T2");
+      if (supersededLookup) {
+        // The conversation must durably retire the old blocker before dropping its matching card.
+        interaction.supersedeLookupMiss(supersededLookup.id);
+        requestInitialQuestion();
+      }
       if (answeredQuestionId) {
         if (discardPaused) interaction.discardPausedToolQuestion(answeredQuestionId);
         else interaction.answer(answeredQuestionId, new WorkspaceTreeBudget(context.storage, binding.lineage.rootRunId ?? binding.runId, binding.budget, binding.lineage.depth === 1).read().usage.modelCalls);

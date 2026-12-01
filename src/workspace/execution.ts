@@ -539,7 +539,13 @@ export function executeWorkspaceTool<T>(permit: WorkspaceRunPermit, name: string
       outcome = failed ? "error" : "completed"; errorKind = failed ? "tool_error" : null; return result;
     } catch (error) {
       failureError = error;
-      state.interaction?.observe(name, undefined, !(error instanceof WorkspaceFolderReadAccessDenied)); throw error;
+      if (error instanceof WorkspaceFolderReadAccessDenied) {
+        // An authorization request is neither a successful tool nor a tool_problem strike.
+        errorKind = "tool_error";
+      } else {
+        state.interaction?.observe(name, undefined, true);
+      }
+      throw error;
     } finally {
       if (state.signal.aborted) { outcome = "cancelled"; errorKind = "cancelled"; }
       const toolFailure = outcome === "error" ? describeWorkspaceToolFailure(tool, targetLabel, failureError) : undefined;

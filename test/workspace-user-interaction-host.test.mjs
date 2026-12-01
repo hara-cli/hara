@@ -47,6 +47,20 @@ test("a saved legacy miss is hidden and an explicit continuation keeps the run w
     assert.deepEqual(retained.pendingInteractions, []);
     assert.equal(oldInteraction.retainedQuestion().id, legacy.id);
     assert.equal(a.turns.length, 1);
+    const save = WorkspaceConversationStore.prototype.save;
+    WorkspaceConversationStore.prototype.save = function(revision, value, ...args) {
+      if (this.agentId === agent && value.attempt?.state === "running") throw new Error("synthetic conversation save failure");
+      return save.call(this, revision, value, ...args);
+    };
+    try {
+      await assert.rejects(reopened.start("client", ws, agent, "/continue", randomUUID(), true), /synthetic conversation save failure/);
+    } finally {
+      WorkspaceConversationStore.prototype.save = save;
+    }
+    assert.equal(oldInteraction.retainedQuestion().id, legacy.id);
+    assert.equal(store.read().task.checkpoint.blockReason, legacy.question);
+    assert.equal(reopened.snapshot(ws).conversation.pendingQuestion, null);
+    assert.equal(a.turns.length, 1);
     const reply = await reopened.start("client", ws, agent, "/continue", randomUUID(), true);
     await reopened.wait(reply.runId);
     const after = reopened.snapshot(ws).conversation;
@@ -110,4 +124,19 @@ test("two attempted external reads report the permission limit instead of openin
   await a.host.wait(run.runId);
   assert.equal(a.turns.length, 2);
   assert.equal(a.host.snapshot(a.workspace.workspaceId).conversation.pendingQuestion, null);
+});
+
+test("folder permission denial does not reset or appear among actual tool_problem failures", async t => {
+  const a = hostFixture(t, n => n === 1 ? tools(
+    ["workspace_write", { path: "/synthetic/disallowed-one.txt", content: "x" }],
+    ["workspace_read", { path: "/synthetic/unauthorized/first.txt" }],
+    ["workspace_write", { path: "../disallowed-two.txt", content: "x" }],
+  ) : { text: "No further work", toolUses: [], stop: "end" });
+  const run = await a.host.start("client", a.workspace.workspaceId, a.workspace.selectedAgentId, "Write the synthetic report", randomUUID());
+  await a.host.wait(run.runId);
+  const { pendingQuestion } = a.host.snapshot(a.workspace.workspaceId).conversation;
+  assert.equal(a.turns.length, 1);
+  assert.equal(pendingQuestion?.reason, "tool_problem");
+  assert.deepEqual(pendingQuestion.failures.map(row => row.tool), ["workspace_write", "workspace_write"]);
+  assert.deepEqual(pendingQuestion.failures.map(row => row.call), [1, 3]);
 });

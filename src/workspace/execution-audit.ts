@@ -141,6 +141,8 @@ export class WorkspaceExecutionAudit {
     for (let index = rows.length - 1; index >= 0 && errors.length < 2; index--) {
       const row = rows[index]!;
       if (row.outcome !== "error") break;
+      // Host-generated folder authorization denials are audited but do not participate in the gate.
+      if (row.error === "tool_error" && row.toolFailure?.cause === "permission") continue;
       errors.unshift(row);
     }
     return errors;
