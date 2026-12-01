@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { WebSocket } from "ws";
 import { startLocalWorkspaceServe } from "../dist/serve/local-workspace.js";
 import { LocalWorkspaceCatalog } from "../dist/workspace/local-catalog.js";
@@ -179,6 +179,35 @@ test("a broad project grant cannot read or list nested engine alias targets", ma
   assert.throws(() => store.read("reader", project.id, "memory/MEMORY.md", () => { fenced = true; }), /unavailable/);
   assert.equal(fenced, false);
   assert.equal(store.read("reader", project.id, "notes/readme.txt", () => {}).text, "synthetic authorized content");
+});
+
+test("an existing project grant excludes deeper engine alias targets before read or discovery", mac, t => {
+  const { root, folder, home } = fixture(t);
+  const scope = new LocalWorkspaceCatalog(root).create("Deeper engine aliases", 1).scope;
+  const store = openStore(root, scope, home);
+  const entries = [
+    [".codex/sessions", "codex-history"],
+    [".codex/archived_sessions", "codex-archive"],
+    [".codex/memories/old-project", "memory"],
+    [".claude/projects/-old-project", "claude-history"],
+    [".claude/projects/-another-project/memory", "claude-memory"],
+  ];
+  for (const [, name] of entries) writeFileSync(join(dir(join(folder, name)), "MEMORY.md"), "synthetic private note");
+  const [grant] = store.register("reader", folder, 1).grants;
+  assert(store.projectMemory("reader", grant.id, () => {}).entries.some(entry => entry.path === "memory/MEMORY.md"));
+
+  for (const [alias, name] of entries) {
+    const location = join(home, alias), target = join(folder, name);
+    mkdirSync(dirname(location), { recursive: true, mode: 0o700 });
+    symlinkSync(target, location, "dir");
+    assert.throws(() => store.prepare(target), /unavailable/);
+    assert.throws(() => store.prepare(location), /unavailable/);
+    let opened = false;
+    assert.throws(() => store.read("reader", grant.id, `${name}/MEMORY.md`, () => { opened = true; }), /unavailable/);
+    assert.equal(opened, false);
+  }
+  assert.deepEqual(store.projectMemory("reader", grant.id, () => {}).entries, []);
+  assert.equal(store.read("reader", grant.id, "notes/readme.txt", () => {}).text, "synthetic authorized content");
 });
 
 test("granted reads refuse known credential names before opening and credential values before making a receipt", async () => {

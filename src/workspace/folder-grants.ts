@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { accessSync, constants, lstatSync, realpathSync } from "node:fs";
+import { accessSync, constants, lstatSync, readdirSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { homedir } from "node:os";
 import { readVerifiedRegularFileSnapshotSync } from "../fs-read.js";
@@ -81,16 +81,27 @@ function namesEngineDirectory(home: string, path: string): boolean {
 }
 
 function engineAliasTargets(home: string): string[] {
-  // Look only at the fixed engine namespaces. A physical target of a namespace alias
-  // must not be admitted as an ordinary project directory through either spelling.
+  // Inspect directory metadata only in the fixed engine namespaces. The canonical
+  // target of an alias is private even when reached through a previously granted parent.
   const targets: string[] = [];
-  for (const name of [".claude", ".claude/projects", ".codex", ".codex/memories"]) {
-    const root = join(home, name);
+  const missing = (error: unknown) => ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "");
+  const recordAlias = (path: string) => {
     try {
-      if (lstatSync(root).isSymbolicLink()) targets.push(realpathSync.native(root));
-    } catch (error) {
-      if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-    }
+      if (lstatSync(path).isSymbolicLink()) targets.push(realpathSync.native(path));
+    } catch (error) { if (!missing(error)) throw error; }
+  };
+  for (const name of [".claude", ".claude/projects", ".codex", ".codex/memories", ".codex/sessions", ".codex/archived_sessions"])
+    recordAlias(join(home, name));
+
+  const projects = join(home, ".claude", "projects");
+  for (const root of [projects, join(home, ".codex", "memories")]) {
+    try {
+      for (const entry of readdirSync(root, { withFileTypes: true })) {
+        const path = join(root, entry.name);
+        if (entry.isSymbolicLink()) recordAlias(path);
+        if (root === projects && (entry.isDirectory() || entry.isSymbolicLink())) recordAlias(join(path, "memory"));
+      }
+    } catch (error) { if (!missing(error)) throw error; }
   }
   return targets;
 }
