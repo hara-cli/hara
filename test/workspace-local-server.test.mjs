@@ -8,6 +8,7 @@ import { randomUUID } from "node:crypto";
 import { WebSocket } from "ws";
 import { startServe } from "../dist/serve/server.js";
 import { startLocalWorkspaceServe } from "../dist/serve/local-workspace.js";
+import { MemoryCredentialVault } from "../dist/workspace/credential-vault.js";
 
 const temporary=[];
 after(()=>{for(const path of temporary)fs.rmSync(path,{recursive:true,force:true});});
@@ -20,6 +21,49 @@ async function connect(handle,origin){
   async close(){if(socket.readyState===WebSocket.CLOSED)return;const closed=once(socket,"close");socket.close();await closed;}};
 }
 async function until(check){for(let attempt=0;attempt<150;attempt++){const value=await check();if(value)return value;await new Promise(r=>setTimeout(r,20));}throw new Error("bounded RPC state wait expired");}
+test("connection replacement RPC binds the selected private conversation and returns the same run", async () => {
+ const root = dir(), routes = [];
+ const handle = await startLocalWorkspaceServe({ host: "127.0.0.1", port: 0, cwd: root }, {
+  root, hostHome: root, legacySourceHome: root, mode: "workspace", version: "fixture", credentialVault: new MemoryCredentialVault(),
+  providerFactory(connection, binding) { return { id: "openai", model: binding.model, async turn() {
+   routes.push(connection.id);
+   return { text: "", toolUses: [], stop: "error", errorMsg: "Authentication rejected", errorMetadata: { status: 401 } };
+  } }; },
+ });
+ const client = await connect(handle), other = await connect(handle);
+ try {
+  const init = await client.request("initialize", { token: handle.token });
+  assert(init.capabilities.includes("workspace.connection-resume.v1"));
+  await other.request("initialize", { token: handle.token });
+  const created = await client.request("workspace.create", { label: "Resume connection", expectedRevision: init.workspace.revision });
+  const scope = { workspaceId: created.workspaceId, expectedGeneration: created.resourceGeneration, agentId: created.selectedAgentId };
+  const catalog = await client.request("workspace.list");
+  await client.request("workspace.select", { workspaceId: scope.workspaceId, expectedRevision: catalog.revision });
+  const agent = created.agents.find(row => row.agentId === scope.agentId);
+  await client.request("workspace.agents.setPermissionTier", { ...scope, configRevision: agent.configRevision, agentEpoch: agent.agentEpoch, permissionTier: "controlled" });
+  const add = (name, expectedRevision) => client.request("workspace.connection.add", { workspaceId: scope.workspaceId,
+   expectedGeneration: scope.expectedGeneration, expectedRevision, input: { label: name, provider: "openai", apiKey: `fixture-${name}`,
+    defaultModel: name, baseURL: `https://${name}.example.invalid/v1` } });
+  const old = (await add("old", 0)).connectionId, replacement = (await add("new", 1)).connectionId;
+  const { runId } = await client.request("workspace.session.send", { ...scope, requestId: randomUUID(), message: "hello" });
+  const snapshot = () => client.request("workspace.snapshot", { workspaceId: scope.workspaceId, agentId: scope.agentId });
+  const failed = await until(async () => { const view = await snapshot(); return view.conversation.connectionRecovery ? view : null; });
+  assert.deepEqual(failed.conversation.connectionRecovery, { runId, connectionId: old });
+  const row = failed.connections.connections.find(item => item.id === replacement);
+  const input = { ...scope, runId, requestId: randomUUID(), connectionId: replacement, approved: true,
+   expectedConversationRevision: failed.conversation.revision, expectedRevision: failed.connections.revision,
+   expectedConnectionRevision: row.revision, expectedCredentialGeneration: row.credentialGeneration };
+  await assert.rejects(other.request("workspace.session.resumeWithConnection", input));
+  await assert.rejects(client.request("workspace.session.resumeWithConnection", { ...input, approved: false }));
+  await assert.rejects(client.request("workspace.session.resumeWithConnection", { ...input, key: "not-a-saved-connection" }));
+  assert.deepEqual(routes, [old]);
+  assert.deepEqual(await client.request("workspace.session.resumeWithConnection", input), { runId, duplicate: false });
+  await until(async () => (await snapshot()).conversation.connectionRecovery?.connectionId === replacement);
+  assert.deepEqual(routes, [old, replacement]);
+  const receipt = await client.request("workspace.session.receipt", { ...scope, requestId: input.requestId });
+  assert.equal(receipt.reason, "connection_switched");
+ } finally { await client.close(); await other.close(); await handle.close(); }
+});
 test("Workspace RPC advertises the provider outcome and only sends the closed failure DTO", async () => {
  const root = dir();
  const handle = await startLocalWorkspaceServe({ host: "127.0.0.1", port: 0, cwd: root }, {

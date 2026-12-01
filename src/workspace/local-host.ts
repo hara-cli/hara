@@ -158,6 +158,11 @@ type CredentialRequest = { assertCurrent(): void; clientId?: string };
 type WorkspaceConnectionSnapshot = ReturnType<WorkspaceConnectionStoreV2["list"]> & {
   readOnly?: boolean; recovered?: boolean; migrationPending?: boolean; cleanupPending?: boolean; unavailable?: boolean; activeConnectionId?: string | null;
 };
+export const WORKSPACE_CONNECTION_RESUME_CAPABILITY = "workspace.connection-resume.v1";
+export interface WorkspaceConnectionResumeInput {
+  runId: string; expectedConversationRevision: number; connectionId: string; expectedRevision: number;
+  expectedConnectionRevision: number; expectedCredentialGeneration: string; approved: true;
+}
 export interface LocalWorkspaceApproval {
   id: string; workspaceId: string; agentId: string; runId: string; expiresAt: string;
   resourceGeneration: string;
@@ -1548,6 +1553,8 @@ export class LocalWorkspaceHost {
     const resumeAdmission = this.resumeAdmission(context, value);
     const runtimeStages = this.runtimeStageReports(context, selected, value.sessionId);
     const providerFailure = live ? {} : this.providerFailureSnapshot(context, value, runtimeStages);
+    const connectionRecovery = !live && this.options.mode === "workspace" && !this.agentCommandProtectionActive(workspaceId)
+      ? this.connectionRecovery(context, value, providerFailure.providerOutcome) : undefined;
     return { workspaceId, resourceGeneration: context.storage.run(() => currentWorkspaceResourceBinding()!.generation),
       inheritance: workspaceId === this.inheritanceWorkspaceId ? this.inheritanceState : noLegacyStartup(),
       label: row.label, ...(row.labelSource ? { labelSource: row.labelSource, labelKey: row.labelKey } : {}), agentRevision: catalog.revision, agents: catalog.agents,
@@ -1570,6 +1577,7 @@ export class LocalWorkspaceHost {
         completion: value.task?.checkpoint?.completion ?? null,
         blockReason: workspaceProviderBlockReason(value.task?.checkpoint?.blockReason, resumeAdmission.reason, Boolean(providerFailure.providerRequestRejection)),
         ...providerFailure,
+        ...(connectionRecovery ? { connectionRecovery } : {}),
         pendingQuestion: this.pendingUserQuestion(context, value), recoveryQuestion: this.recoveryQuestion(context, value),
         ...(clientId && this.folderAccessClients.has(clientId) && live?.clientId === clientId
           ? { folderAccessRequest: live.folderAccess?.card() ?? null } : {}),
@@ -1726,9 +1734,23 @@ export class LocalWorkspaceHost {
   }
   private resumeProviderFailure(context: WorkspaceHostContext, value: WorkspaceConversation, channelId?: string) {
     const binding = value.task?.workspaceRunBinding; if (!binding) return null;
-    try { return new WorkspaceProviderRecovery(context.storage, value.agentId, channelId).reason(binding.runId)
+    try { return new WorkspaceProviderRecovery(context.storage, value.agentId, channelId, binding).reason(binding.runId)
       ?? legacyWorkspaceProviderFailure(value.task?.checkpoint?.blockReason); }
     catch { return "connection_recovery_unavailable" as const; }
+  }
+  private connectionRecovery(context: WorkspaceHostContext, value: WorkspaceConversation, outcome: WorkspaceProviderOutcome | undefined) {
+    const task = value.task, binding = task?.workspaceRunBinding;
+    if (!binding || binding.lineage.depth !== 0 || !["pi", "hara"].includes(binding.agent.runtimeId)
+      || (task.status !== "blocked" && task.status !== "paused") || task.lastOutcome !== "error" || value.attempt?.state !== "blocked"
+      || value.recoveryRestriction || this.pendingUserQuestion(context, value)) return;
+    const reason = this.resumeProviderFailure(context, value);
+    if (reason === "connection_recovery_unavailable" || (!reason && (!outcome || outcome.kind === "unknown" || outcome.kind === "invalid_request"))) return;
+    return { runId: binding.runId, connectionId: binding.connection.connectionId };
+  }
+  resumeWithConnection(clientId: string, workspaceId: string, agentId: string, requestId: string, input: WorkspaceConnectionResumeInput,
+    origin: WorkspaceRequestOrigin, assertTransport: () => void) {
+    return this.start(clientId, workspaceId, agentId, "/continue", requestId, true, undefined, undefined, origin,
+      undefined, undefined, undefined, undefined, undefined, assertTransport, false, undefined, input);
   }
   requestReceipt(workspaceId: string, agentId: string, requestId: string) {
     if (!UUID.test(requestId) || !this.context(workspaceId).resources.agents.get(agentId)) throw new Error("invalid Workspace receipt identity");
@@ -2271,10 +2293,16 @@ export class LocalWorkspaceHost {
     origin: WorkspaceRequestOrigin = { source: "host", channel: "internal", clientId }, channel?: { id: string; context: string }, questionId?: string,
     scheduledConnection?: ScopedRunConnection, timing?: { receivedAt: number; client?: MessageTimingInput },
     commandExecution?: { control: WorkspaceAgentCommandControl; intake: AgentCommandIntake }, assertTransport?: () => void, startFresh = false,
-    decision?: WorkspaceQuestionDecision) {
+    decision?: WorkspaceQuestionDecision, connectionReplacement?: WorkspaceConnectionResumeInput) {
     if (this.closing || this.updateLease || !messageBody(message) || !UUID.test(requestId)) throw new Error("invalid Workspace message or closing/updating Host");
     // The request keeps its original view while credentials are resolved and the run is admitted.
     const selectionEpoch = this.clients.get(clientId)?.epoch;
+    const replacementSelection = connectionReplacement ? this.clients.get(clientId) : undefined;
+    if (connectionReplacement && (this.options.mode !== "workspace" || connectionReplacement.approved !== true
+      || !resume || questionId || decision || channel || parent || parentSignal || commandExecution || scheduledConnection || startFresh
+      || origin.source !== "ui" || origin.channel !== "rpc" || replacementSelection?.workspaceId !== workspaceId
+      || replacementSelection.agentId !== agentId || replacementSelection.channelId || !assertTransport))
+      throw new Error("Connection replacement requires approval in the current private Workspace conversation");
     if (decision) {
       const selection = this.clients.get(clientId);
       assertTransport?.();
@@ -2293,6 +2321,14 @@ export class LocalWorkspaceHost {
     if (!commandExecution && this.agentCommandProtectionActive(workspaceId)) throw new AgentBoundaryContractError("AUTHORITY_UNVERIFIED", "control.commandRequired");
     const messageTiming = new MessageTimingRecorder({ receivedAt: timing?.receivedAt, client: timing?.client });
     const context = this.context(workspaceId), agent = context.resources.agents.get(agentId);
+    const assertReplacementView = connectionReplacement ? () => {
+      assertTransport!();
+      const current = context.connections.list(), row = current.connections.find(item => item.id === connectionReplacement.connectionId && item.status === "active");
+      if (this.clients.get(clientId) !== replacementSelection || ("readOnly" in current && current.readOnly)
+        || current.revision !== connectionReplacement.expectedRevision || !row || row.revision !== connectionReplacement.expectedConnectionRevision
+        || row.credentialGeneration !== connectionReplacement.expectedCredentialGeneration)
+        throw new Error("Workspace connection replacement changed; refresh before confirming");
+    } : undefined;
     if (!agent || agent.state !== "active" || !context.resources.agents.runtimeOptions().some(row => row.id === agent.runtime.id && row.available))
       throw new Error("Agent Runtime unavailable; no fallback selected");
     // Decision B: a stored full tier on a Host without Seatbelt needs an explicit switch; never downgrade it here.
@@ -2311,7 +2347,8 @@ export class LocalWorkspaceHost {
     resume ||= isContinue;
     // Preserve the request identity even if recovery is resolved before the caller retries this nonce.
     const store = new WorkspaceConversationStore(context.storage, agentId, channel?.id), digest = createHash("sha256").update(canonical(decision
-      ? [message, resume, questionId, decision] : startFresh ? [message, resume, "fresh"] : questionId ? [message, resume, questionId] : [message, resume])).digest("hex");
+      ? [message, resume, questionId, decision] : connectionReplacement ? ["resume_with_connection", connectionReplacement]
+        : startFresh ? [message, resume, "fresh"] : questionId ? [message, resume, questionId] : [message, resume])).digest("hex");
     if (commandFacts && (commandFacts.command.operation.action !== "task.dispatch" || !UUID.test(commandFacts.command.operation.taskId)
       || commandFacts.command.operation.conversationId !== store.sessionId)) throw new AgentBoundaryContractError("RUNTIME_UNSUPPORTED", "control.target");
     const duplicate = store.read().requests.find(request => request.requestId === requestId);
@@ -2335,6 +2372,20 @@ export class LocalWorkspaceHost {
       if ([...this.jobs.values()].some(job => !job.closed && job.workspaceId === workspaceId && job.store.sessionId === store.sessionId)) throw new Error("Agent is still running or draining");
       lease = WorkspaceSessionLease.acquire(context.storage, store.sessionId);
       let value = store.read(); // lock BEFORE loading the resumable state
+      let replacement: ScopedRunConnection | undefined;
+      if (connectionReplacement) {
+        assertReplacementView!();
+        const failure = this.providerFailureSnapshot(context, value, this.runtimeStageReports(context, agentId, store.sessionId)).providerOutcome;
+        const candidate = this.connectionRecovery(context, value, failure);
+        if (value.revision !== connectionReplacement.expectedConversationRevision || candidate?.runId !== connectionReplacement.runId)
+          throw new Error("Workspace provider failure or conversation changed; refresh before confirming");
+        const original = value.task!.workspaceRunBinding!.connection;
+        if (connectionReplacement.connectionId === original.connectionId
+          && connectionReplacement.expectedCredentialGeneration === original.credentialGeneration
+          && connectionReplacement.expectedConnectionRevision === original.connectionRevision)
+          throw new Error("Select an updated or different saved connection");
+        replacement = context.connections.capture(connectionReplacement.connectionId);
+      }
       const matchRecovery = canRecognizeContinue && value.recoveryRestriction
         && origin.channel !== "internal" && !parent && !scheduledConnection;
       const standaloneContinue = bareContinue || Boolean(matchRecovery && requestsRecoveryContinuation(message, "standalone"));
@@ -2413,7 +2464,7 @@ export class LocalWorkspaceHost {
 
       if (resume && value.task?.workspaceRunBinding) {
         const failure = this.resumeProviderFailure(context, value, channel?.id);
-        if (failure) throw new WorkspaceProviderAdmissionError(failure);
+        if (failure && !replacement) throw new WorkspaceProviderAdmissionError(failure);
         const binding = value.task.workspaceRunBinding;
         new WorkspaceTreeBudget(context.storage, binding.lineage.rootRunId ?? binding.runId, binding.budget, binding.lineage.depth === 1).assertResumeAdmission(value.runUsage);
       }
@@ -2453,12 +2504,12 @@ export class LocalWorkspaceHost {
           && checkpoint.completion.dependency.detail === obsoleteLookup.question) {
           const { blockedStep: _step, blockReason: _reason, completion: _completion, ...retained } = checkpoint;
           value.task = { ...value.task, checkpoint: retained };
-        } else if (checkpoint && value.task.lastOutcome === "error" && workspaceProviderLegacyHttp400(checkpoint.blockReason)) {
+        } else if (checkpoint && (replacement || value.task.lastOutcome === "error" && workspaceProviderLegacyHttp400(checkpoint.blockReason))) {
           // Older checkpoints can retain the provider body. Retire the paired blocked step and reason together.
           const { blockedStep: _step, blockReason: _reason, ...retained } = checkpoint;
           value.task = { ...value.task, checkpoint: retained };
         }
-        const previousTask = isContinue || answerQuestion ? structuredClone(value.task) : undefined;
+        const previousTask = !replacement && (isContinue || answerQuestion) ? structuredClone(value.task) : undefined;
         if (answerQuestion) {
           if (value.task.status !== "running" && freshTaskCompletion(value.task)?.state !== "awaiting_user") {
             // Rebuild the question checkpoint in memory under its original turn. Only the real
@@ -2471,6 +2522,7 @@ export class LocalWorkspaceHost {
         }
         const continued = continueTaskExecution(value.task, { kind: "steer", expectedTurnId: value.task.turnId, turnId: randomUUID() });
         if (!continued.ok) throw new Error(continued.reason); task = continued.task;
+        if (replacement) task.workspaceRunBinding = freezeWorkspaceRunBinding({ ...task.workspaceRunBinding!, connection: replacement });
         if (previousTask?.brief) completionRecovery = { previousTask, currentTask: task, ...(answeredQuestionId ? { answeredQuestionId } : {}) };
         context.resources.agents.resolveTask(task.workspaceRunBinding!.agent);
       } else {
@@ -2530,6 +2582,7 @@ export class LocalWorkspaceHost {
       if (commandFacts?.routingChannelId) acceptCommand();
       const checkAdmission = () => {
         assertTransport?.();
+        assertReplacementView?.();
         if (this.closing || this.updateLease || parentSignal?.aborted || parent?.closed
           || this.lifecycleChanges.has(JSON.stringify([workspaceId, agentId]))) throw new Error("Workspace run admission changed");
         lease!.assertCurrent();
@@ -2557,7 +2610,8 @@ export class LocalWorkspaceHost {
         }) : createWorkspaceSyntheticProvider))(connection, providerConnection,
           { agent, objective: task.objective, colleagues: () => { const all = context.resources.agents.list().agents;
             return commandFacts?.routingChannelId ? all.filter(row => this.localChannels(workspaceId).routingAudience(commandFacts.routingChannelId!).memberIds.includes(row.agentId)) : all; } });
-      const provider = new WorkspaceProviderRecovery(context.storage, agentId, channel?.id).observe(selectedProvider, binding.runId);
+      const recovery = new WorkspaceProviderRecovery(context.storage, agentId, channel?.id, binding);
+      const provider = recovery.observe(selectedProvider, binding.runId);
       // Ordinary C3 prepares dependencies before acceptance. C6 first binds the exclusive claim;
       // any later dependency failure uses the original C4 pre-issuance settlement, never another owner.
       const directRequest = (origin.source === "ui" && origin.channel === "rpc") || (origin.source === "cli" && origin.channel === "cli");
@@ -2590,6 +2644,10 @@ export class LocalWorkspaceHost {
       };
       if (!supersededLookup) requestInitialQuestion();
       acceptCommand();
+      if (replacement) {
+        checkAdmission();
+        recovery.prepareReplacement(binding.runId);
+      }
       const modelHistoryStart = value.history.length;
       value.history.push({ role: "user", content: message }); value.task = task;
       if (recoveryRestriction) value.recoveryRestriction = { runId: binding.runId, kind: recoveryRestriction };
@@ -2597,7 +2655,7 @@ export class LocalWorkspaceHost {
       value.attempt = { attemptId: lease.attemptId, fence: (value.attempt?.fence ?? 0) + 1, runId: binding.runId, state: "running", startedAt: new Date().toISOString(), endedAt: null };
       value.requests.push({ requestId, digest, taskId: task.id, runId: binding.runId }); value = store.save(value.revision, value,
         commandFacts?.recovery ? commandExecution!.control.claimProjection(commandExecution!.intake) : undefined);
-      journal.settle(requestId, "accepted", { taskId: task.id, runId: binding.runId });
+      journal.settle(requestId, "accepted", { taskId: task.id, runId: binding.runId, ...(replacement ? { reason: "connection_switched" } : {}) });
       messageTiming.mark("T2");
       if (supersededLookup) {
         // The conversation must durably retire the old blocker before dropping its matching card.

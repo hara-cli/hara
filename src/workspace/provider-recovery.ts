@@ -8,6 +8,8 @@ import { channelSessionId } from "./channel-session.js";
 import { sameWorkspaceResourceBinding, type WorkspaceResourceBinding, type WorkspaceResourceStorage } from "./resource-context.js";
 import { exact, plain, positive, UUID, WorkspaceJsonState } from "./local-state.js";
 import { workspaceProviderBillingKind } from "./provider-outcome.js";
+import { createHash } from "node:crypto";
+import type { WorkspaceRunBinding } from "./run-binding.js";
 
 export const WORKSPACE_PROVIDER_FAILURES = ["connection_model_unavailable", "connection_auth_required", "connection_quota_exhausted", "connection_region_unavailable"] as const;
 export type WorkspaceProviderFailure = typeof WORKSPACE_PROVIDER_FAILURES[number];
@@ -78,35 +80,59 @@ export class WorkspaceProviderAdmissionError extends Error {
 }
 interface FailureState {
   schemaVersion: 1; revision: number; resourceBinding: WorkspaceResourceBinding; agentId: string; channelId?: string;
-  runId: string | null; reason: WorkspaceProviderFailure | null;
+  runId: string | null; reason: WorkspaceProviderFailure | null; route?: string;
 }
 /** Separate, scoped recovery evidence leaves the existing conversation/RunBinding schema unchanged.
  * Each session (private chat, or one channel per Agent) keeps its own evidence, so a later failure in
  * another session never overwrites it. Private-chat files keep their original name and fields. */
 export class WorkspaceProviderRecovery {
   private readonly state: WorkspaceJsonState<FailureState>;
-  constructor(storage: WorkspaceResourceStorage, agentId: string, channelId?: string) {
+  private readonly replacement?: WorkspaceJsonState<FailureState>;
+  constructor(storage: WorkspaceResourceStorage, agentId: string, channelId?: string, binding?: Pick<WorkspaceRunBinding, "runId" | "connection">) {
     if (!isWorkspaceAgentId(agentId)) throw new Error("Invalid provider recovery owner");
     const sessionId = channelId ? channelSessionId(channelId, agentId) : agentId.slice(3);
-    const fields = ["schemaVersion", "revision", "resourceBinding", "agentId", ...(channelId ? ["channelId"] : []), "runId", "reason"];
-    this.state = new WorkspaceJsonState(storage, `provider-recovery-${sessionId}.json`, value => {
+    this.state = this.openState(storage, `provider-recovery-${sessionId}.json`, agentId, channelId);
+    if (!channelId && binding) {
+      const { runId, connection } = binding;
+      const route = createHash("sha256").update(JSON.stringify([runId, connection.connectionId, connection.connectionRevision,
+        connection.credentialGeneration, connection.model, connection.reasoning])).digest("hex");
+      this.replacement = this.openState(storage, `provider-route-${sessionId}-${route.slice(0, 24)}.json`, agentId, undefined, { runId, route });
+    }
+  }
+  private openState(storage: WorkspaceResourceStorage, file: string, agentId: string, channelId?: string, replacement?: { runId: string; route: string }) {
+    const fields = ["schemaVersion", "revision", "resourceBinding", "agentId", ...(channelId ? ["channelId"] : []), "runId", "reason", ...(replacement ? ["route"] : [])];
+    const state: WorkspaceJsonState<FailureState> = new WorkspaceJsonState(storage, file, value => {
       if (!plain(value) || !exact(value, fields)
         || value.schemaVersion !== 1 || !positive(value.revision) || value.agentId !== agentId || (channelId && value.channelId !== channelId)
-        || !sameWorkspaceResourceBinding(value.resourceBinding as WorkspaceResourceBinding, this.state.binding())
-        || typeof value.runId !== "string" || !UUID.test(value.runId) || !WORKSPACE_PROVIDER_FAILURES.includes(value.reason as WorkspaceProviderFailure)) {
+        || !sameWorkspaceResourceBinding(value.resourceBinding as WorkspaceResourceBinding, state.binding())
+        || typeof value.runId !== "string" || !UUID.test(value.runId) || (replacement && (value.runId !== replacement.runId || value.route !== replacement.route))
+        || !(replacement && value.reason === null) && !WORKSPACE_PROVIDER_FAILURES.includes(value.reason as WorkspaceProviderFailure)) {
         throw new WorkspaceProviderAdmissionError("connection_recovery_unavailable");
       }
       return structuredClone(value) as unknown as FailureState;
-    }, () => ({ schemaVersion: 1, revision: 0, resourceBinding: this.state.binding(), agentId, ...(channelId ? { channelId } : {}), runId: null, reason: null }));
+    }, () => ({ schemaVersion: 1, revision: 0, resourceBinding: state.binding(), agentId, ...(channelId ? { channelId } : {}),
+      runId: null, reason: null, ...replacement }));
+    return state;
+  }
+  /** This record can only affect the replacement binding. If publishing the conversation fails,
+   * the original binding still reads its original failure across a restart. */
+  prepareReplacement(runId: string): void {
+    const state = this.replacement, before = state?.read();
+    if (!state || before?.runId !== runId) throw new WorkspaceProviderAdmissionError("connection_recovery_unavailable");
+    if (before.reason) throw new WorkspaceProviderAdmissionError(before.reason);
+    if (before.revision === 0) state.update(0, value => value);
+  }
+  private recoveryState() {
+    return this.replacement && this.replacement.read().revision > 0 ? this.replacement : this.state;
   }
   reason(runId: string): WorkspaceProviderFailure | null {
-    const value = this.state.read(); return value.runId === runId ? value.reason : null;
+    const value = this.recoveryState().read(); return value.runId === runId ? value.reason : null;
   }
   observe(provider: Provider, runId: string): Provider {
     const record = (message: string, metadata?: ProviderErrorMetadata) => {
       const reason = workspaceProviderFailure(message, metadata); if (!reason) return;
-      const before = this.state.read();
-      this.state.update(before.revision, value => ({ ...value, runId, reason }));
+      const state = this.recoveryState(), before = state.read();
+      state.update(before.revision, value => ({ ...value, runId, reason }));
     };
     return {
       id: provider.id, model: provider.model, supportsToolImages: provider.supportsToolImages, trailingTurnContext: provider.trailingTurnContext,
