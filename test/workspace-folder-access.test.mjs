@@ -305,7 +305,7 @@ test("two projects with the same Claude encoding never produce a guessed engine 
   const first = await until(a.card);
   await a.respond(first.id, "allow_task");
   await a.settle();
-  assert.equal(await a.card(), null);
+  assert.equal(await a.card(), undefined);
   const resultAt = (index, name) => JSON.parse(a.observed[index].history.findLast(row => row.role === "tool")
     .results.find(row => row.name === name).content);
   const metadata = resultAt(2, "workspace_project_memory");
