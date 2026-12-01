@@ -356,6 +356,7 @@ test("remote Windows failures without an HTTP(S) proxy retain safe PAC/SOCKS gui
         assert.match(error.message, /PAC-only or SOCKS-only/i);
         assert.match(error.message, /hara config set proxy/i);
         assert.match(error.message, /ENETUNREACH/i);
+        assert.equal(error.code, "ENETUNREACH");
         assert.doesNotMatch(error.message, /private-gateway|private transport detail|wpad\\.example/i);
         return true;
       },

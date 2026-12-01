@@ -6,6 +6,8 @@ import { runtimeToolTargetLabel } from "./runtime-tool-label.js";
 import { WorkspaceFolderReadAccessDenied } from "./folder-reference.js";
 import type { MessageTimingPoint, MessageTimingRecorder } from "./message-timing.js";
 import { runtimeStageErrorKind } from "../agent-runtime/stage-observer.js";
+import { providerErrorMetadata } from "../providers/retry.js";
+import { workspaceProviderOutcome, type WorkspaceProviderOutcome } from "./provider-outcome.js";
 import { decorateWorkspaceExtensionTool, isWorkspaceExtensionTool } from "./extension-binding.js";
 import type { CompletionEvidenceLedger } from "../agent/completion-evidence.js";
 import { createWorkspaceCompletionEvidence } from "./completion-evidence-store.js";
@@ -81,6 +83,8 @@ interface PermitState {
   contextStats?: WorkspaceContextStats;
   wakeChars: number;
   audit: WorkspaceExecutionAudit;
+  providerFailure?: { modelCall: number; outcome: WorkspaceProviderOutcome };
+  onProviderFailure?: (modelCall: number, outcome: WorkspaceProviderOutcome) => void;
   runtimeStages?: RuntimeStageRecorder;
   messageTiming?: MessageTimingRecorder;
   firstStageToken: boolean;
@@ -161,6 +165,7 @@ export function createWorkspaceRunPermit(input: {
    * durable messages share this run's audience; the bounded view is derived here, never supplied. */
   modelHistory?: { history: NeutralMsg[]; start: number; retain?: (result: ToolResult) => string; usedTokens?: () => number; recentConversation?: boolean };
   observeContext?(value: WorkspaceContextObservation): void;
+  onProviderFailure?(modelCall: number, outcome: WorkspaceProviderOutcome): void;
   /** Host-created diagnostic recorder, never accepted from model/RPC data. */
   runtimeStages?: RuntimeStageRecorder;
   messageTiming?: MessageTimingRecorder;
@@ -248,9 +253,13 @@ export function createWorkspaceRunPermit(input: {
       state.resetRoundClock?.();
       state.boundaryExecution?.beforeModel(state.usage.modelCalls);
       publishUsage(state, { modelCalls: 1 });
-      const auditIndex = state.audit.start("model", state.usage.modelCalls, "provider"), callStarted = performance.now();
-      const endStage = runtimeStageObserve(state, () => state.runtimeStages?.beginEvent("model_roundtrip", { call: state.usage.modelCalls }));
+      const modelCall = state.usage.modelCalls;
+      const auditIndex = state.audit.start("model", modelCall, "provider"), callStarted = performance.now();
+      const endStage = runtimeStageObserve(state, () => state.runtimeStages?.beginEvent("model_roundtrip", { call: modelCall }));
       let outcome: "completed" | "error" | "cancelled" = "error", errorKind: WorkspaceExecutionError = "thrown", status: number | null = null;
+      let providerFailure: WorkspaceProviderOutcome | undefined;
+      state.providerFailure = undefined;
+      const observesProvider = !state.runtimeModel && (binding.agent.runtimeId === "pi" || binding.agent.runtimeId === "hara");
       let stageError = runtimeStageErrorKind(undefined);
       const observation = { modelCall: state.usage.modelCalls, systemChars: args.system.length, toolSchemaChars: JSON.stringify(args.tools).length,
         systemAndToolsUtf8Bytes: Buffer.byteLength(args.system + JSON.stringify(args.tools)), modelHistoryChars: historyChars(args.history), wakeChars: state.wakeChars,
@@ -285,7 +294,20 @@ export function createWorkspaceRunPermit(input: {
           runtimeStageObserve(state, () => state.runtimeStages?.markRetry(event.kind === "rate_limit" ? "runtime_rate_limit" : event.kind === "timeout" ? "timeout" : "runtime_network"));
           args.onRetry?.(event);
         }) };
-      const operation = Promise.resolve().then(() => { assertLive(); if (guardedArgs.signal.aborted) throw new Error("Workspace model cancelled"); return state.runtimeModel ? state.runtimeModel(guardedArgs) : input.provider.turn(guardedArgs); });
+      const operation = Promise.resolve().then(async () => {
+        assertLive();
+        if (guardedArgs.signal.aborted) throw new Error("Workspace model cancelled");
+        if (state.runtimeModel) return state.runtimeModel(guardedArgs);
+        try { return await input.provider.turn(guardedArgs); }
+        catch (error) {
+          if (observesProvider) {
+            providerFailure = workspaceProviderOutcome(error instanceof Error ? error.message : "", providerErrorMetadata(error));
+            status = providerFailure.httpStatus;
+            errorKind = "provider_error";
+          }
+          throw error;
+        }
+      });
       try {
         const result: TurnResult = await track(state, operation);
         // Even a cancelled/late request consumes its recorded telemetry, but never releases more tools.
@@ -300,18 +322,23 @@ export function createWorkspaceRunPermit(input: {
         outcome = result.stop === "error" ? "error" : "completed"; errorKind = result.stop === "error" ? "provider_error" : null;
         stageError = runtimeStageErrorKind(result.errorMetadata?.code ?? result.errorMsg);
         status = result.errorMetadata?.status ?? null;
+        if (outcome === "error" && observesProvider && result.errorMsg !== "interrupted") {
+          providerFailure = workspaceProviderOutcome(result.errorMsg ?? "", result.errorMetadata);
+          status = providerFailure.httpStatus;
+        }
         return result;
       } finally {
         if (input.signal.aborted || args.signal?.aborted || revoked.signal.aborted) { outcome = "cancelled"; errorKind = "cancelled"; }
         runtimeStageObserve(state, () => endStage?.(outcome, outcome === "error" ? stageError : undefined));
         state.audit.finish(auditIndex, performance.now() - callStarted, outcome, errorKind, status);
+        if (outcome === "error" && errorKind === "provider_error" && providerFailure) state.providerFailure = { modelCall, outcome: providerFailure };
       }
     },
   };
   state = { completionEvidence: createWorkspaceCompletionEvidence(input.storage, binding, input.completionRecovery), nativeConversationSafe: true, compactionSource: input.compactionSource, onNativeRisks: input.onNativeRisks, storage: input.storage, assertLive, provider, cwd, managedProject, ...(managedProject ? { managedLegacyRoot: legacyRoot, legacyManagedProject } : {}), hasLegacyToolPolicy: Boolean(input.resources.agents.resolveTask(binding.agent).toolPolicy), stateHome, signal: input.signal, tools: new Set(input.toolNames), usage: { ...input.usage },
     updateUsage: input.updateUsage, pending: new Set(), lease: input.lease, retired: false, started: false, wakeChars: 0,
     interaction: input.interaction, retryActionKey: input.retryActionKey, onQuestion: input.onQuestion, onInteractionChanged: input.onInteractionChanged, interactionUsage: input.interactionUsage, startedAt: started, toolTail: Promise.resolve(),
-    audit: new WorkspaceExecutionAudit(input.storage, binding.runId, binding.agent.agentId),
+    audit: new WorkspaceExecutionAudit(input.storage, binding.runId, binding.agent.agentId), onProviderFailure: input.onProviderFailure,
     runtimeStages: input.runtimeStages, messageTiming: input.messageTiming, firstStageToken: false, onRuntimeStageChanged: input.onRuntimeStageChanged,
     ...(input.modelHistory ? { modelHistory: { ...input.modelHistory,
       prefixDigest: createHash("sha256").update(canonical(input.modelHistory.history.slice(0, input.modelHistory.start))).digest("hex") } } : {}) };
@@ -512,6 +539,16 @@ export function workspaceRunAsyncAnswers(permit: WorkspaceRunPermit): NeutralMsg
 }
 export function workspaceRunBeginToolBatch(permit: WorkspaceRunPermit, names: readonly string[]): void {
   stateOf(permit).interaction?.beginBatch(names);
+}
+export function workspaceRunBeginProviderTurn(permit: WorkspaceRunPermit): void {
+  stateOf(permit).providerFailure = undefined;
+}
+/** The governor selected this failure as terminal after its existing replay decisions. */
+export function workspaceRunFinishProviderFailure(permit: WorkspaceRunPermit): WorkspaceProviderOutcome | undefined {
+  const state = stateOf(permit), failure = state.providerFailure;
+  if (!failure || state.signal.aborted) return undefined;
+  state.onProviderFailure?.(failure.modelCall, failure.outcome);
+  return failure.outcome;
 }
 export function executeWorkspaceTool<T>(permit: WorkspaceRunPermit, name: string, execute: (input?: unknown) => Promise<T>, toolFailed?: (result: T) => boolean, toolInput?: unknown, toolCallId?: string, selectedTool?: Tool): Promise<T> {
   const state = stateOf(permit); state.assertLive();

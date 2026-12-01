@@ -9,6 +9,8 @@ import type { Provider, NeutralMsg, ProviderRetryEvent, ToolResult, ImageAttachm
 import { isTaskRuntimeBinding } from "../agent-runtime/bindings.js";
 import { WORKSPACE_AGENT_EXECUTION_PENDING } from "../workspace/agent-binding.js";
 import { beginWorkspaceGovernedRun, executeWorkspaceTool, prepareWorkspaceRunHistory, prepareWorkspaceRunWakeBrief, workspaceRunToolAllowed, workspaceRunQuestion, workspaceRunIsInteractive, bindWorkspaceRoundClock, workspaceRunHasPendingInteraction, workspaceRunBeginToolBatch, workspaceRunAsk, workspaceRunAsyncAnswers, workspaceRunNativeEvidence, workspaceRunCanCompleteConversation, workspaceRunCompletionEvidence, type WorkspaceRunPermit } from "../workspace/execution.js";
+import { workspaceRunBeginProviderTurn, workspaceRunFinishProviderFailure } from "../workspace/execution.js";
+import { workspaceProviderCheckpointDetail } from "../workspace/provider-outcome.js";
 import { createToolImageStore, redactOwnedToolImageText } from "../tools/tool-images.js";
 import { redactOwnedToolImageValue } from "../security/tool-media-redaction.js";
 import { createComputerRunScope, closeComputerRunScope } from "../tools/computer-run.js";
@@ -2230,6 +2232,7 @@ async function runAgentInner(
             ...(carried.continuation ? { continuation: carried.continuation } : {}),
           };
         }
+        if (opts.workspaceRun) workspaceRunBeginProviderTurn(opts.workspaceRun);
         const turnArgs: TurnArgs = {
           system,
           systemParts: stableSystemParts,
@@ -2563,7 +2566,12 @@ async function runAgentInner(
         }
         continue;
       }
-      const msg = kind === "interrupted" ? "(interrupted)" : `[${activeProvider.id} error] ${r.errorMsg ?? "unknown"}${errorHint(kind, r.errorMsg)}`;
+      const workspaceFailure = opts.workspaceRun && kind !== "interrupted" ? workspaceRunFinishProviderFailure(opts.workspaceRun) : undefined;
+      // Workspace checkpoints and retained tool results can enter the next model context.
+      // Use only closed transport facts after the original retry/failover decisions have run.
+      const failureDetail = workspaceFailure ? workspaceProviderCheckpointDetail(workspaceFailure) : undefined;
+      const msg = kind === "interrupted" ? "(interrupted)" : failureDetail ? `[workspace provider error] ${failureDetail}`
+        : `[${activeProvider.id} error] ${r.errorMsg ?? "unknown"}${errorHint(kind, r.errorMsg)}`;
       if (r.toolUses.length) {
         // A provider can fail after partially assembling tool calls. The assistant turn is already persisted;
         // close every call explicitly so the next request is valid, while never executing partial work.
@@ -2583,7 +2591,7 @@ async function runAgentInner(
           results: r.toolUses.map((toolUse) => ({
             id: toolUse.id,
             name: toolUse.name,
-            content: `Error: provider failed before this tool call could be executed. ${r.errorMsg ?? "unknown provider error"}`,
+            content: `Error: provider failed before this tool call could be executed. ${failureDetail ?? r.errorMsg ?? "unknown provider error"}`,
             isError: true,
           })),
         });

@@ -20,6 +20,37 @@ async function connect(handle,origin){
   async close(){if(socket.readyState===WebSocket.CLOSED)return;const closed=once(socket,"close");socket.close();await closed;}};
 }
 async function until(check){for(let attempt=0;attempt<150;attempt++){const value=await check();if(value)return value;await new Promise(r=>setTimeout(r,20));}throw new Error("bounded RPC state wait expired");}
+test("Workspace RPC advertises the provider outcome and only sends the closed failure DTO", async () => {
+ const root = dir();
+ const handle = await startLocalWorkspaceServe({ host: "127.0.0.1", port: 0, cwd: root }, {
+  root, version: "fixture", providerFactory(_connection, binding) { return {
+   id: "openai", model: binding.model, async turn() { return { text: "", toolUses: [], stop: "error",
+    errorMsg: "Synthetic account 4420011, requestId: secret-fixture-request, https://invalid.example",
+    errorMetadata: { status: 503, retryAfterMs: 1200, code: "BACKEND_OVERLOADED" } }; },
+  }; },
+ });
+ const client = await connect(handle);
+ try {
+  const init = await client.request("initialize", { token: handle.token });
+  assert.ok(init.capabilities.includes("workspace.provider-outcome.v1"));
+  const created = await client.request("workspace.create", { label: "Outcome", expectedRevision: init.workspace.revision });
+  const scope = { workspaceId: created.workspaceId, expectedGeneration: created.resourceGeneration };
+  const snapshot = () => client.request("workspace.snapshot", { workspaceId: scope.workspaceId, agentId: null });
+  const initial = await snapshot();
+  assert.equal(initial.conversation.providerOutcome, undefined);
+  const agent = initial.agents.find(row => row.agentId === created.selectedAgentId);
+  await client.request("workspace.agents.setPermissionTier", { ...scope, agentId: agent.agentId, permissionTier: "controlled",
+   configRevision: agent.configRevision, agentEpoch: agent.agentEpoch });
+  await client.request("workspace.connection.synthetic", { ...scope, expectedRevision: 0 });
+  await client.request("workspace.session.send", { ...scope, agentId: created.selectedAgentId, message: "hello", requestId: randomUUID() });
+  const conversation = await until(async () => {
+   const { conversation } = await snapshot();
+   return conversation.providerOutcome ? conversation : null;
+  });
+  assert.deepEqual(conversation.providerOutcome, { kind: "server", httpStatus: 503, retryable: true, retryAfterMs: 1200 });
+  assert.doesNotMatch(JSON.stringify(conversation), /4420011|secret-fixture-request|invalid\.example|BACKEND_OVERLOADED/);
+ } finally { await client.close(); await handle.close(); }
+});
 test("Soft Dark agent RPC exposes Registry options and fences persona and runtime edits",async()=>{
  const root=dir(),handle=await startLocalWorkspaceServe({host:"127.0.0.1",port:0,cwd:root},{root,version:"synthetic"});
  const client=await connect(handle);try{
@@ -48,10 +79,12 @@ test("formal startServe local branch boots without provider/global config and en
   await assert.rejects(client.request("initialize",{token:"x".repeat(64)}),/unauthorized/);
   await assert.rejects(client.request("initialize",{token:"中".repeat(64)}),/unauthorized/);
   await assert.rejects(client.request("initialize",{token:handle.token,clientCapabilities:[1]}),/capabilities/);
-  const init=await client.request("initialize",{token:handle.token,clientCapabilities:["workspace.extensions.manager.v1"]});assert.deepEqual(init.capabilities,["workspace.local-dev.v2","workspace.extensions.v1","workspace.extensions.manager.v1","workspace.extensions.owner-review.v1","workspace.user-interaction.v1","workspace.interaction.v2","workspace.chat-recovery.v1","workspace.local-channels.v1","workspace.local-channels.peer.v1","workspace.channel-pass.v1","workspace.channel-queue.v1","workspace.channel-autonomy.v1","workspace.colleague-schedules.v1","workspace.runtime-login-effort.v1","workspace.runtime-form.v1","workspace.default-runtime.v1","workspace.onboarding.v1","workspace.agents.create-batch.v1", "workspace.media.v1","workspace.media.states.v1", "workspace.media.import.v1", "workspace.i18n.v1","workspace.agents.archive.v1","workspace.agents.appearance.v1","workspace.runtime-proxy.v1","workspace.runtime-stage-events.v1","workspace.live-trace.v1","workspace.message-timing.v1","workspace.assistant-preview.v1","workspace.native-session.v1","workspace.runtime-permissions.v1"]);assert.equal(init.workspace.workspaces.length,0);
+  const init=await client.request("initialize",{token:handle.token,clientCapabilities:["workspace.extensions.manager.v1"]});assert.deepEqual(init.capabilities,["workspace.local-dev.v2","workspace.question-decisions.v1","workspace.read-only-release.v1","workspace.extensions.v1","workspace.extensions.manager.v1","workspace.extensions.owner-review.v1","workspace.user-interaction.v1","workspace.interaction.v2","workspace.chat-recovery.v1","workspace.local-channels.v1","workspace.local-channels.peer.v1","workspace.channel-pass.v1","workspace.channel-queue.v1","workspace.channel-autonomy.v1","workspace.colleague-schedules.v1","workspace.runtime-login-effort.v1","workspace.runtime-form.v1","workspace.default-runtime.v1","workspace.onboarding.v1","workspace.agents.create-batch.v1", "workspace.media.v1","workspace.media.states.v1", "workspace.media.import.v1", "workspace.i18n.v1","workspace.agents.archive.v1","workspace.agents.appearance.v1","workspace.runtime-proxy.v1","workspace.runtime-stage-events.v1","workspace.live-trace.v1","workspace.message-timing.v1","workspace.assistant-preview.v1","workspace.native-session.v1","workspace.runtime-permissions.v1","workspace.provider-outcome.v1"]);assert.equal(init.workspace.workspaces.length,0);
   await assert.rejects(client.request("session.create",{}),/Workspace must be explicit|legacy/);
   const created=await client.request("workspace.create",{label:"Personal",expectedRevision:init.workspace.revision});
   await client.request("workspace.connection.synthetic",{workspaceId:created.workspaceId,expectedGeneration:created.resourceGeneration,expectedRevision:0});
+  const before=await client.request("workspace.snapshot",{workspaceId:created.workspaceId,agentId:null}),agent=before.agents[0];
+  await client.request("workspace.agents.setPermissionTier",{workspaceId:created.workspaceId,expectedGeneration:created.resourceGeneration,agentId:agent.agentId,permissionTier:"controlled",configRevision:agent.configRevision,agentEpoch:agent.agentEpoch});
   const listed=await client.request("workspace.list");await client.request("workspace.select",{workspaceId:created.workspaceId,expectedRevision:listed.revision});
   await assert.rejects(client.request("workspace.session.send",{workspaceId:created.workspaceId,expectedGeneration:randomUUID(),agentId:created.selectedAgentId,message:"hello",requestId:randomUUID()}),/generation/);
   await assert.rejects(client.request("workspace.session.send",{workspaceId:created.workspaceId,expectedGeneration:created.resourceGeneration,agentId:created.selectedAgentId,message:"hello",requestId:randomUUID(),workspaceRunBinding:{authorized:true}}),/unsupported/);

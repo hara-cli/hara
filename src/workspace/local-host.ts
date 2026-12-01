@@ -77,8 +77,9 @@ import { WorkspaceUserInteraction, workspacePermissionInteraction, workspaceQues
 import { requestsRecoveryContinuation, workspaceQuestionChecks, workspaceToolRecoveryChoices, type WorkspaceQuestionDecision } from "./question-decisions.js";
 import { boundWorkspaceText } from "./model-context.js";
 import { createWorkspaceProvider } from "./provider.js";
-import { legacyWorkspaceProviderFailure, workspaceProviderBlockReason, workspaceProviderSubscriptionOrBillingRejection,
+import { legacyWorkspaceProviderFailure, workspaceProviderBlockReason, workspaceProviderLegacyHttp400, workspaceProviderSubscriptionOrBillingRejection,
   WorkspaceProviderAdmissionError, WorkspaceProviderRecovery } from "./provider-recovery.js";
+import { WorkspaceProviderOutcomeStore, type WorkspaceProviderOutcome } from "./provider-outcome.js";
 import { WorkspaceRuntimeInstaller, optionalRuntimeId, type OptionalRuntimeId, type RuntimeLoginSource } from "./runtime-install.js";
 import { WorkspaceRuntimeModels } from "./runtime-models.js";
 import { WorkspaceSecureConnections } from "./secure-connections.js";
@@ -1500,7 +1501,7 @@ export class LocalWorkspaceHost {
     const selectedNative = selectedAgent.runtime.id === "codex" ? codexThreadState(context.storage, selected, value.sessionId).read() : null;
     const resumeAdmission = this.resumeAdmission(context, value);
     const runtimeStages = this.runtimeStageReports(context, selected, value.sessionId);
-    const providerRequestRejection = live ? undefined : this.providerRequestRejection(context, value, runtimeStages);
+    const providerFailure = live ? {} : this.providerFailureSnapshot(context, value, runtimeStages);
     return { workspaceId, resourceGeneration: context.storage.run(() => currentWorkspaceResourceBinding()!.generation),
       inheritance: workspaceId === this.inheritanceWorkspaceId ? this.inheritanceState : noLegacyStartup(),
       label: row.label, ...(row.labelSource ? { labelSource: row.labelSource, labelKey: row.labelKey } : {}), agentRevision: catalog.revision, agents: catalog.agents,
@@ -1521,8 +1522,8 @@ export class LocalWorkspaceHost {
         ...(value.recoveryRestriction && this.supportsQuestionDecisions(value) ? { recoveryRestriction: value.recoveryRestriction } : {}),
         permissionTier: value.task?.workspaceAgentBinding?.permissionTier ?? "controlled",
         completion: value.task?.checkpoint?.completion ?? null,
-        blockReason: workspaceProviderBlockReason(value.task?.checkpoint?.blockReason, resumeAdmission.reason, Boolean(providerRequestRejection)),
-        ...(providerRequestRejection ? { providerRequestRejection } : {}),
+        blockReason: workspaceProviderBlockReason(value.task?.checkpoint?.blockReason, resumeAdmission.reason, Boolean(providerFailure.providerRequestRejection)),
+        ...providerFailure,
         pendingQuestion: this.pendingUserQuestion(context, value), recoveryQuestion: this.recoveryQuestion(context, value),
         ...(clientId && this.folderAccessClients.has(clientId) && live?.clientId === clientId
           ? { folderAccessRequest: live.folderAccess?.card() ?? null } : {}),
@@ -1620,19 +1621,30 @@ export class LocalWorkspaceHost {
       try { return projectRuntimeStageReports([report], active); } catch { return []; }
     });
   }
-  private providerRequestRejection(context: WorkspaceHostContext, value: WorkspaceConversation, reports: RuntimeStageReport[]) {
+  private providerFailureSnapshot(context: WorkspaceHostContext, value: WorkspaceConversation, reports: RuntimeStageReport[]): {
+    providerOutcome?: WorkspaceProviderOutcome; providerRequestRejection?: { kind: "subscription_or_billing"; httpStatus: 400 };
+  } {
     const attempt = value.attempt;
-    if (attempt?.state !== "blocked" || !workspaceProviderSubscriptionOrBillingRejection(value.task?.checkpoint?.blockReason)) return;
+    if (attempt?.state !== "blocked") return {};
     const report = reports.find(row => row.runId === attempt.runId && row.attemptId === attempt.attemptId);
-    if (report?.state !== "error") return;
+    if (report?.state !== "error") return {};
     const round = report.events.filter(event => event.kind === "model_roundtrip" && event.phase === "end").at(-1);
-    if (round?.outcome !== "error" || round.call === null) return;
+    if (round?.outcome !== "error" || round.call === null) return {};
     // A run's audit also contains earlier attempts. Use only the failed model round of this attempt.
+    let operation;
     try {
-      const operation = new WorkspaceExecutionAudit(context.storage, attempt.runId, value.agentId).read().operations.at(-1);
-      if (operation?.kind === "model" && operation.call === round.call && operation.outcome === "error"
-        && operation.error === "provider_error" && operation.status === 400) return { kind: "subscription_or_billing" as const, httpStatus: 400 as const };
-    } catch { /* Missing or invalid audit evidence leaves the general failure copy. */ }
+      operation = new WorkspaceExecutionAudit(context.storage, attempt.runId, value.agentId).read().operations.at(-1);
+    } catch { return {}; }
+    if (operation?.kind !== "model" || operation.call !== round.call || operation.outcome !== "error" || operation.error !== "provider_error") return {};
+    let providerOutcome: WorkspaceProviderOutcome | undefined;
+    try {
+      providerOutcome = new WorkspaceProviderOutcomeStore(context.storage, value.agentId, value.sessionId)
+        .read(attempt.runId, attempt.attemptId, operation.call, operation.status);
+    } catch { /* Older or unreadable outcome evidence still permits the legacy display. */ }
+    const legacyRejection = operation.status === 400 && (providerOutcome?.kind === "subscription" || providerOutcome?.kind === "billing"
+      || !providerOutcome && workspaceProviderSubscriptionOrBillingRejection(value.task?.checkpoint?.blockReason));
+    return { ...(providerOutcome ? { providerOutcome } : {}),
+      ...(legacyRejection ? { providerRequestRejection: { kind: "subscription_or_billing", httpStatus: 400 } } : {}) };
   }
   /** Human transport only. Accept identity, never report content, filenames or a destination path. */
   exportRuntimeDiagnostic(workspaceId: string, agentId: string, sessionId: string, runId: string, attemptId: string) {
@@ -2395,9 +2407,9 @@ export class LocalWorkspaceHost {
           && checkpoint.completion.dependency.detail === obsoleteLookup.question) {
           const { blockedStep: _step, blockReason: _reason, completion: _completion, ...retained } = checkpoint;
           value.task = { ...value.task, checkpoint: retained };
-        } else if (checkpoint && value.task.lastOutcome === "error" && workspaceProviderSubscriptionOrBillingRejection(checkpoint.blockReason)) {
-          // A new attempt owns its own provider failure; the previous 400 must not be promoted again.
-          const { blockReason: _reason, ...retained } = checkpoint;
+        } else if (checkpoint && value.task.lastOutcome === "error" && workspaceProviderLegacyHttp400(checkpoint.blockReason)) {
+          // Older checkpoints can retain the provider body. Retire the paired blocked step and reason together.
+          const { blockedStep: _step, blockReason: _reason, ...retained } = checkpoint;
           value.task = { ...value.task, checkpoint: retained };
         }
         const previousTask = isContinue || answerQuestion ? structuredClone(value.task) : undefined;
@@ -2596,6 +2608,13 @@ export class LocalWorkspaceHost {
         modelHistory: { history: value.history, start: modelHistoryStart, retain: result => owned.receipts!.retain(result), recentConversation: recent.length > 0,
           usedTokens: () => { const usage = tree.read().usage; return usage.inputTokens + usage.outputTokens; } },
         observeContext: observation => { owned.lease.assertCurrent(); audit.append(observation); },
+        onProviderFailure: owned.channelId ? undefined : (modelCall, outcome) => {
+          try {
+            owned.lease.assertCurrent();
+            new WorkspaceProviderOutcomeStore(context.storage, agentId, store.sessionId)
+              .record({ runId: binding.runId, attemptId: owned.lease.attemptId, modelCall, outcome });
+          } catch { /* Optional display evidence cannot change the run's terminal state. */ }
+        },
         runtimeStages: owned.runtimeStages, messageTiming: owned.messageTiming,
         onNativeRisks: events => {
           owned.lease.assertCurrent();

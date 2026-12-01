@@ -376,9 +376,8 @@ function safeModelNetworkError(
     : platform === "win32"
       ? MODEL_NETWORK_FAILURE_DIAGNOSTICS.unsupportedWindowsProxy
       : MODEL_NETWORK_FAILURE_DIAGNOSTICS.direct;
-  return new Error(
-    `${SAFE_MODEL_NETWORK_ERROR_PREFIX}${diagnosis.path}${code ? ` (${code})` : ""}; ${diagnosis.guidance}`,
-  );
+  const failure = new Error(`${SAFE_MODEL_NETWORK_ERROR_PREFIX}${diagnosis.path}${code ? ` (${code})` : ""}; ${diagnosis.guidance}`);
+  return code ? Object.assign(failure, { code }) : failure;
 }
 
 type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
