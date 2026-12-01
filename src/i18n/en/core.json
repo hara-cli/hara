@@ -37,6 +37,7 @@
   "core.closeout.saved_artifacts_not_proof_of_full_completion": "Saved artifacts (not proof of full completion):",
   "core.closeout.still_to_do_or_verify": "Still to do or verify:",
   "core.closeout.choose_open_new_session_then_send_a_new_message": "\n\nChoose Open new session, then send a new message. The original session and recorded results are retained.",
+  "core.closeout.codex_session_origin_mismatch": "The saved Codex session belongs to a different environment. Open a new native session, then resend your message. Your Hara conversation stays available.",
   "core.closeout.check_existing_receipts_and_diagnose_and_resolve_the_error": "\n\nCheck existing receipts and diagnose and resolve the error or blocking condition above before requesting a retry. Do not repeat uploads or messages; resuming alone does not resolve this blocker.",
   "core.closeout.recorded_results_are_retained_check_existing_receipts_and_the": "\n\nRecorded results are retained. Check existing receipts and the pause reason above before resuming; do not repeat uploads or messages. Use /continue in this conversation after resolving the boundary.",
   "core.retained.defaultQuestion": "A user decision is required to continue.",

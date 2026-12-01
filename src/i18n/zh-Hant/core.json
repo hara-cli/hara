@@ -37,6 +37,7 @@
   "core.closeout.saved_artifacts_not_proof_of_full_completion": "已儲存的產物（不代表全部驗收通過）：",
   "core.closeout.still_to_do_or_verify": "尚待處理或核驗：",
   "core.closeout.choose_open_new_session_then_send_a_new_message": "\n\n請點選「開新會話」，由你明確重設會話後再傳送新訊息。原會話和已有結果會保留。",
+  "core.closeout.codex_session_origin_mismatch": "已保存的 Codex 會話來源與目前環境不符。請開一個新的原生會話，再傳送訊息。Hara 對話會保留。",
   "core.closeout.check_existing_receipts_and_diagnose_and_resolve_the_error": "\n\n請先核對已有回執並排查、解決上方錯誤或攔截原因，再請求重試。不要重複上傳或傳送；不能僅靠繼續執行來消除該阻礙。",
   "core.closeout.recorded_results_are_retained_check_existing_receipts_and_the": "\n\n已記錄的結果會保留。請先核對回執和上方暫停原因，不要重複上傳或傳送；解決阻礙後可在目前對話輸入 /continue 繼續。",
   "core.retained.defaultQuestion": "需要你的確認後才能繼續。",

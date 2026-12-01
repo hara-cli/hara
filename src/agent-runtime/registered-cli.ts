@@ -24,7 +24,7 @@ import { codexHostToolOverrides } from "./codex-host-config.js";
 import { runtimeProxyFailure } from "../security/runtime-proxy.js";
 import { createRuntimeStageProcessObserver } from "./stage-observer.js";
 import { runtimeUseProtocolSucceeded } from "./runtime-use-success.js";
-import { codexSessionPool } from "./codex-session.js";
+import { CODEX_SESSION_ORIGIN_MISMATCH, CodexSessionOriginMismatchError, codexSessionPool } from "./codex-session.js";
 
 /** Only the level published by this Workspace's live model inventory may reach the native CLI. */
 function codexEffortArgs(effort: string | null): string[] {
@@ -96,7 +96,12 @@ export function registeredCliDriver(id: "codex" | "claude", installer: Workspace
       return { status: "error", error: "Agent Runtime '" + id + "' does not support reasoning effort; no level was applied" };
     }
     let successfulUse: (() => void) | undefined;
-    const session = id === "codex" ? await codexSessionPool(installer).acquire(permit, assertCurrent) : undefined;
+    let session;
+    try { session = id === "codex" ? await codexSessionPool(installer).acquire(permit, assertCurrent) : undefined; }
+    catch (error) {
+      if (!(error instanceof CodexSessionOriginMismatchError)) throw error;
+      return { status: "error", error: CODEX_SESSION_ORIGIN_MISMATCH };
+    }
     let hostSeed: { ledger: WorkspaceContextCompactions; summary: ContextSummary; source: NonNullable<ReturnType<typeof workspaceCompactionSource>>; tokens: number; historyBoundary: number; sourceKey: string } | undefined;
     const native = createRegisteredCliMcpTurn({
       signal: options.signal!, assertCurrent, jsonEvents: id === "codex",

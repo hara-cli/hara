@@ -32,6 +32,10 @@ const object = (value: unknown): Record<string, unknown> => plain(value) ? value
 const codexModelId = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/u.test(value)
   && !value.includes("..") && !value.includes("//") && !value.endsWith("/");
 const codexEffortId = (value: unknown): value is string => typeof value === "string" && /^[a-z][a-z0-9-]{0,31}$/u.test(value);
+export const CODEX_SESSION_ORIGIN_MISMATCH = "Saved Codex thread belongs to a different login or project origin; no fallback was selected";
+export class CodexSessionOriginMismatchError extends Error {
+  constructor() { super(CODEX_SESSION_ORIGIN_MISMATCH); }
+}
 class CodexDefaultSettingsUnavailable extends Error {
   constructor() { super("Codex default model or reasoning effort is unconfirmed; choose explicit supported settings"); }
 }
@@ -178,7 +182,7 @@ export class GovernedCodexSession {
       const legacyDev = migrated?.volumeId === volumeId ? migrated?.dev : undefined;
       if (!volumeId || ![dev, legacyDev].some(candidate => candidate !== undefined
         && this.value.origin === origin(resolved, { root, dev: candidate, ino }))) {
-        throw new Error("Saved Codex thread belongs to a different login or project origin; no fallback was selected");
+        throw new CodexSessionOriginMismatchError();
       }
     }
     this.value.origin = this.origin;

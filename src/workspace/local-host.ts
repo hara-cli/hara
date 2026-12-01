@@ -121,7 +121,7 @@ import { RuntimeStageRecorder, WorkspaceRuntimeStageStore, projectRuntimeStageRe
   MAX_RUNTIME_STAGE_REPORTS, type RuntimeStageReport } from "./runtime-stage-events.js";
 import { runtimeStageErrorKind } from "../agent-runtime/stage-observer.js";
 import { RECENT_CONVERSATION, recentConversation, WorkspaceContextCompactions } from "./context-compaction.js";
-import { codexSessionPool } from "../agent-runtime/codex-session.js";
+import { CODEX_SESSION_ORIGIN_MISMATCH, codexSessionPool } from "../agent-runtime/codex-session.js";
 import { codexThreadState, codexThreadView } from "./codex-thread.js";
 
 const ZERO_USAGE = (): WorkspaceUsage => ({ modelCalls: 0, toolCalls: 0, inputTokens: 0, outputTokens: 0 });
@@ -1552,6 +1552,7 @@ export class LocalWorkspaceHost {
     const selectedNative = selectedAgent.runtime.id === "codex" ? codexThreadState(context.storage, selected, value.sessionId).read() : null;
     const resumeAdmission = this.resumeAdmission(context, value);
     const runtimeStages = this.runtimeStageReports(context, selected, value.sessionId);
+    const nativeSessionFailure = !live && selectedNative?.threadId ? this.nativeSessionFailure(value, runtimeStages) : undefined;
     const providerFailure = live ? {} : this.providerFailureSnapshot(context, value, runtimeStages);
     const connectionRecovery = !live && this.options.mode === "workspace" && !this.agentCommandProtectionActive(workspaceId)
       ? this.connectionRecovery(context, value, providerFailure.providerOutcome) : undefined;
@@ -1575,7 +1576,9 @@ export class LocalWorkspaceHost {
         ...(value.recoveryRestriction && this.supportsQuestionDecisions(value) ? { recoveryRestriction: value.recoveryRestriction } : {}),
         permissionTier: value.task?.workspaceAgentBinding?.permissionTier ?? "controlled",
         completion: value.task?.checkpoint?.completion ?? null,
-        blockReason: workspaceProviderBlockReason(value.task?.checkpoint?.blockReason, resumeAdmission.reason, Boolean(providerFailure.providerRequestRejection)),
+        blockReason: nativeSessionFailure ? coreText("core.closeout.codex_session_origin_mismatch")
+          : workspaceProviderBlockReason(value.task?.checkpoint?.blockReason, resumeAdmission.reason, Boolean(providerFailure.providerRequestRejection)),
+        ...(nativeSessionFailure ? { nativeSessionFailure } : {}),
         ...providerFailure,
         ...(connectionRecovery ? { connectionRecovery } : {}),
         pendingQuestion: this.pendingUserQuestion(context, value), recoveryQuestion: this.recoveryQuestion(context, value),
@@ -1674,6 +1677,16 @@ export class LocalWorkspaceHost {
     return [...reports.values()].slice(-MAX_RUNTIME_STAGE_REPORTS).flatMap(report => {
       try { return projectRuntimeStageReports([report], active); } catch { return []; }
     });
+  }
+  private nativeSessionFailure(value: WorkspaceConversation, reports: RuntimeStageReport[]) {
+    const attempt = value.attempt;
+    if (attempt?.state !== "blocked" || value.task?.workspaceRunBinding?.agent.runtimeId !== "codex"
+      || value.task.checkpoint?.blockReason !== CODEX_SESSION_ORIGIN_MISMATCH) return;
+    const report = reports.find(row => row.runId === attempt.runId && row.attemptId === attempt.attemptId);
+    if (report?.state !== "error" || report.runtime.id !== "codex"
+      || report.events.some(event => event.kind !== "queued" && event.kind !== "complete")) return;
+    return { kind: "runtime_session_origin_mismatch" as const, runId: attempt.runId, attemptId: attempt.attemptId,
+      action: "new_native_session" as const };
   }
   private providerFailureSnapshot(context: WorkspaceHostContext, value: WorkspaceConversation, reports: RuntimeStageReport[]): {
     providerOutcome?: WorkspaceProviderOutcome; providerRequestRejection?: { kind: "subscription_or_billing"; httpStatus: 400 };
