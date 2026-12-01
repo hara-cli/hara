@@ -314,7 +314,9 @@ test("two projects with the same Claude encoding never produce a guessed engine 
   const legacy = resultAt(3, "workspace_folder_request");
   assert.equal(legacy.isError, true);
   assert.match(legacy.content, /path/);
-  assert.deepEqual(JSON.parse(resultAt(4, "workspace_folder_request").content), { state: "unavailable" });
+  const guessed = resultAt(4, "workspace_folder_request");
+  assert.deepEqual(JSON.parse(guessed.content), { state: "unavailable",
+    receipt: { toolName: "workspace_folder_request", toolCallId: guessed.id } });
   assert(a.observed.every(({ history }) => !JSON.stringify(history).includes("Synthetic engine memory")));
 });
 
