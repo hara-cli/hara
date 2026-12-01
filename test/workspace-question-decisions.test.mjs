@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { LocalWorkspaceHost } from "../dist/workspace/local-host.js";
 import { WorkspaceConversationStore } from "../dist/workspace/conversations.js";
+import { parseChatScheduleTime } from "../dist/workspace/chat-schedule.js";
 import { parseWorkspaceQuestionDecision, workspaceQuestionDecisionMessage, workspaceToolRecoveryChoices } from "../dist/workspace/question-decisions.js";
 import { hostFixture, tools } from "./helpers/workspace-user-interaction.mjs";
 import { fixture as colleagueRpcFixture } from "./helpers/workspace-colleague-rpc.mjs";
@@ -25,7 +26,7 @@ async function start(fixture) {
   const { workspace, host } = fixture;
   const run = await host.start("client", workspace.workspaceId, workspace.selectedAgentId, "Write the synthetic report", randomUUID());
   await host.wait(run.runId);
-  return { runId: run.runId, conversation: host.snapshot(workspace.workspaceId).conversation };
+  return { runId: run.runId, conversation: host.snapshot(workspace.workspaceId, workspace.selectedAgentId).conversation };
 }
 
 test("recovery only recommends a known retryable read before the third attempt", () => {
@@ -113,7 +114,7 @@ test("A: failed read-only checks retain the unknown outcome across a later card 
 for (const kind of ["unknown_outcome", "assumption"]) test(`B: ${kind} recovery stays read-only after disconnect, Host restart and retries`, async t => {
   const disconnected = { text: "", toolUses: [], stop: "error", errorMsg: "ECONNRESET" };
   const a = hostFixture(t, n => n === 1 ? kind === "unknown_outcome" ? failures()
-    : tools(["ask_user", { question: "Which source should be used?" }]) : n <= 4 ? disconnected : done);
+    : tools(["ask_user", { question: "Which source should be used?" }]) : n <= 5 ? disconnected : done);
   const { runId, conversation } = await start(a);
   const decision = kind === "unknown_outcome" ? { kind: "tool_problem", action: "check_outcome" }
     : { kind: "continue_with_assumption", assumption: "Use the summary as provisional evidence." };
@@ -130,33 +131,36 @@ for (const kind of ["unknown_outcome", "assumption"]) test(`B: ${kind} recovery 
     const automatic = { source: "automatic_retry", channel: "rpc", clientId };
     await assert.rejects(reopened.start(clientId, workspaceId, selectedAgentId, "Replay the original request", randomUUID(),
       false, undefined, undefined, automatic), /must resume/);
-    const normal = await reopened.start(clientId, workspaceId, selectedAgentId, "/continue", randomUUID());
-    assert.equal(normal.runId, runId);
-    await reopened.wait(runId);
+    for (const message of ["/continue", kind === "unknown_outcome" ? "繼續吧" : "keep going"]) {
+      const normal = await reopened.start(clientId, workspaceId, selectedAgentId, message, randomUUID(),
+        false, undefined, undefined, { source: "ui", channel: "rpc", clientId });
+      assert.equal(normal.runId, runId);
+      await reopened.wait(runId);
+    }
     const retry = await reopened.start(clientId, workspaceId, selectedAgentId, "Retry from the saved task", randomUUID(),
       true, undefined, undefined, automatic);
     assert.equal(retry.runId, runId);
     await reopened.wait(runId);
-    assert(a.turns.slice(1).length === 3);
+    assert.equal(a.turns.length, 5);
     a.turns.slice(1).forEach(assertReadOnlyTurn);
     assert.deepEqual(readConversation(a).recoveryRestriction, { runId, kind });
 
-    const fresh = await reopened.start(clientId, workspaceId, selectedAgentId, "Write a different synthetic report", randomUUID(),
+    const fresh = await reopened.start(clientId, workspaceId, selectedAgentId, "Continue, draft a different synthetic report", randomUUID(),
       false, undefined, undefined, { source: "ui", channel: "rpc", clientId },
       undefined, undefined, undefined, undefined, undefined, undefined, true);
     await reopened.wait(fresh.runId);
     assert.notEqual(fresh.runId, runId);
-    assert(a.turns[4].tools.some(tool => tool.name === "workspace_write"));
+    assert(a.turns[5].tools.some(tool => tool.name === "workspace_write"));
     assert.equal(readConversation(a).recoveryRestriction, undefined);
   } finally { await reopened.close(); }
 });
 
-test("a model-supplied choice keeps the restriction, while a free-form answer to the current card clears it", async t => {
+test("card choices and continuation retain read-only recovery until a substantive answer", async t => {
   const suggested = "Use the existing summary";
   const a = hostFixture(t, n => {
     if (n === 1) return failures();
     if (n === 2) return tools(["ask_user", { question: "Which existing material should I consult?", options: [suggested, "Use the log"] }]);
-    if (n === 3) return tools(["ask_user", { question: "What should I do after checking the available material?" }]);
+    if (n <= 6) return tools(["ask_user", { question: "What should I do after checking the available material?" }]);
     return done;
   });
   const { runId, conversation } = await start(a);
@@ -167,9 +171,54 @@ test("a model-supplied choice keeps the restriction, while a free-form answer to
   await answer(a, current().id, suggested);
   assertReadOnlyTurn(a.turns[2]);
   assert.equal(readConversation(a).recoveryRestriction.kind, "unknown_outcome");
-  await answer(a, current().id, "Leave the first file alone and prepare a separate summary.");
+  for (const continuation of ["請繼續", "接着做", "continue please"]) {
+    await answer(a, current().id, continuation);
+    assertReadOnlyTurn(a.turns.at(-1));
+    assert.deepEqual(readConversation(a).recoveryRestriction, { runId, kind: "unknown_outcome" });
+  }
+  await answer(a, current().id, "Continue, use the second report to prepare a separate summary.");
   assert.equal(readConversation(a).recoveryRestriction, undefined);
-  assert(a.turns[3].tools.some(tool => tool.name === "workspace_write"));
+  assert(a.turns.at(-1).tools.some(tool => tool.name === "workspace_write"));
+});
+
+test("delegation and Host schedules preserve a colleague's retained read-only conversation", async t => {
+  let colleagueId;
+  const a = hostFixture(t, n => {
+    if (n === 1) return failures();
+    if (n === 2) return { text: "", toolUses: [], stop: "error", errorMsg: "ECONNRESET" };
+    if (n === 3) return tools(["agent_contact", { agentId: colleagueId, task: "Summarize the synthetic notes" }]);
+    return done;
+  });
+  const { workspaceId, selectedAgentId } = a.workspace;
+  const context = a.host.context(workspaceId), agents = context.resources.agents;
+  const colleague = agents.create({ username: "recovery", profile: { displayName: "Recovery fixture", title: "Fixture analyst" },
+    runtimeId: "pi", permissionTier: "controlled" }, agents.list().revision);
+  colleagueId = colleague.agentId;
+  const child = { ...a, workspace: { ...a.workspace, selectedAgentId: colleagueId } };
+  a.host.selectAgent("client", workspaceId, colleagueId);
+  const initial = await start(child);
+  await decide(child, initial.conversation.pendingQuestion.id, { kind: "tool_problem", action: "check_outcome" });
+  await a.host.wait(initial.runId);
+  const retained = readConversation(child);
+  assert.equal(retained.recoveryRestriction?.runId, initial.runId);
+
+  a.host.selectAgent("client", workspaceId, selectedAgentId);
+  const parent = await start(a);
+  const result = parent.conversation.history.flatMap(row => row.role === "tool" ? row.results : [])
+    .find(row => row.name === "agent_contact");
+  assert(result?.isError);
+  assert.match(result.content, /Workspace read-only recovery/u);
+  assert.deepEqual(readConversation(child), retained);
+
+  const count = a.turns.length, now = Date.now();
+  const scheduleId = "recovery-fixture";
+  context.features.saveSchedule({ id: scheduleId, name: "Synthetic check", task: "Summarize the synthetic notes",
+    agentId: colleagueId, schedule: parseChatScheduleTime({ delay_seconds: 10 }, now, "UTC").schedule, enabled: true }, context.features.list().revision);
+  await a.host.tickSchedules(now + 20_000);
+  const receipt = context.scheduler.list().runs.find(row => row.scheduleId === scheduleId);
+  assert.deepEqual([receipt.state, receipt.reason, receipt.runId], ["blocked", "read_only_recovery", null]);
+  assert.equal(a.turns.length, count);
+  assert.deepEqual(readConversation(child), retained);
 });
 
 test("stopping retains history and leaves no resumable attempt or provider call", async t => {

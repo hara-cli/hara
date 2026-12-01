@@ -67,6 +67,10 @@ export function closedWorkspaceHistory(history: NeutralMsg[]): NeutralMsg[] {
   return history.slice();
 }
 
+export class WorkspaceRecoveryPendingError extends Error {
+  constructor() { super("Workspace read-only recovery needs a user answer or a new user task"); }
+}
+
 /** New scoped history is intentionally not opened through legacy SessionHub/profile resume. */
 export class WorkspaceConversationStore {
   private readonly state: WorkspaceJsonState<WorkspaceConversation>;

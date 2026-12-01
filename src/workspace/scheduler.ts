@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { WorkspaceRecoveryPendingError } from "./conversations.js";
 import { isDue, nextRun, validTz } from "../cron/schedule.js";
 import { WorkspaceJsonState, plain, text } from "./local-state.js";
 import { sameWorkspaceResourceBinding, type WorkspaceResourceBinding, type WorkspaceResourceStorage } from "./resource-context.js";
@@ -72,7 +73,10 @@ export class WorkspaceScheduler {
           const result = hasLegacyExecutor ? await this.executor.executeLegacy!(row, run.requestId) : await this.executor.execute(agentId, task as string, run.requestId, row);
           const unknown = "unknown" in result && result.unknown === true;
           this.finish(run.id, unknown ? "unknown" : result.completed ? "completed" : "blocked", result.runId, unknown ? "execution_outcome_unconfirmed" : result.completed ? null : "task_not_completed");
-        } catch { this.finish(run.id, "unknown", null, "execution_outcome_unconfirmed"); }
+        } catch (error) {
+          if (error instanceof WorkspaceRecoveryPendingError) this.finish(run.id, "blocked", null, "read_only_recovery");
+          else this.finish(run.id, "unknown", null, "execution_outcome_unconfirmed");
+        }
       }
     } finally { this.ticking = false; }
   }

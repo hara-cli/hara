@@ -51,7 +51,7 @@ import type { AgentHubDirectory } from "../agent-hub/contracts.js";
 import { WorkspaceResources } from "./resources.js";
 import { currentWorkspaceResourceBinding, sameWorkspaceResourceBinding, workspaceStateHome, WorkspaceResourceStorage } from "./resource-context.js";
 import { WorkspaceConnectionStoreV2, type ScopedConnection, type ScopedRunConnection } from "./scoped-connections.js";
-import { closedWorkspaceHistory, WorkspaceConversationStore, type WorkspaceConversation, type WorkspaceUsage } from "./conversations.js";
+import { closedWorkspaceHistory, WorkspaceRecoveryPendingError, WorkspaceConversationStore, type WorkspaceConversation, type WorkspaceUsage } from "./conversations.js";
 import { WorkspaceSessionLease } from "./session-lease.js";
 import { compactWorkspaceRoster, prepareWorkspaceManagementContext } from "./management-context.js";
 import { DEFAULT_WORKSPACE_RUN_BUDGET, INTERACTIVE_WORKSPACE_RUN_BUDGET, captureWorkspaceProjectIdentity, freezeWorkspaceRunBinding, workspaceAgentBindingHash, workspaceProjectIdentityMatches, type WorkspaceRunBinding } from "./run-binding.js";
@@ -2177,8 +2177,9 @@ export class LocalWorkspaceHost {
     if (startFresh && (resume || questionId || commandExecution || parent || channel || scheduledConnection || origin.source === "automatic_retry")) {
       throw new Error("Fresh Workspace tasks require a new private user message");
     }
-    const bareContinue = /^(?:\/continue|continue|resume|go on|继续|繼續|继续原任务|繼續原任務)[.!。！]?$/iu.test(message.trim());
-    const isContinue = !startFresh && !commandExecution && (message.trim() === "/continue" || !questionId && (bareContinue || requestsTaskContinuation(message)));
+    const standaloneContinue = requestsTaskContinuation(message, "standalone");
+    const isContinue = !startFresh && !commandExecution && (message.trim() === "/continue"
+      || !questionId && (standaloneContinue || requestsTaskContinuation(message)));
     resume ||= isContinue; // A typed command must not silently open a new task/budget.
     const store = new WorkspaceConversationStore(context.storage, agentId, channel?.id), digest = createHash("sha256").update(canonical(decision
       ? [message, resume, questionId, decision] : startFresh ? [message, resume, "fresh"] : questionId ? [message, resume, questionId] : [message, resume])).digest("hex");
@@ -2205,8 +2206,10 @@ export class LocalWorkspaceHost {
       if ([...this.jobs.values()].some(job => !job.closed && job.workspaceId === workspaceId && job.store.sessionId === store.sessionId)) throw new Error("Agent is still running or draining");
       lease = WorkspaceSessionLease.acquire(context.storage, store.sessionId);
       let value = store.read(); // lock BEFORE loading the resumable state
-      if (!resume && origin.source === "automatic_retry" && value.recoveryRestriction)
-        throw new Error("Automatic retry must resume the existing read-only recovery");
+      if (!resume && value.recoveryRestriction) {
+        if (origin.source === "automatic_retry") throw new Error("Automatic retry must resume the existing read-only recovery");
+        if (parent || origin.channel === "internal") throw new WorkspaceRecoveryPendingError();
+      }
       if (resume && stoppedToolProblem(value)) throw new Error("This Workspace task was stopped; start a new task");
       const pendingQuestion = this.pendingUserQuestion(context, value);
       const savedInteraction = this.interactionFor(context, value);
@@ -2256,14 +2259,14 @@ export class LocalWorkspaceHost {
           recoveryRestriction = "unknown_outcome";
         readOnlyRetry = decision.action === "retry" || decision.action === "retry_all";
       }
-      const discardPaused = !questionId && bareContinue && paused?.reason === "tool_problem"
+      const discardPaused = !questionId && standaloneContinue && paused?.reason === "tool_problem"
         && this.readOnlyToolRecovery(context, value, agentId);
-      const answerQuestion = questionId ? answerableQuestion : paused?.reason === "tool_problem" && (!bareContinue || discardPaused) ? paused : null;
+      const answerQuestion = questionId ? answerableQuestion : paused?.reason === "tool_problem" && (!standaloneContinue || discardPaused) ? paused : null;
       const answeredQuestionId = answerQuestion?.id;
       const selection = this.clients.get(clientId);
       // An explicit free-form answer can replace the restriction. Card choices, resume commands
       // and client-labelled retries never do so. Identical option text is ambiguous on this RPC.
-      if (recoveryRestriction && questionId && answerQuestion && !decision && !bareContinue
+      if (recoveryRestriction && questionId && answerQuestion && !decision && !standaloneContinue
         && (answerQuestion.reason === "tool_problem" || canContinueWithAssumption(answerQuestion))
         && origin.source === "ui" && origin.channel === "rpc" && !channel && !parent
         && selection?.workspaceId === workspaceId && selection.agentId === agentId && !selection.channelId

@@ -230,7 +230,7 @@ test("an accepted brief requires a fresh engine-readable completion receipt", ()
     "2026-08-14T00:02:00.000Z",
   );
   assert.equal(missing.status, "paused");
-  assert.match(missing.checkpoint.currentStep, /verify the accepted completion checks/);
+  assert.match(missing.checkpoint.currentStep, /verify the accepted completion checks/i);
 
   const waiting = applyTaskCheckpoint(briefed.task, {
     capabilities: [{
@@ -401,7 +401,7 @@ test("lifecycle, strategy, and engine loop boundaries are resumable pauses with 
   assert.match(loop.checkpoint.nextStep, /materially different strategy/i);
   const chineseTask = createTaskExecution("生成季度报表并验证文件", interaction.turnId);
   const chinesePause = finishTaskExecution(chineseTask, { status: "halted", stopReason: "no_progress", error: "无进展" });
-  assert.match(chinesePause.checkpoint.nextStep, /调整为有实质差异的策略/);
+  assert.match(chinesePause.checkpoint.nextStep, /更换执行方法后再继续/u);
 
   const progress = stoppedProgress();
   const noProgress = finishTaskExecution(task, {
@@ -580,6 +580,19 @@ test("idle continuation detection is explicit instead of hijacking every new mes
   for (const text of ["review another project", "修复桌面端", "继续教育模块要改名", "the resume parser is broken", "/resume deadbeef"]) {
     assert.equal(requestsTaskContinuation(text), false, text);
   }
+});
+
+test("polite continuation is recognized in both idle messages and card answers", () => {
+  for (const text of ["請繼續", "繼續吧！", "接著做", "繼續原任務", "请继续", "继续 吧", "接着做",
+    "please continue", "Continue, please.", "keep going", "go on please", "Resume the previous task", "/continue"]) {
+    assert.equal(requestsTaskContinuation(text), true, text);
+    assert.equal(requestsTaskContinuation(text, "standalone"), true, text);
+  }
+  for (const text of ["繼續，請使用第二份報告", "继续，改用第二份报告", "Continue, use the second draft.",
+    "Please continue by consulting the summary.", "keep going with the alternate report"]) {
+    assert.equal(requestsTaskContinuation(text, "standalone"), false, text);
+  }
+  assert.equal(requestsTaskContinuation("/continue deploy", "standalone"), true);
 });
 
 test("a queued steer with no executable task falls forward to a normal turn without changing its id", () => {
