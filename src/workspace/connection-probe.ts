@@ -24,7 +24,7 @@ export async function probeWorkspaceConnection(connection: ScopedConnection, bin
   };
   let result: TurnResult;
   try {
-    result = await createWorkspaceProvider(connection, binding, fetchOnce).turn({
+    result = await createWorkspaceProvider(connection, binding, { probeFetch: fetchOnce }).turn({
       system: "This is a connection check. Reply with OK.", history: [{ role: "user", content: "OK?" }], tools: [], onText() {}, signal,
     });
   } catch (error) {

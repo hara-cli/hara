@@ -141,6 +141,7 @@ test("connection model RPC advertises capability, keeps key in Core, and selects
     const init = await request("initialize", { token: handle.token });
     assert(init.capabilities.includes("workspace.connection-models.v1"));
     assert(init.capabilities.includes("workspace.connection-probe.v1"));
+    assert(init.capabilities.includes("workspace.connection-responses.v1"));
     const created = await request("workspace.create", { label: "Fixture", expectedRevision: init.workspace.revision });
     const scope = { workspaceId: created.workspaceId, expectedGeneration: created.resourceGeneration };
     const catalog = await request("workspace.list");

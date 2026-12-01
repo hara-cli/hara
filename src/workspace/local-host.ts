@@ -2541,7 +2541,9 @@ export class LocalWorkspaceHost {
       if (context.connections instanceof WorkspaceSecureConnections) checkAdmission();
       const providerConnection = connectionForObjective(connection, binding.connection, task.objective);
       const selectedProvider = this.realKey ? this.realKey.createProvider(connection, providerConnection)
-        : (this.options.providerFactory ?? (this.options.mode === "workspace" ? (saved, frozen) => createWorkspaceProvider(saved, frozen) : createWorkspaceSyntheticProvider))(connection, providerConnection,
+        : (this.options.providerFactory ?? (this.options.mode === "workspace" ? (saved, frozen) => createWorkspaceProvider(saved, frozen, {
+          assertCurrent() { assertWorkspaceRunContextCurrent(job!.permit!); },
+        }) : createWorkspaceSyntheticProvider))(connection, providerConnection,
           { agent, objective: task.objective, colleagues: () => { const all = context.resources.agents.list().agents;
             return commandFacts?.routingChannelId ? all.filter(row => this.localChannels(workspaceId).routingAudience(commandFacts.routingChannelId!).memberIds.includes(row.agentId)) : all; } });
       const provider = new WorkspaceProviderRecovery(context.storage, agentId, channel?.id).observe(selectedProvider, binding.runId);

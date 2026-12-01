@@ -194,13 +194,17 @@ export function createResponsesProvider(opts: {
   reasoningAdvisory?: boolean;
   omitAuthorization?: boolean;
   fetch?: typeof fetch;
+  workspaceScoped?: boolean;
+  maxOutputTokens?: number;
 }): Provider {
+  if (opts.maxOutputTokens !== undefined && (!Number.isSafeInteger(opts.maxOutputTokens) || opts.maxOutputTokens < 1 || opts.maxOutputTokens > 32000)) throw new Error("Invalid Responses output limit");
   const defaultHeaders: Record<string, string | null> = {};
   if (opts.omitAuthorization) defaultHeaders.Authorization = null;
   if (opts.dashscopeSessionCache) defaultHeaders["x-dashscope-session-cache"] = "enable";
   const client = new OpenAI({
     apiKey: opts.apiKey,
     maxRetries: 0,
+    ...(opts.workspaceScoped ? { organization: null, project: null, adminAPIKey: null, webhookSecret: null, logLevel: "off" as const } : {}),
     ...(opts.baseURL ? { baseURL: opts.baseURL } : {}),
     ...(Object.keys(defaultHeaders).length ? { defaultHeaders } : {}),
     ...(opts.fetch ? { fetch: opts.fetch } : {}),
@@ -223,7 +227,7 @@ export function createResponsesProvider(opts: {
         model: opts.model,
         instructions: system,
         input: toResponsesInput(history, supportsImages),
-        max_output_tokens: 32000,
+        max_output_tokens: opts.maxOutputTokens ?? 32000,
         stream: true,
       };
       if (opts.store !== undefined) params.store = opts.store;

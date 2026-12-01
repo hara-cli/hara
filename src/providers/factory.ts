@@ -29,7 +29,7 @@ function emptyFailedTurn(result: TurnResult): boolean {
 /** Keep Ark's documented `auto` router as the visible model while tolerating the subset of Agent Plan
  * keys that currently accept only the stable Codex alias. The retry is intentionally narrow: it can run
  * only before any streamed output/tool call, and only for Ark's exact unsupported-model response. */
-export function withVolcengineAgentPlanAutoFallback(primary: Provider, fallback: Provider): Provider {
+export function withVolcengineAgentPlanAutoFallback(primary: Provider, fallback: Provider, requireHttpRejection = false): Provider {
   return {
     ...primary,
     async turn(args) {
@@ -53,6 +53,7 @@ export function withVolcengineAgentPlanAutoFallback(primary: Provider, fallback:
         args.signal?.aborted
         || streamActivity
         || !emptyFailedTurn(result)
+        || (requireHttpRejection && !volcenginePlanModelRejection(result))
         || !isVolcengineAgentPlanUnsupportedModelError(result.errorMsg)
       ) {
         return result;
@@ -67,6 +68,25 @@ export function withVolcengineAgentPlanAutoFallback(primary: Provider, fallback:
       };
     },
   };
+}
+
+function volcenginePlanModelRejection(result: TurnResult): boolean {
+  const status = result.errorMetadata?.status;
+  if (status !== 400 && status !== 404) return false;
+  const detail = result.errorMsg?.replace(/^(?:[45]\d\d\s+)+/u, "");
+  return /^(?:(?:the )?(?:requested |specified )?model does not support (?:the )?agent[ _-]plan\b|(?:请求|指定).{0,12}模型.{0,20}不支持.{0,12}agent[ _-]plan\b)/iu.test(detail ?? "");
+}
+
+/** Shared Ark Responses options. The Workspace wire replay requires an explicit HTTP admission
+ * refusal, and the one-request settings probe omits replay entirely. */
+export function createVolcenginePlanResponsesProvider(options: Parameters<typeof createResponsesProvider>[0],
+  autoFallback?: "profile" | "http_rejection"): Provider {
+  const responseOptions = { ...options, reasoningStyle: "volcengine_responses" as const, store: false };
+  const primary = createResponsesProvider(responseOptions);
+  if (!autoFallback || options.model.toLowerCase() !== "auto" || !isOfficialVolcengineAgentPlanEndpoint(options.baseURL)) return primary;
+  return withVolcengineAgentPlanAutoFallback(primary,
+    createResponsesProvider({ ...responseOptions, model: VOLCENGINE_AGENT_PLAN_AUTO_FALLBACK_MODEL }),
+    autoFallback === "http_rejection");
 }
 
 export async function createProviderForTarget(
@@ -120,19 +140,12 @@ export async function createProviderForTarget(
       supportsImages: options.supportsImages ?? classifyVision(provider, model) === "vision",
       ...(options.reasoningAdvisory ? { reasoningAdvisory: true } : {}),
       ...(alibabaTokenPlan ? { store: false, dashscopeSessionCache: true } : {}),
-      ...(volcengineAgentPlan || volcengineCodingPlan ? { store: false } : {}),
       omitAuthorization: providerIsLocal(provider),
       fetch,
     };
-    const primary = createResponsesProvider(responseOptions);
-    if (volcengineAgentPlan && model.toLowerCase() === "auto") {
-      const fallback = createResponsesProvider({
-        ...responseOptions,
-        model: VOLCENGINE_AGENT_PLAN_AUTO_FALLBACK_MODEL,
-      });
-      return withProviderRetry(withVolcengineAgentPlanAutoFallback(primary, fallback));
-    }
-    return withProviderRetry(primary);
+    return withProviderRetry(volcengineAgentPlan || volcengineCodingPlan
+      ? createVolcenginePlanResponsesProvider(responseOptions, "profile")
+      : createResponsesProvider(responseOptions));
   }
   return withProviderRetry(createOpenAIProvider({
     apiKey: transportKey,
