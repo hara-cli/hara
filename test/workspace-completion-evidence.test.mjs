@@ -5,7 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CompletionEvidenceLedger, completionEvidenceScope } from "../dist/agent/completion-evidence.js";
-import { createWorkspaceCompletionEvidence } from "../dist/workspace/completion-evidence-store.js";
+import { createWorkspaceCompletionEvidence, prepareWorkspaceCompletionConnectionReplacement } from "../dist/workspace/completion-evidence-store.js";
 import { WorkspaceResourceStorage, workspaceStateHome, currentWorkspaceResourceBinding } from "../dist/workspace/resource-context.js";
 import { workspaceAgentBindingHash } from "../dist/workspace/run-binding.js";
 import { createTaskExecution, applyTaskBrief, continueTaskExecution, recordTaskDecision } from "../dist/session/task.js";
@@ -86,6 +86,19 @@ test("a changed frozen authority or copied cross-run document is rejected and pr
   fs.writeFileSync(nextPath, raw, { mode: 0o600 });
   assert.throws(() => createWorkspaceCompletionEvidence(f.storage, next), /private completion run binding/);
   assert.equal(fs.readFileSync(nextPath, "utf8"), raw);
+});
+test("a connection replacement cannot authorize a changed budget or project", () => {
+  const f = fixture(); observe(f.open(), f.task);
+  const original = fs.readFileSync(f.path);
+  const replacement = { ...f.binding, connection: { ...f.binding.connection, connectionRevision: f.binding.connection.connectionRevision + 1 } };
+  for (const candidate of [
+    { ...replacement, budget: { ...replacement.budget, maxRounds: replacement.budget.maxRounds + 1 } },
+    { ...replacement, project: { ...replacement.project, ino: replacement.project.ino + 1 } },
+  ]) {
+    assert.throws(() => prepareWorkspaceCompletionConnectionReplacement(f.storage, f.binding, candidate), /authority changed/);
+    assert.throws(() => createWorkspaceCompletionEvidence(f.storage, candidate), /private completion run binding/);
+    assert.deepEqual(fs.readFileSync(f.path), original);
+  }
 });
 test("changed brief, turn, task, start time or steering cannot borrow same-run receipts", () => {
   const f = fixture(); observe(f.open(), f.task);

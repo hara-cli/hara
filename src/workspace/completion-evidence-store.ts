@@ -5,6 +5,7 @@ import { CompletionEvidenceLedger, completionEvidenceScope, parseCompletionEvide
 import { canonical, exact, plain, UUID, WorkspaceJsonState } from "./local-state.js";
 import { sameWorkspaceResourceBinding, type WorkspaceResourceBinding, type WorkspaceResourceStorage } from "./resource-context.js";
 import { freezeWorkspaceRunBinding, workspaceRunBindingsEqual, workspaceRunMatchesTask, type WorkspaceRunBinding } from "./run-binding.js";
+import { WorkspaceProviderRecovery } from "./provider-recovery.js";
 
 interface Document {
   schemaVersion: 1;
@@ -13,6 +14,7 @@ interface Document {
   runBindingHash: string;
   snapshot: CompletionEvidenceSnapshot;
 }
+type CompletionRecovery = { previousTask: TaskExecution; currentTask: TaskExecution; answeredQuestionId?: string };
 /** The whole frozen run binding, including task/Agent/connection/project/authority/budget, must match.
  * Per-operation updates are synchronous and atomic: persist pending before dispatch, success after
  * observation. A crash in between leaves an unusable receipt; it never authorizes automatic replay. */
@@ -33,14 +35,37 @@ function completionEvidenceState(storage: WorkspaceResourceStorage, input: Works
   return state;
 }
 
+function completionBinding(storage: WorkspaceResourceStorage, input: WorkspaceRunBinding) {
+  const current = freezeWorkspaceRunBinding(input);
+  const connection = new WorkspaceProviderRecovery(storage, current.agent.agentId, undefined, current).completionConnection();
+  return connection ? freezeWorkspaceRunBinding({ ...current, connection }) : current;
+}
+
+/** Keep the original ledger and its effect receipts. The private alias is valid only for the exact
+ * replacement binding, so preparing it before conversation publication cannot change the old run. */
+export function prepareWorkspaceCompletionConnectionReplacement(storage: WorkspaceResourceStorage, previous: WorkspaceRunBinding,
+  replacement: WorkspaceRunBinding, resume?: CompletionRecovery): void {
+  const next = freezeWorkspaceRunBinding(replacement);
+  if (!workspaceRunBindingsEqual({ ...previous, connection: next.connection }, next))
+    throw new Error("Workspace completion authority changed during connection replacement");
+  const original = completionBinding(storage, previous);
+  const { snapshot } = completionEvidenceState(storage, original).read();
+  if (snapshot.agentBoundaryAuthority || snapshot.effects?.some(effect => effect.state !== "completed")
+    || snapshot.observations.some(observation => observation.mutating && (!observation.receipt || observation.ambiguous)))
+    throw new Error("Workspace tool outcome must be resolved before changing the run connection");
+  new WorkspaceProviderRecovery(storage, next.agent.agentId, undefined, next).prepareReplacement(next.runId, original.connection);
+  // Validate the same lookup the resumed permit will use, before the request becomes accepted.
+  createWorkspaceCompletionEvidence(storage, next, resume);
+}
+
 /** Read-only same-run C2 facts. Missing is unknown to the reader, never proof of no dispatch. */
 export function readWorkspaceCompletionEffects(storage: WorkspaceResourceStorage, input: WorkspaceRunBinding): readonly Readonly<NonNullable<CompletionEvidenceSnapshot["effects"]>[number]>[] | null {
-  const current = completionEvidenceState(storage, input).read();
+  const current = completionEvidenceState(storage, completionBinding(storage, input)).read();
   return current.revision === 0 ? null : Object.freeze((current.snapshot.effects ?? []).map(row => Object.freeze({ ...row })));
 }
 
-export function createWorkspaceCompletionEvidence(storage: WorkspaceResourceStorage, input: WorkspaceRunBinding, resume?: { previousTask: TaskExecution; currentTask: TaskExecution; answeredQuestionId?: string }): CompletionEvidenceLedger {
-  const binding = freezeWorkspaceRunBinding(input), state = completionEvidenceState(storage, binding);
+export function createWorkspaceCompletionEvidence(storage: WorkspaceResourceStorage, input: WorkspaceRunBinding, resume?: CompletionRecovery): CompletionEvidenceLedger {
+  const binding = freezeWorkspaceRunBinding(input), original = completionBinding(storage, binding), state = completionEvidenceState(storage, original);
   const invalid = (): never => { throw new Error("Invalid private completion run binding; state was preserved"); };
   let current = state.read();
   let recovery: { previousScope: string; currentScope: string } | undefined;
@@ -57,7 +82,8 @@ export function createWorkspaceCompletionEvidence(storage: WorkspaceResourceStor
         && canonical(currentDecisions.slice(0, -1)) === canonical(priorDecisions)
         && answer?.callId === resume.answeredQuestionId && answer.source === "interactive" && answer.turnId === before.turnId;
     if (!workspaceRunMatchesTask(before.workspaceRunBinding, before) || !workspaceRunMatchesTask(after.workspaceRunBinding, after)
-      || !workspaceRunBindingsEqual(binding, before.workspaceRunBinding) || !workspaceRunBindingsEqual(binding, after.workspaceRunBinding)
+      || !workspaceRunBindingsEqual(original, completionBinding(storage, before.workspaceRunBinding))
+      || !workspaceRunBindingsEqual(binding, after.workspaceRunBinding)
       || authority(before) !== authority(after) || !decisionsMatch || !previousScope || !currentScope) return invalid();
     recovery = { previousScope, currentScope };
   }

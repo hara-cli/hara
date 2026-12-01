@@ -70,6 +70,7 @@ import type { AgentRuntimeId } from "../agent-runtime/bindings.js";
 import { WorkspaceRealKeyLane, type ArkAcceptanceSlice } from "./real-key-provider.js";
 import { WorkspaceContextReceipts } from "./context-receipts.js";
 import { WorkspaceContextAudit } from "./context-audit.js";
+import { prepareWorkspaceCompletionConnectionReplacement } from "./completion-evidence-store.js";
 import { pruneWorkspaceExecutionAudits, WorkspaceExecutionAudit } from "./execution-audit.js";
 import { prepareWorkspaceStartContext, workspaceReferenceQuestionOptions, WORKSPACE_START_CONTEXT_GOVERNANCE } from "./start-context.js";
 import { prepareWorkspaceProjectLocations } from "./project-locations.js";
@@ -2386,13 +2387,15 @@ export class LocalWorkspaceHost {
       lease = WorkspaceSessionLease.acquire(context.storage, store.sessionId);
       let value = store.read(); // lock BEFORE loading the resumable state
       let replacement: ScopedRunConnection | undefined;
+      let previousConnectionBinding: Readonly<WorkspaceRunBinding> | undefined;
       if (connectionReplacement) {
         assertReplacementView!();
         const failure = this.providerFailureSnapshot(context, value, this.runtimeStageReports(context, agentId, store.sessionId)).providerOutcome;
         const candidate = this.connectionRecovery(context, value, failure);
         if (value.revision !== connectionReplacement.expectedConversationRevision || candidate?.runId !== connectionReplacement.runId)
           throw new Error("Workspace provider failure or conversation changed; refresh before confirming");
-        const original = value.task!.workspaceRunBinding!.connection;
+        previousConnectionBinding = value.task!.workspaceRunBinding!;
+        const original = previousConnectionBinding.connection;
         if (connectionReplacement.connectionId === original.connectionId
           && connectionReplacement.expectedCredentialGeneration === original.credentialGeneration
           && connectionReplacement.expectedConnectionRevision === original.connectionRevision)
@@ -2522,7 +2525,7 @@ export class LocalWorkspaceHost {
           const { blockedStep: _step, blockReason: _reason, ...retained } = checkpoint;
           value.task = { ...value.task, checkpoint: retained };
         }
-        const previousTask = !replacement && (isContinue || answerQuestion) ? structuredClone(value.task) : undefined;
+        const previousTask = isContinue || answerQuestion ? structuredClone(value.task) : undefined;
         if (answerQuestion) {
           if (value.task.status !== "running" && freshTaskCompletion(value.task)?.state !== "awaiting_user") {
             // Rebuild the question checkpoint in memory under its original turn. Only the real
@@ -2612,6 +2615,7 @@ export class LocalWorkspaceHost {
         ? await context.connections.resolve(binding.connection, this.credentialCall(workspaceId, context, { assertCurrent: checkAdmission }))
         : context.connections.resolve(binding.connection);
       if (context.connections instanceof WorkspaceSecureConnections) checkAdmission();
+      if (previousConnectionBinding) prepareWorkspaceCompletionConnectionReplacement(context.storage, previousConnectionBinding, binding, completionRecovery);
       const providerConnection = connectionForObjective(connection, binding.connection, task.objective);
       const workspaceProxy = this.options.mode === "workspace" && !this.options.providerFactory
         && (binding.agent.runtimeId === "pi" || binding.agent.runtimeId === "hara") ? context.runtimes.proxy.read() : undefined;
@@ -2657,10 +2661,7 @@ export class LocalWorkspaceHost {
       };
       if (!supersededLookup) requestInitialQuestion();
       acceptCommand();
-      if (replacement) {
-        checkAdmission();
-        recovery.prepareReplacement(binding.runId);
-      }
+      if (replacement) checkAdmission();
       const modelHistoryStart = value.history.length;
       value.history.push({ role: "user", content: message }); value.task = task;
       if (recoveryRestriction) value.recoveryRestriction = { runId: binding.runId, kind: recoveryRestriction };

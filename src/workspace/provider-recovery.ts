@@ -6,10 +6,11 @@ import type { Provider, ProviderErrorMetadata } from "../providers/types.js";
 import { isWorkspaceAgentId } from "./agent-binding.js";
 import { channelSessionId } from "./channel-session.js";
 import { sameWorkspaceResourceBinding, type WorkspaceResourceBinding, type WorkspaceResourceStorage } from "./resource-context.js";
-import { exact, plain, positive, UUID, WorkspaceJsonState } from "./local-state.js";
+import { canonical, exact, plain, positive, UUID, WorkspaceJsonState } from "./local-state.js";
 import { workspaceProviderBillingKind } from "./provider-outcome.js";
 import { createHash } from "node:crypto";
-import type { WorkspaceRunBinding } from "./run-binding.js";
+import { freezeWorkspaceRunBinding, type WorkspaceRunBinding } from "./run-binding.js";
+import { isScopedRunConnection, type ScopedRunConnection } from "./scoped-connections.js";
 
 export const WORKSPACE_PROVIDER_FAILURES = ["connection_model_unavailable", "connection_auth_required", "connection_quota_exhausted", "connection_region_unavailable"] as const;
 export type WorkspaceProviderFailure = typeof WORKSPACE_PROVIDER_FAILURES[number];
@@ -80,7 +81,7 @@ export class WorkspaceProviderAdmissionError extends Error {
 }
 interface FailureState {
   schemaVersion: 1; revision: number; resourceBinding: WorkspaceResourceBinding; agentId: string; channelId?: string;
-  runId: string | null; reason: WorkspaceProviderFailure | null; route?: string;
+  runId: string | null; reason: WorkspaceProviderFailure | null; route?: string; completionConnection?: ScopedRunConnection;
 }
 /** Separate, scoped recovery evidence leaves the existing conversation/RunBinding schema unchanged.
  * Each session (private chat, or one channel per Agent) keeps its own evidence, so a later failure in
@@ -88,24 +89,23 @@ interface FailureState {
 export class WorkspaceProviderRecovery {
   private readonly state: WorkspaceJsonState<FailureState>;
   private readonly replacement?: WorkspaceJsonState<FailureState>;
-  constructor(storage: WorkspaceResourceStorage, agentId: string, channelId?: string, binding?: Pick<WorkspaceRunBinding, "runId" | "connection">) {
+  constructor(storage: WorkspaceResourceStorage, agentId: string, channelId?: string, binding?: Readonly<WorkspaceRunBinding>) {
     if (!isWorkspaceAgentId(agentId)) throw new Error("Invalid provider recovery owner");
     const sessionId = channelId ? channelSessionId(channelId, agentId) : agentId.slice(3);
     this.state = this.openState(storage, `provider-recovery-${sessionId}.json`, agentId, channelId);
     if (!channelId && binding) {
-      const { runId, connection } = binding;
-      const route = createHash("sha256").update(JSON.stringify([runId, connection.connectionId, connection.connectionRevision,
-        connection.credentialGeneration, connection.model, connection.reasoning])).digest("hex");
-      this.replacement = this.openState(storage, `provider-route-${sessionId}-${route.slice(0, 24)}.json`, agentId, undefined, { runId, route });
+      const route = createHash("sha256").update(canonical(freezeWorkspaceRunBinding(binding))).digest("hex");
+      this.replacement = this.openState(storage, `provider-route-${sessionId}-${route.slice(0, 24)}.json`, agentId, undefined, { runId: binding.runId, route });
     }
   }
   private openState(storage: WorkspaceResourceStorage, file: string, agentId: string, channelId?: string, replacement?: { runId: string; route: string }) {
-    const fields = ["schemaVersion", "revision", "resourceBinding", "agentId", ...(channelId ? ["channelId"] : []), "runId", "reason", ...(replacement ? ["route"] : [])];
-    const state: WorkspaceJsonState<FailureState> = new WorkspaceJsonState(storage, file, value => {
+    const fields = ["schemaVersion", "revision", "resourceBinding", "agentId", ...(channelId ? ["channelId"] : []), "runId", "reason", ...(replacement ? ["route", "completionConnection"] : [])];
+    const state: WorkspaceJsonState<FailureState> = new WorkspaceJsonState<FailureState>(storage, file, value => {
       if (!plain(value) || !exact(value, fields)
         || value.schemaVersion !== 1 || !positive(value.revision) || value.agentId !== agentId || (channelId && value.channelId !== channelId)
         || !sameWorkspaceResourceBinding(value.resourceBinding as WorkspaceResourceBinding, state.binding())
-        || typeof value.runId !== "string" || !UUID.test(value.runId) || (replacement && (value.runId !== replacement.runId || value.route !== replacement.route))
+        || typeof value.runId !== "string" || !UUID.test(value.runId) || (replacement && (value.runId !== replacement.runId
+          || value.route !== replacement.route || !isScopedRunConnection(value.completionConnection)))
         || !(replacement && value.reason === null) && !WORKSPACE_PROVIDER_FAILURES.includes(value.reason as WorkspaceProviderFailure)) {
         throw new WorkspaceProviderAdmissionError("connection_recovery_unavailable");
       }
@@ -116,12 +116,14 @@ export class WorkspaceProviderRecovery {
   }
   /** This record can only affect the replacement binding. If publishing the conversation fails,
    * the original binding still reads its original failure across a restart. */
-  prepareReplacement(runId: string): void {
+  prepareReplacement(runId: string, completionConnection: ScopedRunConnection): void {
     const state = this.replacement, before = state?.read();
     if (!state || before?.runId !== runId) throw new WorkspaceProviderAdmissionError("connection_recovery_unavailable");
     if (before.reason) throw new WorkspaceProviderAdmissionError(before.reason);
-    if (before.revision === 0) state.update(0, value => value);
+    if (before.revision === 0) state.update(0, value => ({ ...value, completionConnection }));
+    else if (canonical(before.completionConnection) !== canonical(completionConnection)) throw new WorkspaceProviderAdmissionError("connection_recovery_unavailable");
   }
+  completionConnection(): Readonly<ScopedRunConnection> | undefined { return this.replacement?.read().completionConnection; }
   private recoveryState() {
     return this.replacement && this.replacement.read().revision > 0 ? this.replacement : this.state;
   }
