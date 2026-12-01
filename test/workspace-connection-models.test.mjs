@@ -208,7 +208,7 @@ test("connection probes keep the configured route, classify known failures, reje
     await assert.rejects(probe(), /selected Workspace settings/);
     host.select("settings", workspaceId, host.list().revision, true);
     assert.equal(calls.length, 0);
-    for (const [code, message, kind, httpStatus] of [[400, "Your subscription has expired", "subscription", 400],
+    for (const [code, message, kind, httpStatus] of [[400, "Your account (fixture-account) does not have a valid CodingPlan subscription", "subscription", 400],
       [400, "Insufficient account balance", "billing", 400], [400, "Model auto is not supported", "model_unavailable", 400],
       [400, "Rejected without a supported reason", "invalid_request", 400], [429, "Request rate limited", "rate_limited", 429],
       [404, "Model unavailable", "model_unavailable", 404], [307, "Redirect", "unknown", null], [0, "Socket closed", "network", null]]) {

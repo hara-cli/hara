@@ -10,14 +10,18 @@ const kinds = ["subscription", "billing", "auth", "rate_limited", "timeout", "ne
 type Kind = typeof kinds[number];
 export interface WorkspaceProviderOutcome { kind: Kind; httpStatus: number | null; retryable: boolean; retryAfterMs?: number }
 
+const accountId = String.raw`(?:(?:account[ \t]*)?id[ \t]*[:：=]?[ \t]*)?#?[a-z0-9][a-z0-9_-]{0,47}`;
+const parenthesizedAccountId = String.raw`(?:\([ \t]*${accountId}[ \t]*\)|（[ \t]*${accountId}[ \t]*）)`;
+const englishAccount = String.raw`(?:account(?:[ \t]*${parenthesizedAccountId}[ \t]*|(?:[ \t]*[:：][ \t]*|[ \t]+)${accountId}[ \t]+|[ \t]+))?`;
+const chineseAccount = String.raw`(?:[帳账賬][號号戶户](?:[ \t]*${parenthesizedAccountId}|[ \t]*[:：]?[ \t]*${accountId})?[ \t]*)?`;
 const subscriptionMessages = [
-  /^(?:(?:your|the)\s+)?(?:account(?:\s+(?:id\s*[:=]?\s*)?#?[a-z0-9][a-z0-9_-]{0,47})?\s+)?(?:(?:does not have (?:an? )?|(?:has )?no )(?:active|valid) (?:coding\s*plan\s+)?subscription|(?:coding\s*plan\s+)?subscription (?:has expired|expired|is (?:inactive|invalid|expired)))(?=$|[.,:; (])/iu,
-  /^(?:(?:您|你)的?\s*)?(?:[帳账賬][號号戶户](?:\s*#?[a-z0-9][a-z0-9_-]{0,47})?\s*)?(?:沒有|没有|無|无)有效的?\s*(?:coding\s*plan\s*)?[訂订][閱阅](?=$|[，。；：,.(（])/iu,
+  new RegExp(String.raw`^(?:(?:your|the)\s+)?${englishAccount}(?:(?:does not have (?:an? )?|(?:has )?no )(?:active|valid) (?:coding\s*plan\s+)?subscription|(?:coding\s*plan\s+)?subscription (?:has expired|expired|is (?:inactive|invalid|expired)))(?=$|[.,:; (])`, "iu"),
+  new RegExp(String.raw`^(?:(?:您|你)的?\s*)?${chineseAccount}(?:沒有|没有|無|无)有效的?\s*(?:coding\s*plan\s*)?[訂订][閱阅](?=$|[，。；：,.(（])`, "iu"),
   /^(?:(?:您|你)的?\s*)?(?:coding\s*plan\s*)?[訂订][閱阅](?:已)?(?:過期|过期|無效|无效|失效)(?=$|[，。；：,.(（])/iu,
 ];
 const billingMessages = [
   /^(?:(?:your|the) )?(?:account is in arrears|account balance is insufficient|insufficient account balance|billing (?:is )?(?:inactive|disabled)|billing hard limit reached)(?=$|[.,:; (])/iu,
-  /^(?:(?:您|你)的?\s*)?(?:[帳账賬][號号戶户](?:\s*#?[a-z0-9][a-z0-9_-]{0,47})?\s*)?(?:已?欠[費费]|[餘余][額额]不足)(?=$|[，。；：,.(（])/iu,
+  new RegExp(String.raw`^(?:(?:您|你)的?\s*)?${chineseAccount}(?:已?欠[費费]|[餘余][額额]不足)(?=$|[，。；：,.(（])`, "iu"),
 ];
 const subscriptionCodes = new Set(["INVALID_SUBSCRIPTION", "SUBSCRIPTION_EXPIRED", "SUBSCRIPTION_INACTIVE"]);
 const billingCodes = new Set(["BILLING_DISABLED", "BILLING_HARD_LIMIT_REACHED", "INSUFFICIENT_QUOTA"]);

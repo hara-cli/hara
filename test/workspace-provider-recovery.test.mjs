@@ -275,10 +275,39 @@ test("the closed provider outcome uses transport evidence, bounded hints and exp
   }
 });
 
+test("provider HTTP 400 recognizes bounded English and Chinese account references without matching quoted messages", () => {
+  const reason = "does not have a valid CodingPlan subscription, or your subscription has expired";
+  const suffix = ". AccountId: fixture-account RequestId: fixture-request https://private.example/link";
+  const recognized = [
+    `Your account (2100123456) ${reason}`, `Your account(2100123456) ${reason}`,
+    `Your account ( 2100123456 ) ${reason}`, `Your account（2100123456）${reason}`,
+    `Your account: 2100123456 ${reason}`, `Your account (ID: 2100123456) ${reason}`,
+    `Your account ${reason}`, `Your account (2100123456) does not have an active CodingPlan subscription`,
+    "账号（2100123456）没有有效的 CodingPlan 订阅，或订阅已过期",
+    "您的账号(2100123456)没有有效的 CodingPlan 订阅",
+    "您的帳號（2100123456）沒有有效的 CodingPlan 訂閱", `400 Your account (2100123456) ${reason}`,
+  ];
+  const unrecognized = [
+    `Your account (${"9".repeat(60)}) ${reason}`, `Your account (2100123456） ${reason}`,
+    `Invalid messages: \"Your account (2100123456) ${reason}\"`,
+    "Invalid input: the subscription has expired is an example", "Missing required field subscription_id",
+    'invalid JSON: {"message":"Your subscription has expired"}', "Invalid input\nYour subscription has expired",
+    "租户 2100123456 尚未开通",
+  ];
+  for (const message of recognized) {
+    const outcome = workspaceProviderOutcome(message + suffix, { status: 400 });
+    assert.deepEqual(outcome, { kind: "subscription", httpStatus: 400, retryable: false }, message);
+    assert.equal(workspaceProviderSubscriptionOrBillingRejection(`[openai error] 400 ${message}${suffix}`), true, message);
+  }
+  for (const message of unrecognized) {
+    assert.deepEqual(workspaceProviderOutcome(message + suffix, { status: 400 }), { kind: "invalid_request", httpStatus: 400, retryable: false }, message);
+  }
+});
+
 test("an HTTP 400 subscription refusal is masked before storage and projected only for the failed Workspace attempt", async () => {
   const root = temporary();
   const requests = [];
-  const privateBody = "您的賬號 2100123456 没有有效的 CodingPlan 訂閱，或訂閱已過期。AccountId: fake-private-account RequestId: fake-private-request https://invalid.example/private";
+  const privateBody = "Your account (2100123456) does not have a valid CodingPlan subscription, or your subscription has expired. AccountId: fake-private-account RequestId: fake-private-request https://invalid.example/private";
   const privateFields = /fake-private-account|fake-private-request|invalid\.example|2100123456/;
   const server = createServer((request, response) => {
     request.resume();
