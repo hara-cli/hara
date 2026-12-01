@@ -6,6 +6,7 @@ import { runtimeToolTargetLabel } from "./runtime-tool-label.js";
 import { WorkspaceFolderReadAccessDenied } from "./folder-reference.js";
 import type { MessageTimingPoint, MessageTimingRecorder } from "./message-timing.js";
 import { runtimeStageErrorKind } from "../agent-runtime/stage-observer.js";
+import { isRuntimeFailureKind, runtimeFailureKind } from "../agent-runtime/failure-envelope.js";
 import { providerErrorMetadata } from "../providers/retry.js";
 import { workspaceProviderOutcome, type WorkspaceProviderOutcome } from "./provider-outcome.js";
 import { decorateWorkspaceExtensionTool, isWorkspaceExtensionTool } from "./extension-binding.js";
@@ -322,7 +323,11 @@ export function createWorkspaceRunPermit(input: {
         outcome = result.stop === "error" ? "error" : "completed"; errorKind = result.stop === "error" ? "provider_error" : null;
         stageError = runtimeStageErrorKind(result.errorMetadata?.code ?? result.errorMsg);
         status = result.errorMetadata?.status ?? null;
-        if (outcome === "error" && observesProvider && result.errorMsg !== "interrupted") {
+        // Keep a Host-typed Runtime diagnostic intact. An actual HTTP reply remains provider
+        // evidence even if its untrusted body repeats a Runtime marker.
+        const runtimeCode = result.errorMetadata?.code;
+        const nativeDiagnostic = status === null && isRuntimeFailureKind(runtimeCode) && runtimeFailureKind(result.errorMsg) === runtimeCode;
+        if (outcome === "error" && observesProvider && result.errorMsg !== "interrupted" && !nativeDiagnostic) {
           providerFailure = workspaceProviderOutcome(result.errorMsg ?? "", result.errorMetadata);
           status = providerFailure.httpStatus;
         }

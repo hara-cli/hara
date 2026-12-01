@@ -164,4 +164,26 @@ for (const elapsed of [429, 503, 529]) test(`Host persists an intact blockReason
   assert.equal(conversation.blockReason, `[openai error] ${message}`);
   assert.equal(JSON.parse(conversation.blockReason.slice(conversation.blockReason.indexOf(marker) + marker.length)).elapsedMs, elapsed);
   assert.equal(legacyWorkspaceProviderFailure(conversation.blockReason), null);
+  assert.equal(conversation.providerOutcome, undefined);
+});
+
+test("a provider HTTP response that echoes a Runtime diagnostic still has its body masked", async t => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(join(tmpdir(), "hara-runtime-error-http-")));
+  const message = diagnostic("version_incompatible", 429) + " fixture-private-account";
+  const host = new LocalWorkspaceHost(root, { mode: "workspace", hostHome: root, legacySourceHome: root, credentialVault: new MemoryCredentialVault(),
+    providerFactory(_connection, binding) { return { id: "openai", model: binding.model, async turn() {
+      return { text: "", toolUses: [], stop: "error", errorMsg: message, errorMetadata: { status: 400, code: "version_incompatible" } };
+    } }; },
+  });
+  t.after(async () => { await host.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  await host.initialize();
+  const workspace = host.createWorkspace("Provider HTTP fixture", host.list().revision), context = host.context(workspace.workspaceId);
+  const agent = context.resources.agents.get(workspace.selectedAgentId);
+  context.resources.agents.setPermissionTier(agent.agentId, "controlled", agent.configRevision, agent.agentEpoch);
+  await host.configureConnection(workspace.workspaceId, { ...SYNTHETIC_CONNECTION }, 0);
+  const sent = await host.start("ui", workspace.workspaceId, agent.agentId, "hello", randomUUID());
+  await host.wait(sent.runId);
+  const conversation = host.snapshot(workspace.workspaceId).conversation;
+  assert.deepEqual(conversation.providerOutcome, { kind: "invalid_request", httpStatus: 400, retryable: false });
+  assert.doesNotMatch(JSON.stringify(conversation), /fixture-private-account|hara_runtime_failure_v1/);
 });
