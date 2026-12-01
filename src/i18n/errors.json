@@ -558,7 +558,8 @@
       "key": "core.error.runtime_model_invalid",
       "params": [],
       "sourceMessages": [
-        "Invalid engine model choice"
+        "Invalid engine model choice",
+        "Invalid runtime modelId"
       ]
     },
     {

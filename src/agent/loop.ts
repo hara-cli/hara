@@ -82,7 +82,7 @@ import {
 } from "./progress-watchdog.js";
 import { agentMaxRounds, agentRunTimeoutMs, formatAgentDuration, MAX_AGENT_MAX_ROUNDS } from "./limits.js";
 import { subdirHint } from "../context/subdir-hints.js";
-import { classifyError, failoverAction, errorHint, providerObservationErrorKind, type ErrKind, type ProviderErrorKind } from "./failover.js";
+import { classifyError, failoverAction, errorHint, providerFailureCopy, providerObservationErrorKind, type ErrKind, type ProviderErrorKind } from "./failover.js";
 import { runtimeFailureKind } from "../agent-runtime/failure-envelope.js";
 import { currentTodos, type Todo } from "../tools/todo.js";
 import { drainReminders, wrapReminders, wrapTurnContext, isSystemReminderContent, pushReminder, synthesisReminder, SYNTHESIS_MIN_AGENTS } from "./reminders.js";
@@ -1117,55 +1117,43 @@ function hardStop(
   detail?: {
     label?: string;
     count?: number;
-    mode?: "failure" | "no_progress";
     progress?: RunProgressEvent;
   },
 ): RunOutcome {
   const elapsedMs = runActiveElapsedMs(life);
   const progress = detail?.progress;
-  const chinese = life.language === "zh-Hans";
-  const progressFacts = progress
-    ? (chinese
-        ? [
-            `第 ${progress.rounds}/${progress.maxRounds} 轮`,
-            `${progress.toolCalls} 次工具调用`,
-            `本轮累计 ${progress.tokens.total} token`,
-            progress.todo.total > 0
-              ? `待办完成 ${progress.todo.done}/${progress.todo.total}（连续 ${progress.todo.unchangedRounds} 轮未推进）`
-              : "没有待办进展",
-          ]
-        : [
-            `round ${progress.rounds}/${progress.maxRounds}`,
-            `${progress.toolCalls} tool call(s)`,
-            `${progress.tokens.total} token(s) in this run`,
-            progress.todo.total > 0
-              ? `todo ${progress.todo.done}/${progress.todo.total} done (${progress.todo.unchangedRounds} unchanged round(s))`
-              : "no active todo progress",
-          ]).join("; ")
-    : "";
-  const message = chinese
-    ? kind === "deadline"
-      ? `⏸ 任务已暂停：本轮主动执行在 ${life.rounds} 轮后达到 ${formatAgentDuration(life.timeoutMs)} 时限。等待你的回答不会计入该时限，本轮也不会再启动模型或工具调用。任务和检查点仍保留在当前对话中；输入 \`/continue\` 即可开始新的受限回合。只有确实需要单轮长时间运行时，才使用 \`hara config set runTimeoutMs 45m\`（上限 2h）。`
-      : kind === "task_round_budget"
-        ? `⏸ 任务已暂停：累计执行 ${life.taskRoundsUsed + life.rounds} 个模型回合，达到 ${life.taskRoundLimit} 轮任务预算。这是可恢复的证据检查点，并不表示任务完成。检查任务状态后，在当前对话输入 \`/continue\` 明确开始下一段受限执行。`
-        : kind === "max_rounds"
-          ? `⏸ 任务已在 ${life.maxRounds} 轮安全边界暂停，主动执行用时 ${formatAgentDuration(elapsedMs)}。当前策略没有收敛，Hara 已停止继续消耗 token。已完成的文件修改和最新任务检查点仍保留；检查当前产物后，可输入 \`/continue\` 使用一种有实质差异的受限策略继续。`
-          : kind === "strategy_stall"
-            ? `⏸ 任务已提前暂停：连续 ${detail?.count ?? 20} 个工作回合没有形成持久任务检查点。Hara 已保留完成的修改，并在达到总轮次上限前停止。检查当前产物和验收条件后，可输入 \`/continue\` 使用一种有实质差异的受限策略继续。`
-            : kind === "no_progress" || detail?.mode === "no_progress"
-              ? `⏸ 任务已暂停：${detail?.label ?? "当前工具策略"}，没有形成可验证进展。Hara 已停止继续调用模型和工具（${progressFacts || `连续 ${detail?.count ?? 0} 轮未变化`}）。已完成的修改仍保留；请先检查暂停原因，再在调整策略或解决明确阻塞后输入 \`/continue\`。`
-              : `⛔ 任务已停止：失败的 ${detail?.label ?? "工具调用"} 连续重复 ${detail?.count ?? REPEATED_FAILURE_LIMIT} 次。请更换方法或解决已报告的原因后重试。`
-    : kind === "deadline"
-      ? `⏸ agent run paused: active-execution deadline ${formatAgentDuration(life.timeoutMs)} reached after ${life.rounds} round(s). Waiting for your answers did not consume this budget. No further model or tool calls will start in this turn. Session-backed work keeps its task and checklist checkpoint; type \`/continue\` to resume in a fresh bounded turn. Only for intentionally long single turns, use \`hara config set runTimeoutMs 45m\` (maximum 2h).`
-      : kind === "task_round_budget"
-        ? `⏸ task paused after ${life.taskRoundsUsed + life.rounds} cumulative provider round(s), reaching its ${life.taskRoundLimit}-round task budget. This is a recoverable evidence checkpoint, not completion. Review the task state and type \`/continue\` to explicitly open the next bounded tranche.`
-        : kind === "max_rounds"
-          ? `⏸ agent paused at the ${life.maxRounds}-round safety boundary after ${formatAgentDuration(elapsedMs)}. Hara stopped before spending more tokens because the current strategy did not converge. Completed file changes and the latest task checkpoint remain in this conversation. Review the current artifact, then use \`/continue\` for one bounded, materially different strategy; raising the round limit is not the first recovery step.`
-          : kind === "strategy_stall"
-            ? `⏸ agent paused early after ${detail?.count ?? 20} consecutive working round(s) without a durable task checkpoint. Hara preserved completed changes and stopped before the general round limit. Review the current artifact and acceptance checks, then use \`/continue\` with one bounded, materially different strategy.`
-            : kind === "no_progress" || detail?.mode === "no_progress"
-              ? `⏸ agent paused because ${detail?.label ?? "the current tool strategy"} made no durable progress. Hara stopped further model and tool calls before more tokens were spent (${progressFacts || `${detail?.count ?? 0} unchanged round(s)`}). Completed changes remain saved. Review the visible stop reason, then use \`/continue\` only with a materially different strategy or after resolving the named boundary.`
-              : `⛔ agent run stopped: the same failing ${detail?.label ?? "tool call"} repeated ${detail?.count ?? REPEATED_FAILURE_LIMIT} times. Change the approach or fix the reported cause before retrying.`;
+  const locale = life.language;
+  let message: string;
+  switch (kind) {
+    case "deadline":
+      message = coreText("core.run.deadline", locale, { duration: formatAgentDuration(life.timeoutMs), rounds: life.rounds });
+      break;
+    case "task_round_budget":
+      message = coreText("core.run.task_round_budget", locale, { rounds: life.taskRoundsUsed + life.rounds, limit: life.taskRoundLimit! });
+      break;
+    case "max_rounds":
+      message = coreText("core.run.max_rounds", locale, { limit: life.maxRounds, duration: formatAgentDuration(elapsedMs) });
+      break;
+    case "strategy_stall":
+      message = coreText("core.run.strategy_stall", locale, { count: detail?.count ?? 20 });
+      break;
+    case "no_progress": {
+      const facts = progress
+        ? coreText("core.run.progress_facts", locale, {
+          round: progress.rounds, limit: progress.maxRounds, calls: progress.toolCalls, tokens: progress.tokens.total,
+          todo: progress.todo.total > 0
+            ? coreText("core.run.progress_todo", locale, { done: progress.todo.done, total: progress.todo.total, unchanged: progress.todo.unchangedRounds })
+            : coreText("core.run.progress_no_todo", locale),
+        })
+        : coreText("core.run.unchanged_rounds", locale, { count: detail?.count ?? 0 });
+      message = coreText("core.run.no_progress", locale, { label: detail?.label ?? coreText("core.run.current_strategy", locale), facts });
+      break;
+    }
+    default:
+      message = coreText("core.run.repeat_loop", locale, {
+        label: detail?.label ?? coreText("core.run.tool_call", locale), count: detail?.count ?? REPEATED_FAILURE_LIMIT,
+      });
+  }
   const event: RunLimitEvent = {
     kind,
     message,
@@ -2601,8 +2589,10 @@ async function runAgentInner(
         });
       }
       if (!opts.quiet) {
-        if (sink) sink.notice(msg);
-        else out(kind === "interrupted" ? c.dim(`\n${msg}\n`) : c.red(`${msg}\n`));
+        const notice = kind === "interrupted" || runtimeFailureKind(r.errorMsg) !== undefined
+          ? msg : providerFailureCopy(r.errorMetadata?.status === 404 ? "model_unavailable" : kind, life.language);
+        if (sink) sink.notice(notice);
+        else out(kind === "interrupted" ? c.dim(`\n${notice}\n`) : c.red(`\n${notice}\n`));
       }
       return { status: "error", error: msg,
         ...(opts.workspaceRun?.binding.agent.runtimeId === "codex" && replaySafe && r.errorMetadata?.nativeControlFailure
@@ -2621,13 +2611,13 @@ async function runAgentInner(
         history.pop(); // drop the empty assistant turn before re-asking
         feedbackHistory.push({ role: "user", content: "(Your previous response was empty. Continue the task now — take the next concrete step with a tool, or reply with text. Do not return an empty response.)" });
         if (!opts.quiet) {
-          const note = "✻ empty response — retrying once…";
+          const note = coreText("core.run.empty_retry", life.language);
           if (sink) sink.notice(note);
           else out(c.dim(`${note}\n`));
         }
         continue;
       }
-      const note = "✻ the model returned an empty response — nothing to do. Rephrase your request, or press Enter to try again.";
+      const note = coreText("core.run.empty_notice", life.language);
       if (!opts.quiet) {
         if (sink) sink.notice(note);
         else out(c.dim(`${note}\n`));
@@ -4090,25 +4080,17 @@ async function runAgentInner(
       continue;
     }
     if (progressDecision.stop) {
-      const labels: Record<NonNullable<ProgressState["trigger"]>, string> = life.language === "zh-Hans"
-        ? {
-            repeated_tool_call: `同一个 ${progressEvent.repeatedTool ?? "工具"} 调用持续返回基本不变的结果`,
-            similar_tool_evidence: "最近成功的工具回合持续返回相似度超过 80% 的结果",
-            unattended_without_checkpoint: `连续 ${progressEvent.checkpointStaleRounds} 个工作回合没有新增检查点、完成待办或已验证的文件变化`,
-            unattended_token_budget: `本轮已使用 ${progressEvent.tokens.total} token，仍没有新增检查点、完成待办或已验证的文件变化`,
-          }
-        : {
-            repeated_tool_call: `the same successful ${progressEvent.repeatedTool ?? "tool"} call kept returning substantially unchanged evidence`,
-            similar_tool_evidence: "recent successful tool rounds kept returning more than 80% similar evidence",
-            unattended_without_checkpoint: `an unattended run reached ${progressEvent.checkpointStaleRounds} working rounds without a new checkpoint, completed todo, or verified file change`,
-            unattended_token_budget: `this run spent ${progressEvent.tokens.total} tokens without a new checkpoint, completed todo, or verified file change`,
-          };
+      const labels: Record<NonNullable<ProgressState["trigger"]>, string> = {
+        repeated_tool_call: coreText("core.run.progress_repeated_tool", life.language, {
+          tool: progressEvent.repeatedTool ?? coreText("core.run.tool", life.language),
+        }),
+        similar_tool_evidence: coreText("core.run.progress_similar_evidence", life.language),
+        unattended_without_checkpoint: coreText("core.run.progress_no_checkpoint", life.language, { count: progressEvent.checkpointStaleRounds }),
+        unattended_token_budget: coreText("core.run.progress_token_budget", life.language, { tokens: progressEvent.tokens.total }),
+      };
       return hardStop(opts, life, "no_progress", {
-        label: progressEvent.trigger
-          ? labels[progressEvent.trigger]
-          : life.language === "zh-Hans" ? "当前策略" : "the current strategy",
+        label: progressEvent.trigger ? labels[progressEvent.trigger] : undefined,
         count: progressEvent.noProgressRounds,
-        mode: "no_progress",
         progress: progressEvent,
       });
     }

@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { completionCloseoutText, pausedCloseoutText } from "../dist/agent/task-closeout.js";
-import { createTaskExecution } from "../dist/session/task.js";
+import { createTaskExecution, finishTaskExecution } from "../dist/session/task.js";
+import { localeDescriptor, withClientLocale } from "../dist/i18n/locale.js";
 import { requestsCredentialDisclosure } from "../dist/security/secrets.js";
 import { registerToolMediaRedaction, removeToolMediaRedaction, toolMediaRedaction } from "../dist/security/tool-media-redaction.js";
 
@@ -163,4 +164,18 @@ test("native context pause directs an explicit new session instead of continuati
     assert.match(text, /The task is paused|任务已暂停/u); assert.match(text, /Open a new session|开新会话/u);
     assert.doesNotMatch(text, /\/continue|task is blocked|发生错误/u);
   }
+});
+
+test("saved recovery steps use Traditional Chinese when the input has no clear language", () => {
+  const task = createTaskExecution("👍", "copy-recovery");
+  const finish = outcome => withClientLocale(localeDescriptor("zh-Hant"), () => finishTaskExecution(task, outcome));
+  const context = finish({ status: "halted", stopReason: "native_context_limit" });
+  assert.equal(context.status, "paused");
+  assert.match(context.checkpoint.blockReason, /開新會話/u);
+  assert.match(context.checkpoint.nextStep, /任務歷程已保留/u);
+  const stuck = finish({ status: "halted", stopReason: "no_progress" });
+  assert.match(stuck.checkpoint.nextStep, /解決已指出的阻礙/u);
+  const empty = finish({ status: "empty" });
+  assert.equal(empty.status, "blocked");
+  assert.match(empty.checkpoint.blockReason, /模型.*回應/u);
 });

@@ -475,6 +475,454 @@ export const CORE_MESSAGES: Record<string, Record<string, readonly unknown[]>> =
         "On Windows, use Hara Desktop to securely save Workspace model keys."
       ]
     ],
+    "core.run.deadline": [
+      [
+        "text",
+        "⏸ agent run paused. The active-execution deadline "
+      ],
+      [
+        "arg",
+        "duration"
+      ],
+      [
+        "text",
+        " reached after "
+      ],
+      [
+        "arg",
+        "rounds"
+      ],
+      [
+        "text",
+        " round(s). Waiting for your answers did not consume this budget. No further model or tool calls will start in this turn. Session-backed work keeps its task and checklist checkpoint. When ready, type `/continue` to resume in a fresh bounded turn. Only for intentionally long single turns, use `hara config set runTimeoutMs 45m` (maximum 2h)."
+      ]
+    ],
+    "core.run.task_round_budget": [
+      [
+        "text",
+        "⏸ task paused after "
+      ],
+      [
+        "arg",
+        "rounds"
+      ],
+      [
+        "text",
+        " cumulative provider round(s), reaching its "
+      ],
+      [
+        "arg",
+        "limit"
+      ],
+      [
+        "text",
+        "-round task budget. Progress is saved. The task remains unfinished. Review the task state and type `/continue` to explicitly open the next bounded tranche."
+      ]
+    ],
+    "core.run.max_rounds": [
+      [
+        "text",
+        "⏸ agent paused at the "
+      ],
+      [
+        "arg",
+        "limit"
+      ],
+      [
+        "text",
+        "-round safety boundary after "
+      ],
+      [
+        "arg",
+        "duration"
+      ],
+      [
+        "text",
+        ". Hara stopped before spending more tokens because the current strategy did not converge. Completed file changes and the latest task checkpoint remain in this conversation. Review the current artifact, then use `/continue` for one bounded, materially different strategy."
+      ]
+    ],
+    "core.run.strategy_stall": [
+      [
+        "text",
+        "⏸ agent paused early after "
+      ],
+      [
+        "arg",
+        "count"
+      ],
+      [
+        "text",
+        " consecutive working round(s) without a durable task checkpoint. Hara preserved completed changes and stopped before the general round limit. Review the current artifact and acceptance checks, then use `/continue` with one bounded, materially different strategy."
+      ]
+    ],
+    "core.run.no_progress": [
+      [
+        "text",
+        "⏸ agent paused because "
+      ],
+      [
+        "arg",
+        "label"
+      ],
+      [
+        "text",
+        " made no durable progress. Hara stopped further model and tool calls before more tokens were spent ("
+      ],
+      [
+        "arg",
+        "facts"
+      ],
+      [
+        "text",
+        "). Completed changes remain saved. Review the visible stop reason, then use `/continue` only with a materially different strategy or after resolving the named boundary."
+      ]
+    ],
+    "core.run.repeat_loop": [
+      [
+        "text",
+        "⛔ agent run stopped. The same failing "
+      ],
+      [
+        "arg",
+        "label"
+      ],
+      [
+        "text",
+        " repeated "
+      ],
+      [
+        "arg",
+        "count"
+      ],
+      [
+        "text",
+        " times. Change the approach or fix the reported cause before retrying."
+      ]
+    ],
+    "core.run.progress_facts": [
+      [
+        "text",
+        "round "
+      ],
+      [
+        "arg",
+        "round"
+      ],
+      [
+        "text",
+        "/"
+      ],
+      [
+        "arg",
+        "limit"
+      ],
+      [
+        "text",
+        ", "
+      ],
+      [
+        "arg",
+        "calls"
+      ],
+      [
+        "text",
+        " tool call(s), "
+      ],
+      [
+        "arg",
+        "tokens"
+      ],
+      [
+        "text",
+        " token(s) in this run, "
+      ],
+      [
+        "arg",
+        "todo"
+      ]
+    ],
+    "core.run.progress_todo": [
+      [
+        "text",
+        "todo "
+      ],
+      [
+        "arg",
+        "done"
+      ],
+      [
+        "text",
+        "/"
+      ],
+      [
+        "arg",
+        "total"
+      ],
+      [
+        "text",
+        " done ("
+      ],
+      [
+        "arg",
+        "unchanged"
+      ],
+      [
+        "text",
+        " unchanged round(s))"
+      ]
+    ],
+    "core.run.progress_no_todo": [
+      [
+        "text",
+        "no active todo progress"
+      ]
+    ],
+    "core.run.unchanged_rounds": [
+      [
+        "arg",
+        "count"
+      ],
+      [
+        "text",
+        " unchanged round(s)"
+      ]
+    ],
+    "core.run.current_strategy": [
+      [
+        "text",
+        "the current strategy"
+      ]
+    ],
+    "core.run.tool": [
+      [
+        "text",
+        "tool"
+      ]
+    ],
+    "core.run.tool_call": [
+      [
+        "text",
+        "tool call"
+      ]
+    ],
+    "core.run.progress_repeated_tool": [
+      [
+        "text",
+        "the same successful "
+      ],
+      [
+        "arg",
+        "tool"
+      ],
+      [
+        "text",
+        " call kept returning substantially unchanged evidence"
+      ]
+    ],
+    "core.run.progress_similar_evidence": [
+      [
+        "text",
+        "recent successful tool rounds kept returning more than 80% similar evidence"
+      ]
+    ],
+    "core.run.progress_no_checkpoint": [
+      [
+        "text",
+        "an unattended run reached "
+      ],
+      [
+        "arg",
+        "count"
+      ],
+      [
+        "text",
+        " working rounds without a new checkpoint, completed todo, or verified file change"
+      ]
+    ],
+    "core.run.progress_token_budget": [
+      [
+        "text",
+        "this run spent "
+      ],
+      [
+        "arg",
+        "tokens"
+      ],
+      [
+        "text",
+        " tokens without a new checkpoint, completed todo, or verified file change"
+      ]
+    ],
+    "core.run.empty_retry": [
+      [
+        "text",
+        "✻ empty response — retrying once…"
+      ]
+    ],
+    "core.run.empty_notice": [
+      [
+        "text",
+        "✻ the model returned an empty response — nothing to do. Rephrase your request, or press Enter to try again."
+      ]
+    ],
+    "core.task.native_context_step": [
+      [
+        "text",
+        "continue with the current native context"
+      ]
+    ],
+    "core.task.native_context_next": [
+      [
+        "text",
+        "Open a new session when ready. The original thread and task history are retained."
+      ]
+    ],
+    "core.task.review_strategy": [
+      [
+        "text",
+        "review the stalled strategy"
+      ]
+    ],
+    "core.task.progress_next": [
+      [
+        "text",
+        "Resume only after selecting a materially different strategy or resolving the named boundary"
+      ]
+    ],
+    "core.task.complete_accepted": [
+      [
+        "text",
+        "complete the accepted task"
+      ]
+    ],
+    "core.task.complete_step": [
+      [
+        "text",
+        "complete the current task step"
+      ]
+    ],
+    "core.task.input_missing": [
+      [
+        "text",
+        "Required user input is missing."
+      ]
+    ],
+    "core.task.input_next_detail": [
+      [
+        "text",
+        "Continue after you provide "
+      ],
+      [
+        "arg",
+        "input"
+      ],
+      [
+        "text",
+        "."
+      ]
+    ],
+    "core.task.input_next": [
+      [
+        "text",
+        "Continue after the required user input arrives."
+      ]
+    ],
+    "core.task.verify_checks": [
+      [
+        "text",
+        "Verify the accepted completion checks."
+      ]
+    ],
+    "core.task.record_verification": [
+      [
+        "text",
+        "Record verified evidence or the exact input still needed from the user."
+      ]
+    ],
+    "core.workspace.command_not_started": [
+      [
+        "text",
+        "Execution could not start. The original record was kept."
+      ]
+    ],
+    "core.workspace.command_unconfirmed": [
+      [
+        "text",
+        "The original command outcome is unconfirmed. Check its receipt and do not repeat the command."
+      ]
+    ],
+    "core.workspace.execution_lock_unverified": [
+      [
+        "text",
+        "The original execution lock was kept because its identity could not be verified. Diagnose the lock before resuming."
+      ]
+    ],
+    "core.provider.auth": [
+      [
+        "text",
+        "The model provider rejected the connection credentials. Check the saved connection in Settings."
+      ]
+    ],
+    "core.provider.rate_limit": [
+      [
+        "text",
+        "The model provider is limiting requests. Wait before trying again."
+      ]
+    ],
+    "core.provider.overloaded": [
+      [
+        "text",
+        "The model provider is busy. Wait or choose another authorized connection."
+      ]
+    ],
+    "core.provider.quota_exhausted": [
+      [
+        "text",
+        "The model connection has reached its quota or run out of balance. Check the account or choose another authorized connection."
+      ]
+    ],
+    "core.provider.region_unavailable": [
+      [
+        "text",
+        "This model is unavailable in the connection’s region. Choose a compatible authorized connection."
+      ]
+    ],
+    "core.provider.model_unavailable": [
+      [
+        "text",
+        "The model is unavailable for this connection. Check the selected model in Settings."
+      ]
+    ],
+    "core.provider.timeout": [
+      [
+        "text",
+        "The connection to the model did not respond in time. Check the network and the task state before trying again."
+      ]
+    ],
+    "core.provider.context_overflow": [
+      [
+        "text",
+        "The current conversation exceeds the model’s context limit. Start a new conversation or reduce the input."
+      ]
+    ],
+    "core.provider.runtime_proxy": [
+      [
+        "text",
+        "Hara could not use the runtime proxy. Check the proxy settings before retrying."
+      ]
+    ],
+    "core.provider.circuit_open": [
+      [
+        "text",
+        "The model connection is temporarily paused after repeated failures. Wait for its health check or choose another authorized connection."
+      ]
+    ],
+    "core.provider.failed": [
+      [
+        "text",
+        "The model request failed. Check the saved connection and the task state before trying again."
+      ]
+    ],
     "core.error.request_failed": [
       [
         "text",
@@ -1561,6 +2009,458 @@ export const CORE_MESSAGES: Record<string, Record<string, readonly unknown[]>> =
       [
         "text",
         "在 Windows 上，请使用 Hara Desktop 安全保存工作区模型密钥。"
+      ]
+    ],
+    "core.run.deadline": [
+      [
+        "text",
+        "⏸ 任务已暂停：本轮主动执行已达到 "
+      ],
+      [
+        "arg",
+        "duration"
+      ],
+      [
+        "text",
+        " 时限，共执行 "
+      ],
+      [
+        "arg",
+        "rounds"
+      ],
+      [
+        "text",
+        " 轮。等待你的回答不会计入时限，本轮也不会再调用模型或工具。任务和检查点仍保留在当前对话中。输入 `/continue` 即可开始新的受限回合。确实需要延长单轮时，可用 `hara config set runTimeoutMs 45m`（上限 2h）。"
+      ]
+    ],
+    "core.run.task_round_budget": [
+      [
+        "text",
+        "⏸ 任务已暂停：累计执行 "
+      ],
+      [
+        "arg",
+        "rounds"
+      ],
+      [
+        "text",
+        " 个模型回合，达到 "
+      ],
+      [
+        "arg",
+        "limit"
+      ],
+      [
+        "text",
+        " 轮任务预算。进度已保存，任务尚未完成。核对任务状态后，输入 `/continue` 开始下一段受限执行。"
+      ]
+    ],
+    "core.run.max_rounds": [
+      [
+        "text",
+        "⏸ 本轮已到达 "
+      ],
+      [
+        "arg",
+        "limit"
+      ],
+      [
+        "text",
+        " 轮上限，主动执行用时 "
+      ],
+      [
+        "arg",
+        "duration"
+      ],
+      [
+        "text",
+        "。文件修改和任务检查点已保留。核对现有产物后，可以更换方法并输入 `/continue`。"
+      ]
+    ],
+    "core.run.strategy_stall": [
+      [
+        "text",
+        "⏸ 连续 "
+      ],
+      [
+        "arg",
+        "count"
+      ],
+      [
+        "text",
+        " 个工作回合没有保存新的任务检查点，已提前暂停。现有修改已保留。请先核对产物和验收条件，再换一种方法输入 `/continue`。"
+      ]
+    ],
+    "core.run.no_progress": [
+      [
+        "text",
+        "⏸ 任务已暂停："
+      ],
+      [
+        "arg",
+        "label"
+      ],
+      [
+        "text",
+        "，没有形成可验证进展。模型和工具已停止（"
+      ],
+      [
+        "arg",
+        "facts"
+      ],
+      [
+        "text",
+        "），现有修改已保存。请解决阻碍或更换方法，再输入 `/continue`。"
+      ]
+    ],
+    "core.run.repeat_loop": [
+      [
+        "text",
+        "⛔ 任务已停止：同一项失败的"
+      ],
+      [
+        "arg",
+        "label"
+      ],
+      [
+        "text",
+        "连续重复 "
+      ],
+      [
+        "arg",
+        "count"
+      ],
+      [
+        "text",
+        " 次。请解决失败原因或更换方法后再试。"
+      ]
+    ],
+    "core.run.progress_facts": [
+      [
+        "text",
+        "第 "
+      ],
+      [
+        "arg",
+        "round"
+      ],
+      [
+        "text",
+        "/"
+      ],
+      [
+        "arg",
+        "limit"
+      ],
+      [
+        "text",
+        " 轮，"
+      ],
+      [
+        "arg",
+        "calls"
+      ],
+      [
+        "text",
+        " 次工具调用，本轮累计 "
+      ],
+      [
+        "arg",
+        "tokens"
+      ],
+      [
+        "text",
+        " token，"
+      ],
+      [
+        "arg",
+        "todo"
+      ]
+    ],
+    "core.run.progress_todo": [
+      [
+        "text",
+        "待办完成 "
+      ],
+      [
+        "arg",
+        "done"
+      ],
+      [
+        "text",
+        "/"
+      ],
+      [
+        "arg",
+        "total"
+      ],
+      [
+        "text",
+        " 项（连续 "
+      ],
+      [
+        "arg",
+        "unchanged"
+      ],
+      [
+        "text",
+        " 轮未推进）"
+      ]
+    ],
+    "core.run.progress_no_todo": [
+      [
+        "text",
+        "没有待办进展"
+      ]
+    ],
+    "core.run.unchanged_rounds": [
+      [
+        "text",
+        "连续 "
+      ],
+      [
+        "arg",
+        "count"
+      ],
+      [
+        "text",
+        " 轮未变化"
+      ]
+    ],
+    "core.run.current_strategy": [
+      [
+        "text",
+        "当前策略"
+      ]
+    ],
+    "core.run.tool": [
+      [
+        "text",
+        "工具"
+      ]
+    ],
+    "core.run.tool_call": [
+      [
+        "text",
+        "工具调用"
+      ]
+    ],
+    "core.run.progress_repeated_tool": [
+      [
+        "text",
+        "同一个 "
+      ],
+      [
+        "arg",
+        "tool"
+      ],
+      [
+        "text",
+        " 调用持续返回基本不变的结果"
+      ]
+    ],
+    "core.run.progress_similar_evidence": [
+      [
+        "text",
+        "最近成功的工具回合持续返回相似度超过 80% 的结果"
+      ]
+    ],
+    "core.run.progress_no_checkpoint": [
+      [
+        "text",
+        "连续 "
+      ],
+      [
+        "arg",
+        "count"
+      ],
+      [
+        "text",
+        " 个工作回合没有新增检查点、完成待办或已验证的文件变化"
+      ]
+    ],
+    "core.run.progress_token_budget": [
+      [
+        "text",
+        "本轮已使用 "
+      ],
+      [
+        "arg",
+        "tokens"
+      ],
+      [
+        "text",
+        " token，仍没有新增检查点、完成待办或已验证的文件变化"
+      ]
+    ],
+    "core.run.empty_retry": [
+      [
+        "text",
+        "✻ 模型没有返回内容，正在重试一次…"
+      ]
+    ],
+    "core.run.empty_notice": [
+      [
+        "text",
+        "✻ 重试后模型仍未返回内容。请换一种说法，或按 Enter 再试。"
+      ]
+    ],
+    "core.task.native_context_step": [
+      [
+        "text",
+        "在当前引擎会话中继续"
+      ]
+    ],
+    "core.task.native_context_next": [
+      [
+        "text",
+        "请主动打开新会话。原有对话和任务历史已保留。"
+      ]
+    ],
+    "core.task.review_strategy": [
+      [
+        "text",
+        "检查卡住的执行方法"
+      ]
+    ],
+    "core.task.progress_next": [
+      [
+        "text",
+        "解决已指出的阻碍或更换执行方法后再继续。"
+      ]
+    ],
+    "core.task.complete_accepted": [
+      [
+        "text",
+        "完成已开始的任务"
+      ]
+    ],
+    "core.task.complete_step": [
+      [
+        "text",
+        "完成当前任务步骤"
+      ]
+    ],
+    "core.task.input_missing": [
+      [
+        "text",
+        "还需要你提供所缺的信息。"
+      ]
+    ],
+    "core.task.input_next_detail": [
+      [
+        "text",
+        "提供「"
+      ],
+      [
+        "arg",
+        "input"
+      ],
+      [
+        "text",
+        "」后可继续。"
+      ]
+    ],
+    "core.task.input_next": [
+      [
+        "text",
+        "收到所需信息后继续。"
+      ]
+    ],
+    "core.task.verify_checks": [
+      [
+        "text",
+        "核对已确认的验收条件。"
+      ]
+    ],
+    "core.task.record_verification": [
+      [
+        "text",
+        "记录已验证的证据，或说明还需要你提供什么。"
+      ]
+    ],
+    "core.workspace.command_not_started": [
+      [
+        "text",
+        "未能开始执行，原记录已保留。"
+      ]
+    ],
+    "core.workspace.command_unconfirmed": [
+      [
+        "text",
+        "原操作的结果尚未确认。请查看原回执，不要重复执行。"
+      ]
+    ],
+    "core.workspace.execution_lock_unverified": [
+      [
+        "text",
+        "无法确认原执行锁的身份，已保留该锁。请先排查再恢复。"
+      ]
+    ],
+    "core.provider.auth": [
+      [
+        "text",
+        "模型供应商拒绝了连接凭据。请在设置中检查已保存的连接。"
+      ]
+    ],
+    "core.provider.rate_limit": [
+      [
+        "text",
+        "模型供应商正在限制请求频率。请稍后再试。"
+      ]
+    ],
+    "core.provider.overloaded": [
+      [
+        "text",
+        "模型供应商暂时繁忙。请稍候或选择其他已授权的连接。"
+      ]
+    ],
+    "core.provider.quota_exhausted": [
+      [
+        "text",
+        "模型连接的配额或余额已用完。请检查账户或选择其他已授权的连接。"
+      ]
+    ],
+    "core.provider.region_unavailable": [
+      [
+        "text",
+        "此模型在当前连接的地区不可用。请选择兼容且已授权的连接。"
+      ]
+    ],
+    "core.provider.model_unavailable": [
+      [
+        "text",
+        "当前连接无法使用该模型。请在设置中检查所选模型。"
+      ]
+    ],
+    "core.provider.timeout": [
+      [
+        "text",
+        "模型连接未能及时响应。请检查网络和任务状态后再试。"
+      ]
+    ],
+    "core.provider.context_overflow": [
+      [
+        "text",
+        "当前对话超出模型的上下文上限。请开启新对话或缩短输入。"
+      ]
+    ],
+    "core.provider.runtime_proxy": [
+      [
+        "text",
+        "Hara 无法使用引擎代理。请先检查代理设置再试。"
+      ]
+    ],
+    "core.provider.circuit_open": [
+      [
+        "text",
+        "此模型连接连续失败，已暂时暂停。请等连接检查完成或选择其他已授权的连接。"
+      ]
+    ],
+    "core.provider.failed": [
+      [
+        "text",
+        "模型请求失败。请检查已保存的连接和任务状态后再试。"
       ]
     ],
     "core.error.request_failed": [
@@ -2651,6 +3551,458 @@ export const CORE_MESSAGES: Record<string, Record<string, readonly unknown[]>> =
         "我沒有這個資料夾的讀取權限。要繼續讀取，需要先取得授權。你也可以在對話中分享相關資料，或改用已有讀取權限的同事。"
       ]
     ],
+    "core.run.deadline": [
+      [
+        "text",
+        "⏸ 任務已暫停：本輪主動執行已達到 "
+      ],
+      [
+        "arg",
+        "duration"
+      ],
+      [
+        "text",
+        " 時限，共執行 "
+      ],
+      [
+        "arg",
+        "rounds"
+      ],
+      [
+        "text",
+        " 輪。等待你的回答不計入時限，本輪也不會再呼叫模型或工具。任務和檢查點仍保留在目前對話中。輸入 `/continue` 即可開始新的受限回合。確實需要延長單輪時，可用 `hara config set runTimeoutMs 45m`（上限 2h）。"
+      ]
+    ],
+    "core.run.task_round_budget": [
+      [
+        "text",
+        "⏸ 任務已暫停：累計執行 "
+      ],
+      [
+        "arg",
+        "rounds"
+      ],
+      [
+        "text",
+        " 個模型回合，達到 "
+      ],
+      [
+        "arg",
+        "limit"
+      ],
+      [
+        "text",
+        " 輪任務預算。進度已保存，任務尚未完成。核對任務狀態後，輸入 `/continue` 開始下一段受限執行。"
+      ]
+    ],
+    "core.run.max_rounds": [
+      [
+        "text",
+        "⏸ 本輪已達到 "
+      ],
+      [
+        "arg",
+        "limit"
+      ],
+      [
+        "text",
+        " 輪上限，主動執行用時 "
+      ],
+      [
+        "arg",
+        "duration"
+      ],
+      [
+        "text",
+        "。檔案修改和任務檢查點已保留。核對現有產物後，可以改用其他方法並輸入 `/continue`。"
+      ]
+    ],
+    "core.run.strategy_stall": [
+      [
+        "text",
+        "⏸ 連續 "
+      ],
+      [
+        "arg",
+        "count"
+      ],
+      [
+        "text",
+        " 個工作回合沒有儲存新的任務檢查點，已提前暫停。現有修改已保留。請先核對產物和驗收條件，再換一種方法輸入 `/continue`。"
+      ]
+    ],
+    "core.run.no_progress": [
+      [
+        "text",
+        "⏸ 任務已暫停："
+      ],
+      [
+        "arg",
+        "label"
+      ],
+      [
+        "text",
+        "，沒有形成可驗證的進展。模型和工具已停止（"
+      ],
+      [
+        "arg",
+        "facts"
+      ],
+      [
+        "text",
+        "），現有修改已保存。請解決阻礙或改用其他方法，再輸入 `/continue`。"
+      ]
+    ],
+    "core.run.repeat_loop": [
+      [
+        "text",
+        "⛔ 任務已停止：同一項失敗的"
+      ],
+      [
+        "arg",
+        "label"
+      ],
+      [
+        "text",
+        "連續重複 "
+      ],
+      [
+        "arg",
+        "count"
+      ],
+      [
+        "text",
+        " 次。請解決失敗原因或改用其他方法後再試。"
+      ]
+    ],
+    "core.run.progress_facts": [
+      [
+        "text",
+        "第 "
+      ],
+      [
+        "arg",
+        "round"
+      ],
+      [
+        "text",
+        "/"
+      ],
+      [
+        "arg",
+        "limit"
+      ],
+      [
+        "text",
+        " 輪，"
+      ],
+      [
+        "arg",
+        "calls"
+      ],
+      [
+        "text",
+        " 次工具呼叫，本輪累計 "
+      ],
+      [
+        "arg",
+        "tokens"
+      ],
+      [
+        "text",
+        " token，"
+      ],
+      [
+        "arg",
+        "todo"
+      ]
+    ],
+    "core.run.progress_todo": [
+      [
+        "text",
+        "待辦完成 "
+      ],
+      [
+        "arg",
+        "done"
+      ],
+      [
+        "text",
+        "/"
+      ],
+      [
+        "arg",
+        "total"
+      ],
+      [
+        "text",
+        " 項（連續 "
+      ],
+      [
+        "arg",
+        "unchanged"
+      ],
+      [
+        "text",
+        " 輪未推進）"
+      ]
+    ],
+    "core.run.progress_no_todo": [
+      [
+        "text",
+        "沒有待辦進展"
+      ]
+    ],
+    "core.run.unchanged_rounds": [
+      [
+        "text",
+        "連續 "
+      ],
+      [
+        "arg",
+        "count"
+      ],
+      [
+        "text",
+        " 輪未變化"
+      ]
+    ],
+    "core.run.current_strategy": [
+      [
+        "text",
+        "目前策略"
+      ]
+    ],
+    "core.run.tool": [
+      [
+        "text",
+        "工具"
+      ]
+    ],
+    "core.run.tool_call": [
+      [
+        "text",
+        "工具呼叫"
+      ]
+    ],
+    "core.run.progress_repeated_tool": [
+      [
+        "text",
+        "同一個 "
+      ],
+      [
+        "arg",
+        "tool"
+      ],
+      [
+        "text",
+        " 呼叫持續傳回大致相同的結果"
+      ]
+    ],
+    "core.run.progress_similar_evidence": [
+      [
+        "text",
+        "近期成功的工具回合持續傳回相似度超過 80% 的結果"
+      ]
+    ],
+    "core.run.progress_no_checkpoint": [
+      [
+        "text",
+        "連續 "
+      ],
+      [
+        "arg",
+        "count"
+      ],
+      [
+        "text",
+        " 個工作回合沒有新增檢查點、完成待辦或已驗證的檔案變更"
+      ]
+    ],
+    "core.run.progress_token_budget": [
+      [
+        "text",
+        "本輪已使用 "
+      ],
+      [
+        "arg",
+        "tokens"
+      ],
+      [
+        "text",
+        " token，仍沒有新增檢查點、完成待辦或已驗證的檔案變更"
+      ]
+    ],
+    "core.run.empty_retry": [
+      [
+        "text",
+        "✻ 模型沒有傳回內容，正在重試一次…"
+      ]
+    ],
+    "core.run.empty_notice": [
+      [
+        "text",
+        "✻ 重試後模型仍未傳回內容。請換一種說法，或按 Enter 再試。"
+      ]
+    ],
+    "core.task.native_context_step": [
+      [
+        "text",
+        "在目前引擎對話中繼續"
+      ]
+    ],
+    "core.task.native_context_next": [
+      [
+        "text",
+        "請主動開啟新對話。原有對話和任務歷程已保留。"
+      ]
+    ],
+    "core.task.review_strategy": [
+      [
+        "text",
+        "檢查卡住的執行方法"
+      ]
+    ],
+    "core.task.progress_next": [
+      [
+        "text",
+        "解決已指出的阻礙或改用其他執行方法後再繼續。"
+      ]
+    ],
+    "core.task.complete_accepted": [
+      [
+        "text",
+        "完成已開始的任務"
+      ]
+    ],
+    "core.task.complete_step": [
+      [
+        "text",
+        "完成目前任務步驟"
+      ]
+    ],
+    "core.task.input_missing": [
+      [
+        "text",
+        "還需要你提供所缺的資訊。"
+      ]
+    ],
+    "core.task.input_next_detail": [
+      [
+        "text",
+        "提供「"
+      ],
+      [
+        "arg",
+        "input"
+      ],
+      [
+        "text",
+        "」後可繼續。"
+      ]
+    ],
+    "core.task.input_next": [
+      [
+        "text",
+        "收到所需資訊後繼續。"
+      ]
+    ],
+    "core.task.verify_checks": [
+      [
+        "text",
+        "核對已確認的驗收條件。"
+      ]
+    ],
+    "core.task.record_verification": [
+      [
+        "text",
+        "記錄已驗證的證據，或說明還需要你提供什麼。"
+      ]
+    ],
+    "core.workspace.command_not_started": [
+      [
+        "text",
+        "未能開始執行，原記錄已保留。"
+      ]
+    ],
+    "core.workspace.command_unconfirmed": [
+      [
+        "text",
+        "原操作的結果尚未確認。請查看原收據，不要重複執行。"
+      ]
+    ],
+    "core.workspace.execution_lock_unverified": [
+      [
+        "text",
+        "無法確認原執行鎖的身分，已保留該鎖。請先排查再恢復。"
+      ]
+    ],
+    "core.provider.auth": [
+      [
+        "text",
+        "模型供應商拒絕了連線憑證。請在設定中檢查已儲存的連線。"
+      ]
+    ],
+    "core.provider.rate_limit": [
+      [
+        "text",
+        "模型供應商正在限制請求頻率。請稍後再試。"
+      ]
+    ],
+    "core.provider.overloaded": [
+      [
+        "text",
+        "模型供應商暫時忙碌。請稍候或選擇其他已授權的連線。"
+      ]
+    ],
+    "core.provider.quota_exhausted": [
+      [
+        "text",
+        "模型連線的配額或餘額已用完。請檢查帳戶或選擇其他已授權的連線。"
+      ]
+    ],
+    "core.provider.region_unavailable": [
+      [
+        "text",
+        "此模型在目前連線的地區無法使用。請選擇相容且已授權的連線。"
+      ]
+    ],
+    "core.provider.model_unavailable": [
+      [
+        "text",
+        "目前連線無法使用該模型。請在設定中檢查所選模型。"
+      ]
+    ],
+    "core.provider.timeout": [
+      [
+        "text",
+        "模型連線未能及時回應。請檢查網路與任務狀態後再試。"
+      ]
+    ],
+    "core.provider.context_overflow": [
+      [
+        "text",
+        "目前對話超出模型的上下文上限。請開啟新對話或縮短輸入。"
+      ]
+    ],
+    "core.provider.runtime_proxy": [
+      [
+        "text",
+        "Hara 無法使用引擎代理。請先檢查代理設定再試。"
+      ]
+    ],
+    "core.provider.circuit_open": [
+      [
+        "text",
+        "此模型連線連續失敗，已暫時暫停。請等連線檢查完成或選擇其他已授權的連線。"
+      ]
+    ],
+    "core.provider.failed": [
+      [
+        "text",
+        "模型請求失敗。請檢查已儲存的連線和任務狀態後再試。"
+      ]
+    ],
     "core.error.request_failed": [
       [
         "text",
@@ -3347,6 +4699,87 @@ export const CORE_MESSAGE_PARAMS = {
   "core.location.recent": [],
   "core.location.other": [],
   "core.credentialStorage.windowsDesktopRequired": [],
+  "core.run.deadline": [
+    "duration",
+    "rounds"
+  ],
+  "core.run.task_round_budget": [
+    "limit",
+    "rounds"
+  ],
+  "core.run.max_rounds": [
+    "duration",
+    "limit"
+  ],
+  "core.run.strategy_stall": [
+    "count"
+  ],
+  "core.run.no_progress": [
+    "facts",
+    "label"
+  ],
+  "core.run.repeat_loop": [
+    "count",
+    "label"
+  ],
+  "core.run.progress_facts": [
+    "calls",
+    "limit",
+    "round",
+    "todo",
+    "tokens"
+  ],
+  "core.run.progress_todo": [
+    "done",
+    "total",
+    "unchanged"
+  ],
+  "core.run.progress_no_todo": [],
+  "core.run.unchanged_rounds": [
+    "count"
+  ],
+  "core.run.current_strategy": [],
+  "core.run.tool": [],
+  "core.run.tool_call": [],
+  "core.run.progress_repeated_tool": [
+    "tool"
+  ],
+  "core.run.progress_similar_evidence": [],
+  "core.run.progress_no_checkpoint": [
+    "count"
+  ],
+  "core.run.progress_token_budget": [
+    "tokens"
+  ],
+  "core.run.empty_retry": [],
+  "core.run.empty_notice": [],
+  "core.task.native_context_step": [],
+  "core.task.native_context_next": [],
+  "core.task.review_strategy": [],
+  "core.task.progress_next": [],
+  "core.task.complete_accepted": [],
+  "core.task.complete_step": [],
+  "core.task.input_missing": [],
+  "core.task.input_next_detail": [
+    "input"
+  ],
+  "core.task.input_next": [],
+  "core.task.verify_checks": [],
+  "core.task.record_verification": [],
+  "core.workspace.command_not_started": [],
+  "core.workspace.command_unconfirmed": [],
+  "core.workspace.execution_lock_unverified": [],
+  "core.provider.auth": [],
+  "core.provider.rate_limit": [],
+  "core.provider.overloaded": [],
+  "core.provider.quota_exhausted": [],
+  "core.provider.region_unavailable": [],
+  "core.provider.model_unavailable": [],
+  "core.provider.timeout": [],
+  "core.provider.context_overflow": [],
+  "core.provider.runtime_proxy": [],
+  "core.provider.circuit_open": [],
+  "core.provider.failed": [],
   "core.error.request_failed": [],
   "core.error.unauthorized": [],
   "core.error.locale_invalid": [],

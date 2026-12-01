@@ -2,9 +2,10 @@ import { WorkspaceAgentRouting, type AgentRoutingBusinessBinding } from "./agent
 import { parseAgentRoutingInput } from "./agent-routing-owner.js";
 import type { AgentRoutingClassifierConfig } from "./agent-routing-classification.js";
 import { workspaceAgentCommandProtected } from "./agent-command-protection.js";
-import { publicErrorData } from "../i18n/errors.js";
+import { publicErrorData, publicErrorMessage } from "../i18n/errors.js";
 import { replyCopyLanguage } from "../i18n/reply-language.js";
 import { coreText } from "../i18n/messages.js";
+import { runtimeFailureKind } from "../agent-runtime/failure-envelope.js";
 import { WorkspaceColleagueHomes, WorkspacePrimaryDirectoryError } from "./colleague-homes.js";
 import { WorkspaceColleagueInstructions, COLLEAGUE_INSTRUCTION_FILES, type InstructionDraft, type ColleagueInstructionFile } from "./colleague-instructions.js";
 import { WorkspaceNativeSessions, resettableNativeRuntime } from "./native-session-boundary.js";
@@ -76,7 +77,7 @@ import { WorkspaceUserInteraction, workspacePermissionInteraction, workspaceQues
 import { workspaceQuestionChecks, workspaceToolRecoveryChoices, type WorkspaceQuestionDecision } from "./question-decisions.js";
 import { boundWorkspaceText } from "./model-context.js";
 import { createWorkspaceProvider } from "./provider.js";
-import { legacyWorkspaceProviderFailure, WorkspaceProviderAdmissionError, WorkspaceProviderRecovery } from "./provider-recovery.js";
+import { legacyWorkspaceProviderFailure, workspaceProviderBlockReason, WorkspaceProviderAdmissionError, WorkspaceProviderRecovery } from "./provider-recovery.js";
 import { WorkspaceRuntimeInstaller, optionalRuntimeId, type OptionalRuntimeId, type RuntimeLoginSource } from "./runtime-install.js";
 import { WorkspaceRuntimeModels } from "./runtime-models.js";
 import { WorkspaceSecureConnections } from "./secure-connections.js";
@@ -823,9 +824,10 @@ export class LocalWorkspaceHost {
       const pendingInteractions = this.pendingInteractions(context, value, [], false);
       if (!pendingQuestion && !pendingInteractions.length) return [];
       const live = value.task?.workspaceRunBinding ? this.jobs.get(value.task.workspaceRunBinding.runId) : undefined;
+      const resumeAdmission = this.resumeAdmission(context, value, channelId);
       return [{ agentId, displayName: context.resources.agents.get(agentId)?.identity.displayName ?? agentId,
         conversation: { pendingQuestion, pendingInteractions, taskState: value.task?.status ?? null, state: !pendingQuestion ? "running" : live ? "draining" : "awaiting_user",
-          blockReason: value.task?.checkpoint?.blockReason ?? null, resumeAdmission: this.resumeAdmission(context, value, channelId) } }];
+          blockReason: workspaceProviderBlockReason(value.task?.checkpoint?.blockReason, resumeAdmission.reason), resumeAdmission } }];
     });
     return { workspaceId, resourceGeneration: this.snapshotGeneration(workspaceId), ...snapshot, questions,
       approvals: [...this.pending.values()].filter(row => row.clientId === clientId && row.card.workspaceId === workspaceId && row.card.channelId === channelId).map(row => row.card) };
@@ -1084,7 +1086,8 @@ export class LocalWorkspaceHost {
       if (input.model) { await this.selectRuntimeModel(workspaceId, input.runtimeId, input.model.modelId, input.model.expectedRevision, input.model.effort); applied.push("model"); }
     } catch (error) {
       if (!applied.length) throw error;
-      return { applied, failed: { step, message: error instanceof Error ? error.message.slice(0, 300) : "failed", data: publicErrorData(error, [this.root]) },
+      const data = publicErrorData(error, [this.root]);
+      return { applied, failed: { step, message: publicErrorMessage(data), data },
         agent: agents.list().agents.find(row => row.agentId === input.agentId) ?? null };
     }
     return { applied, agent: agents.list().agents.find(row => row.agentId === input.agentId) ?? null };
@@ -1494,6 +1497,7 @@ export class LocalWorkspaceHost {
     const trace = live && clientId === live.clientId ? this.liveTrace(live) : undefined;
     const connections = this.connectionSnapshot(context), selectedAgent = catalog.agents.find(agent => agent.agentId === selected)!;
     const selectedNative = selectedAgent.runtime.id === "codex" ? codexThreadState(context.storage, selected, value.sessionId).read() : null;
+    const resumeAdmission = this.resumeAdmission(context, value);
     return { workspaceId, resourceGeneration: context.storage.run(() => currentWorkspaceResourceBinding()!.generation),
       inheritance: workspaceId === this.inheritanceWorkspaceId ? this.inheritanceState : noLegacyStartup(),
       label: row.label, ...(row.labelSource ? { labelSource: row.labelSource, labelKey: row.labelKey } : {}), agentRevision: catalog.revision, agents: catalog.agents,
@@ -1512,7 +1516,7 @@ export class LocalWorkspaceHost {
         taskId: value.task?.id ?? null, objective: value.task?.objective ?? "", taskState: value.task?.status ?? null,
         runId: value.task?.workspaceRunBinding?.runId ?? null,
         permissionTier: value.task?.workspaceAgentBinding?.permissionTier ?? "controlled",
-        completion: value.task?.checkpoint?.completion ?? null, blockReason: value.task?.checkpoint?.blockReason ?? null,
+        completion: value.task?.checkpoint?.completion ?? null, blockReason: workspaceProviderBlockReason(value.task?.checkpoint?.blockReason, resumeAdmission.reason),
         pendingQuestion: this.pendingUserQuestion(context, value), recoveryQuestion: this.recoveryQuestion(context, value),
         ...(clientId && this.folderAccessClients.has(clientId) && live?.clientId === clientId
           ? { folderAccessRequest: live.folderAccess?.card() ?? null } : {}),
@@ -1528,7 +1532,7 @@ export class LocalWorkspaceHost {
         ...(selectedAgent.runtime.id === "codex"
           ? { nativeSession: codexThreadView(selectedNative!) }
           : resettableNativeRuntime(selectedAgent.runtime.id) ? { nativeSession: new WorkspaceNativeSessions(context.storage, selected, value.sessionId).view(selectedAgent.runtime.id, value.history.length) } : {}),
-        resumeAdmission: this.resumeAdmission(context, value),
+        resumeAdmission,
         history: value.history.map(message => message.role === "assistant" ? { role: message.role, text: message.text, tools: message.toolUses.map(tool => tool.name) }
           : message.role === "tool" ? { role: message.role, results: message.results.map(result => ({ id: result.id, name: result.name, content: result.content, isError: result.isError ?? false })) }
           : { role: message.role, content: message.content }) },
@@ -2596,8 +2600,10 @@ export class LocalWorkspaceHost {
           if (accepted && "execution" in result && result.execution && ["aborted_before_execution", "issued"].includes(result.execution.phase)) {
             const retained = store.read(), neverIssued = result.execution.phase === "aborted_before_execution";
             if (retained.task?.workspaceRunBinding?.runId === accepted.runId && retained.attempt && lease && retained.attempt.attemptId === lease.attemptId) {
-              retained.task = finishTaskExecution(retained.task, { status: "error", error: neverIssued
-                ? "未能开始执行；原记录已保留。" : "原操作结果尚未确认；请查看原记录，不要重复执行。" })!;
+              retained.task = finishTaskExecution(retained.task, { status: "error", error: coreText(
+                neverIssued ? "core.workspace.command_not_started" : "core.workspace.command_unconfirmed",
+                replyCopyLanguage(retained.task.objective),
+              ) })!;
               retained.attempt = { ...retained.attempt, state: neverIssued ? "blocked" : "draining", endedAt: neverIssued ? new Date().toISOString() : null }; store.save(retained.revision, retained);
             }
           }
@@ -2629,6 +2635,7 @@ export class LocalWorkspaceHost {
     return !conversation.history.length && !native.threadId ? home : context.project;
   }
   private async run(job: LocalJob): Promise<void> {
+    const locale = replyCopyLanguage(job.value.task?.objective ?? "");
     try {
       job.outcome = await withWorkspaceAgentMemory(job.context.storage, job.agentId, job.context.project, () => runConfiguredAgent(job.value.history, job.options!,
         new AgentRuntimeRegistry(undefined, job.context.runtimes, job.context.runtimeModels, this.options.jsonCliPolicyFactory)));
@@ -2646,14 +2653,21 @@ export class LocalWorkspaceHost {
       this.noteCredentialFailure(job, error);
       job.error = redactSensitiveText(error instanceof Error ? error.message : "Workspace execution failed").text.replaceAll(this.root, "[Dev state]");
       job.outcome = { status: "error", error: job.error };
-      try { job.value.task = finishTaskExecution(job.value.task!, job.outcome, [], job.signal.aborted)!;
+      let reason = job.error;
+      if (runtimeFailureKind(reason) === undefined && !legacyWorkspaceProviderFailure(reason)) {
+        const data = publicErrorData(error, [this.root]);
+        reason = data.code === "request_failed"
+          ? coreText("core.closeout.this_run_stopped_after_an_error", locale)
+          : publicErrorMessage(data);
+      }
+      try { job.value.task = finishTaskExecution(job.value.task!, { status: "error", error: reason }, [], job.signal.aborted)!;
         job.value.attempt = { ...job.value.attempt!, state: job.signal.aborted ? "cancelled" : "blocked", endedAt: new Date().toISOString() }; this.commit(job); } catch { /* original checkpoint retained; no stale business authority */ }
     } finally {
       let drained = false;
-      try { await job.extensionAttempt?.close(); await closeWorkspaceRunPermit(job.permit!); drained = true; } catch { job.lease.setDraining(true); job.error = "原執行鎖的身份無法確認；已保留，請診斷後再恢復。"; }
+      try { await job.extensionAttempt?.close(); await closeWorkspaceRunPermit(job.permit!); drained = true; } catch { job.lease.setDraining(true); job.error = coreText("core.workspace.execution_lock_unverified", locale); }
       if (drained && job.commandControl) {
         try { job.commandControl.observeDrained(workspaceRunDrainProof(job.permit!)); }
-        catch { job.error = "Execution drained; command observation remains unconfirmed. Query the original receipt; do not replay."; }
+        catch { job.error = coreText("core.workspace.command_unconfirmed", locale); }
       }
       const timingEntry = this.messageTimingEntries.get(job.lease.attemptId);
       if (timingEntry) {

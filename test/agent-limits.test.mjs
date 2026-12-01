@@ -12,6 +12,7 @@ import {
   MAX_AGENT_MAX_ROUNDS,
   MAX_AGENT_RUN_TIMEOUT_MS,
 } from "../dist/agent/limits.js";
+import { withClientLocale, localeDescriptor } from "../dist/i18n/locale.js";
 import { runShell } from "../dist/sandbox.js";
 import { getTool } from "../dist/tools/registry.js";
 import {
@@ -300,6 +301,28 @@ test("an active tool loop hard-stops at maxRounds and alerts exactly once", asyn
   assert.equal(alerts[0].kind, "max_rounds");
   assert.ok(notices.some((message) => /still actively working/.test(message)), "75% round warning is visible");
   assert.equal(notices.filter((message) => /agent paused/.test(message)).length, 1);
+});
+
+test("the round-limit notice and returned stop reason use the client language", async () => {
+  const notices = [];
+  let turns = 0;
+  const provider = {
+    id: "fixture", model: "fixture",
+    async turn() {
+      turns++;
+      return { text: "", toolUses: [{ id: String(turns), name: "copy_probe", input: {} }], stop: "tool_use" };
+    },
+  };
+  const outcome = await withClientLocale(localeDescriptor("zh-Hant"), () => runAgent([{ role: "user", content: "👍" }], base(provider, {
+    maxRounds: 1,
+    ctx: { cwd: process.cwd(), ui: { text() {}, reasoning() {}, tool() {}, diff() {}, notice: message => notices.push(message) } },
+    extraTools: [{ name: "copy_probe", description: "fixture", input_schema: { type: "object", properties: {} },
+      kind: "read", async run() { return "fixture result"; } }],
+  })));
+  assert.equal(turns, 1);
+  assert.equal(outcome.stopReason, "max_rounds");
+  assert.match(outcome.error, /已達到 1 輪上限.*檔案修改.*\/continue/u);
+  assert.ok(notices.includes(outcome.error));
 });
 
 test("a recently checkpointed task crosses the ordinary round boundary automatically", async () => {

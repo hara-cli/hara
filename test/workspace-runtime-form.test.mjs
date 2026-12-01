@@ -211,9 +211,12 @@ test("one Apply: validates before writing, confirms, switches, then saves the en
 
     // Codex lists models only after confirmation, so an unknown model is caught after the first two steps.
     const partial = await request("workspace.agents.applyRuntimeForm", { ...form, confirm: { fingerprint: before.fingerprint, loginSource: "host" },
-      model: { modelId: "not-listed", expectedRevision: 0 } });
+      model: { modelId: "not-listed", expectedRevision: 0 }, clientLocale: { tag: "zh-Hant", fallback: ["zh-Hans", "en"] } });
     assert.deepEqual(partial.applied, ["confirm", "runtime"]);
     assert.equal(partial.failed.step, "model");
+    assert.equal(partial.failed.message, "請選擇有效的模型和思考強度。");
+    assert.equal(partial.failed.data.code, "runtime_model_invalid");
+    assert.equal(partial.failed.data.technicalDetail, "Invalid runtime modelId");
     assert.equal(partial.agent.runtime.id, "codex");
     assert.equal(partial.agent.runtime.available, true);
 

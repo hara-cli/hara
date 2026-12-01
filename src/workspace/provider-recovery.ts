@@ -1,4 +1,4 @@
-import { classifyError } from "../agent/failover.js";
+import { classifyError, providerFailureCopy, type ErrKind } from "../agent/failover.js";
 import { runtimeFailureKind } from "../agent-runtime/failure-envelope.js";
 import { providerErrorMetadata } from "../providers/retry.js";
 import type { Provider, ProviderErrorMetadata } from "../providers/types.js";
@@ -22,14 +22,37 @@ export function workspaceProviderFailure(message: string, metadata?: ProviderErr
     || /(?:model.{0,60}(?:does not support|not supported|not found|unsupported)|not support.{0,30}(?:agent|coding) plan)/i.test(message)) return "connection_model_unavailable";
   return null;
 }
-/** Older conversations retain only the engine's provider-error prefix. Do not classify arbitrary chat/tool prose. */
-export function legacyWorkspaceProviderFailure(reason: string | undefined): WorkspaceProviderFailure | null {
+function legacyProviderError(reason: string | undefined) {
   const match = /^\[[^\]\r\n]{1,40} error\]\s+(.*)$/s.exec(reason ?? "");
-  if (!match) return null;
+  if (!match) return undefined;
   // Older checkpoints append Hara recovery hints; only the provider's part is evidence.
   const message = match[1]!.split(" — ", 1)[0]!;
   const status = /^(\d{3})\b/.exec(message);
-  return workspaceProviderFailure(message, status ? { status: Number(status[1]) } : undefined);
+  return { message, status: status ? Number(status[1]) : undefined };
+}
+
+/** Older conversations retain only the engine's provider-error prefix. Do not classify arbitrary chat/tool prose. */
+export function legacyWorkspaceProviderFailure(reason: string | undefined): WorkspaceProviderFailure | null {
+  const error = legacyProviderError(reason);
+  return error ? workspaceProviderFailure(error.message, { status: error.status }) : null;
+}
+
+const RECOVERY_COPY_KIND = new Map<string, ErrKind | "model_unavailable">([
+  ["connection_model_unavailable", "model_unavailable"],
+  ["connection_auth_required", "auth"],
+  ["connection_quota_exhausted", "quota_exhausted"],
+  ["connection_region_unavailable", "region_unavailable"],
+]);
+
+/** A display projection only. The checkpoint and scoped recovery record remain the admission evidence. */
+export function workspaceProviderBlockReason(reason: string | undefined, admissionReason: string | null): string | null {
+  if (reason === undefined || runtimeFailureKind(reason) !== undefined) return reason ?? null;
+  const error = legacyProviderError(reason);
+  if (!error) return reason;
+  const kind = RECOVERY_COPY_KIND.get(admissionReason ?? "")
+    ?? RECOVERY_COPY_KIND.get(workspaceProviderFailure(error.message, { status: error.status }) ?? "")
+    ?? classifyError(error.message, error.status);
+  return providerFailureCopy(kind);
 }
 export class WorkspaceProviderAdmissionError extends Error {
   constructor(readonly reason: WorkspaceProviderFailure | "connection_recovery_unavailable") {

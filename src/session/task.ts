@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { RunOutcome, RunProgressEvent } from "../agent/loop.js";
 import type { Todo } from "../tools/todo.js";
+import { coreText } from "../i18n/messages.js";
+import { requestedReplyCopyLanguage } from "../i18n/reply-language.js";
 import { redactSensitiveText, requestsCredentialDisclosure } from "../security/secrets.js";
 import { isTaskRuntimeBinding, type TaskRuntimeBinding } from "../agent-runtime/bindings.js";
 import { isWorkspaceAgentTaskBinding, type WorkspaceAgentTaskBinding } from "../workspace/agent-binding.js";
@@ -1221,12 +1223,13 @@ export function finishTaskExecution(
     capabilities: { ...prior.capabilities },
     updatedAt: now,
   };
+  const locale = requestedReplyCopyLanguage(task.objective);
   const progressPause = outcome?.status === "halted"
     && (outcome.stopReason === "no_progress" || outcome.stopReason === "repeat_loop");
   if (outcome?.status === "halted" && outcome.stopReason === "native_context_limit") {
-    checkpoint.blockedStep = checkpoint.currentStep ?? "continue with the current native context";
-    checkpoint.blockReason = "Native context limit reached. Open a new session to continue.";
-    checkpoint.nextStep = "Open a new session explicitly; the original thread and task history are retained.";
+    checkpoint.blockedStep = checkpoint.currentStep ?? coreText("core.task.native_context_step", locale);
+    checkpoint.blockReason = coreText("core.closeout.the_context_limit_was_reached_open_a_new_session", locale);
+    checkpoint.nextStep = coreText("core.task.native_context_next", locale);
   }
   if (status === "completed") {
     delete checkpoint.currentStep;
@@ -1235,42 +1238,42 @@ export function finishTaskExecution(
     delete checkpoint.nextStep;
   } else if (progressPause) {
     checkpoint.currentStep = boundedText(
-      current?.activeForm || current?.text || checkpoint.currentStep || "review the stalled strategy",
+      current?.activeForm || current?.text || checkpoint.currentStep || coreText("core.task.review_strategy", locale),
       MAX_TASK_CHECKPOINT_STEP_CHARS,
     );
     checkpoint.blockedStep = checkpoint.currentStep;
     checkpoint.blockReason = boundedText(
-      outcome.error ?? "Hara paused repeated tool work that was not producing durable progress",
+      outcome.error ?? coreText("core.closeout.recent_work_produced_no_new_verifiable_progress", locale),
       MAX_TASK_CHECKPOINT_STEP_CHARS,
     );
-    checkpoint.nextStep = /[\u3400-\u9fff]/u.test(task.objective)
-      ? "调整为有实质差异的策略，或解决已指出的阻碍后，再继续"
-      : "Resume only after selecting a materially different strategy or resolving the named boundary";
+    checkpoint.nextStep = coreText("core.task.progress_next", locale);
   } else if (current) {
     checkpoint.currentStep = boundedText(current.activeForm || current.text, MAX_TASK_CHECKPOINT_STEP_CHARS);
     checkpoint.nextStep ??= boundedText(current.text, MAX_TASK_CHECKPOINT_STEP_CHARS);
   } else if (outcome?.status === "completed" && awaitingUser) {
     if (completionIsFresh) {
-      checkpoint.blockedStep ??= "complete the accepted task";
-      checkpoint.blockReason ??= completion.dependency?.detail ?? completion.waitingFor ?? "required user input is missing";
+      checkpoint.blockedStep ??= coreText("core.task.complete_accepted", locale);
+      checkpoint.blockReason ??= completion.dependency?.detail ?? completion.waitingFor ?? coreText("core.task.input_missing", locale);
       checkpoint.nextStep ??= completion.waitingFor
-        ? `Continue after the user provides: ${completion.waitingFor}`
-        : "continue after the required user input arrives";
+        ? coreText("core.task.input_next_detail", locale, { input: completion.waitingFor })
+        : coreText("core.task.input_next", locale);
     }
   } else if (outcome?.status === "completed" && task.brief && !acceptedBriefVerified) {
-    checkpoint.currentStep = "verify the accepted completion checks";
-    checkpoint.nextStep = "record a verified completion receipt or the exact input still needed from the user";
+    checkpoint.currentStep = coreText("core.task.verify_checks", locale);
+    checkpoint.nextStep = coreText("core.task.record_verification", locale);
   }
   if (status === "blocked") {
     const checkpointUpdatedThisRun = Date.parse(prior.updatedAt) >= Date.parse(task.startedAt);
     if (!checkpointUpdatedThisRun || !checkpoint.blockedStep) {
-      checkpoint.blockedStep = checkpoint.currentStep ?? "complete the current task step";
+      checkpoint.blockedStep = checkpoint.currentStep ?? coreText("core.task.complete_step", locale);
     }
     if (!checkpointUpdatedThisRun || !checkpoint.blockReason) {
       checkpoint.blockReason = boundedText(
         outcome?.status === "empty"
-          ? "the model returned an empty response after retrying"
-          : outcome?.error ?? "the task stopped before completion",
+          ? coreText("core.closeout.the_model_returned_no_usable_response_so_this_run", locale)
+          : outcome?.error ?? coreText(outcome?.status === "halted"
+            ? "core.closeout.a_safety_or_execution_gate_stopped_this_run"
+            : "core.closeout.this_run_stopped_after_an_error", locale),
         MAX_TASK_CHECKPOINT_STEP_CHARS,
       );
     }

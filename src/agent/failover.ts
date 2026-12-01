@@ -3,6 +3,8 @@
 // overflow once with a tighter bounded snapshot; this module then decides whether a remaining error may
 // advance to another authorized connection.
 
+import { coreText, type CoreMessageKey } from "../i18n/messages.js";
+import type { Locale } from "../i18n/locale.js";
 import { isRuntimeFailureKind, runtimeFailureKind, type RuntimeFailureKind } from "../agent-runtime/failure-envelope.js";
 
 /** Existing content-free observation vocabulary; keep session/runtime-item DTOs unchanged. */
@@ -115,6 +117,23 @@ export function failoverAction(kind: ErrKind, s: FailoverState): "fallback" | "f
   if (kind === "auth" && s.hasFallback && !s.triedFallback) return "fallback";
   if (s.hasFallback && !s.triedFallback && FALLBACKABLE.has(kind)) return "fallback";
   return "fail";
+}
+
+const PROVIDER_FAILURE_COPY: Partial<Record<ErrKind | "model_unavailable", CoreMessageKey>> = {
+  auth: "core.provider.auth",
+  rate_limit: "core.provider.rate_limit",
+  overloaded: "core.provider.overloaded",
+  quota_exhausted: "core.provider.quota_exhausted",
+  region_unavailable: "core.provider.region_unavailable",
+  model_unavailable: "core.provider.model_unavailable",
+  timeout: "core.provider.timeout",
+  context_overflow: "core.provider.context_overflow",
+  circuit_open: "core.provider.circuit_open",
+  runtime_proxy: "core.provider.runtime_proxy",
+};
+
+export function providerFailureCopy(kind: ErrKind | "model_unavailable", locale?: Locale): string {
+  return coreText(PROVIDER_FAILURE_COPY[kind] ?? "core.provider.failed", locale);
 }
 
 /** A short actionable hint appended to the surfaced error message. */
