@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { LocalWorkspaceHost } from "../dist/workspace/local-host.js";
 import { WorkspaceConversationStore } from "../dist/workspace/conversations.js";
+import { WorkspaceRequestJournal } from "../dist/workspace/request-journal.js";
 import { parseChatScheduleTime } from "../dist/workspace/chat-schedule.js";
 import { parseWorkspaceQuestionDecision, requestsRecoveryContinuation, workspaceQuestionDecisionMessage, workspaceToolRecoveryChoices } from "../dist/workspace/question-decisions.js";
 import { hostFixture, tools } from "./helpers/workspace-user-interaction.mjs";
@@ -298,5 +299,56 @@ test("the decision RPC requires the current resource generation, selected view a
   await a.select(agentId);
   a.setAction(null);
   assert.equal((await decide({})).runId, first.runId);
-  assert.equal((await a.settle()).conversation.pendingQuestion, null);
+  const saved = (await a.settle()).conversation;
+  assert.equal(saved.pendingQuestion, null);
+  assert.deepEqual(saved.recoveryRestriction, { runId: first.runId, kind: "assumption" });
+  const release = { ...a.scope, agentId, runId: first.runId,
+    expectedRevision: saved.revision, requestId: randomUUID(), approved: true };
+  await assert.rejects(a.rpc("workspace.session.releaseReadOnly", { ...release, approved: false }), /read-only release/i);
+  await assert.rejects(a.rpc("workspace.session.releaseReadOnly", { ...release, expectedGeneration: randomUUID() }), /generation|binding|refresh|resource/i);
+  await a.select(a.b.agentId);
+  await assert.rejects(a.rpc("workspace.session.releaseReadOnly", release), /current private Workspace view/i);
+  await a.select(agentId);
+  assert.deepEqual(await a.rpc("workspace.session.releaseReadOnly", release),
+    { state: "released", requestId: release.requestId, runId: first.runId, duplicate: false });
+  const after = (await a.read(agentId)).conversation;
+  assert.equal(after.recoveryRestriction, undefined);
+  assert.deepEqual(after.history, saved.history);
+  assert.deepEqual(after.runUsage, saved.runUsage);
+});
+
+test("releasing a stopped task's read-only restriction commits an idempotent receipt without answering or replaying", async t => {
+  const a = hostFixture(t, n => n === 1 ? failures() : done);
+  const { runId, conversation } = await start(a);
+  await decide(a, conversation.pendingQuestion.id, { kind: "tool_problem", action: "stop" });
+  const ws = a.workspace.workspaceId, agentId = a.workspace.selectedAgentId;
+  const before = readConversation(a), host = a.host;
+  const origin = { source: "ui", channel: "rpc", clientId: "client" };
+  const params = { runId, expectedRevision: before.revision, requestId: randomUUID() };
+  const release = input => host.releaseReadOnlyRecovery(ws, agentId, input, origin, () => {});
+  assert.deepEqual(before.recoveryRestriction, { runId, kind: "unknown_outcome" });
+  assert.throws(() => release({ ...params, runId: randomUUID() }), /changed/);
+  assert.throws(() => release({ ...params, expectedRevision: before.revision - 1 }), /changed/);
+  const settle = WorkspaceRequestJournal.prototype.settle;
+  WorkspaceRequestJournal.prototype.settle = () => { throw new Error("synthetic receipt transport loss"); };
+  try { assert.throws(() => release(params), /synthetic receipt transport loss/); }
+  finally { WorkspaceRequestJournal.prototype.settle = settle; }
+  const after = readConversation(a);
+  assert.equal(after.recoveryRestriction, undefined);
+  for (const key of ["history", "attempt", "task", "usage", "runUsage"]) assert.deepEqual(after[key], before[key]);
+  assert.equal(a.turns.length, 1);
+  await host.close();
+  const reopened = new LocalWorkspaceHost(a.root, a.options);
+  try {
+    reopened.select("client", ws, reopened.list().revision);
+    const receipt = reopened.requestReceipt(ws, agentId, params.requestId);
+    assert.equal(receipt.state, "accepted");
+    assert.equal(receipt.reason, "read_only_released");
+    assert.deepEqual(reopened.releaseReadOnlyRecovery(ws, agentId, params, origin, () => {}),
+      { state: "released", requestId: params.requestId, runId, duplicate: true });
+    assert.throws(() => reopened.releaseReadOnlyRecovery(ws, agentId, { ...params, expectedRevision: after.revision }, origin, () => {}), /another request/);
+    assert.throws(() => reopened.releaseReadOnlyRecovery(ws, agentId, { ...params, expectedRevision: after.revision, requestId: randomUUID() }, origin, () => {}), /changed/);
+    assert.equal(reopened.snapshot(ws).conversation.resumeAdmission.allowed, false);
+    assert.equal(a.turns.length, 1);
+  } finally { await reopened.close(); }
 });

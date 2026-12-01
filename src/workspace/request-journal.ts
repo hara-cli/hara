@@ -48,12 +48,12 @@ export class WorkspaceRequestJournal {
     }, () => ({ schemaVersion: 1, revision: 0, resourceBinding: this.state.binding(), agentId, ...(sessionId ? { sessionId } : {}), entries: [] }));
   }
   find(requestId: string): Readonly<RequestEntry> | undefined { return this.state.read().entries.find(entry => entry.requestId === requestId); }
-  receive(input: Pick<RequestEntry, "requestId" | "digest" | "operation">, origin: WorkspaceRequestOrigin): void {
+  receive(input: Pick<RequestEntry, "requestId" | "digest" | "operation"> & { reason?: "read_only_release" }, origin: WorkspaceRequestOrigin): void {
     if (!validOrigin(origin)) throw new Error("invalid Workspace request source");
     const before = this.state.read();
     this.state.update(before.revision, value => {
       if (value.entries.some(row => row.requestId === input.requestId)) throw new Error("Workspace request journal already owns this nonce");
-      value.entries.push({ ...origin, ...input, receivedAt: new Date().toISOString(), settledAt: null, state: "received", taskId: null, runId: null, reason: null });
+      value.entries.push({ ...origin, ...input, receivedAt: new Date().toISOString(), settledAt: null, state: "received", taskId: null, runId: null, reason: input.reason ?? null });
       return value;
     });
   }

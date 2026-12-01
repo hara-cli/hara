@@ -3,6 +3,7 @@ import { redactSensitiveText } from "../security/secrets.js";
 import type { NeutralMsg } from "../providers/types.js";
 
 export const WORKSPACE_QUESTION_DECISIONS_CAPABILITY = "workspace.question-decisions.v1";
+export const WORKSPACE_READ_ONLY_RELEASE_CAPABILITY = "workspace.read-only-release.v1";
 
 /** Match additional phrases only for interactive Workspace requests with retained read-only recovery. */
 export function requestsRecoveryContinuation(text: string, mode: "prefix" | "standalone" = "prefix"): boolean {

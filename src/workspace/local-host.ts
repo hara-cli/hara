@@ -1518,6 +1518,7 @@ export class LocalWorkspaceHost {
           : value.attempt?.state === "completed" && value.task?.status !== "completed" ? "blocked" : value.attempt?.state ?? "idle",
         taskId: value.task?.id ?? null, objective: value.task?.objective ?? "", taskState: value.task?.status ?? null,
         runId: value.task?.workspaceRunBinding?.runId ?? null,
+        ...(value.recoveryRestriction && this.supportsQuestionDecisions(value) ? { recoveryRestriction: value.recoveryRestriction } : {}),
         permissionTier: value.task?.workspaceAgentBinding?.permissionTier ?? "controlled",
         completion: value.task?.checkpoint?.completion ?? null,
         blockReason: workspaceProviderBlockReason(value.task?.checkpoint?.blockReason, resumeAdmission.reason, Boolean(providerRequestRejection)),
@@ -1677,8 +1678,47 @@ export class LocalWorkspaceHost {
     const accepted = value.requests.find(row => row.requestId === requestId), entry = new WorkspaceRequestJournal(context.storage, agentId).find(requestId);
     return { workspaceId, agentId, requestId, resourceGeneration: context.storage.run(() => currentWorkspaceResourceBinding()!.generation),
       state: accepted ? "accepted" : entry?.state === "rejected" ? "rejected" : "unknown",
-      runId: accepted?.runId ?? null, reason: entry?.reason ?? null,
+      runId: accepted?.runId ?? null, reason: accepted && entry?.reason === "read_only_release" ? "read_only_released" : entry?.reason ?? null,
       source: entry?.source ?? "unknown_legacy", sourceAssurance: entry?.channel === "rpc" ? "client_declared" : entry ? "host_recorded" : "unrecorded" };
+  }
+  releaseReadOnlyRecovery(workspaceId: string, agentId: string, input: { runId: string; expectedRevision: number; requestId: string },
+    origin: WorkspaceRequestOrigin, assertTransport: () => void) {
+    const selection = this.clients.get(origin.clientId);
+    if (this.closing || this.updateLease || this.agentCommandProtectionActive(workspaceId) || origin.source !== "ui" || origin.channel !== "rpc"
+      || selection?.workspaceId !== workspaceId || selection.agentId !== agentId || selection.channelId)
+      throw new Error("Read-only release requires the current private Workspace view");
+    assertTransport();
+    const context = this.context(workspaceId), store = new WorkspaceConversationStore(context.storage, agentId);
+    const { runId, expectedRevision, requestId } = input;
+    const digest = createHash("sha256").update(canonical(["release_read_only", runId, expectedRevision])).digest("hex");
+    const journal = new WorkspaceRequestJournal(context.storage, agentId);
+    const lease = WorkspaceSessionLease.acquire(context.storage, store.sessionId);
+    try {
+      const value = store.read();
+      const accepted = value.requests.find(row => row.requestId === requestId);
+      if (accepted) {
+        if (accepted.digest !== digest || accepted.runId !== runId) throw new Error("message id already belongs to another request");
+        return { state: "released" as const, requestId, runId, duplicate: true };
+      }
+      const previous = journal.find(requestId);
+      if (previous) {
+        if (previous.digest !== digest) throw new Error("message id already belongs to another request");
+        throw new Error("Read-only release outcome is unknown; inspect its receipt");
+      }
+      if (!this.supportsQuestionDecisions(value) || value.revision !== expectedRevision || value.recoveryRestriction?.runId !== runId
+        || !value.task || value.attempt?.state === "running" || value.attempt?.state === "draining"
+        || [...this.jobs.values()].some(job => !job.closed && job.workspaceId === workspaceId && job.store.sessionId === store.sessionId))
+        throw new Error("Read-only recovery changed or is still running; refresh before confirming");
+      lease.assertCurrent(); assertTransport();
+      // Reuse the nonce journal and its existing operation vocabulary. The explicit intent survives loss of the reply.
+      journal.receive({ requestId, digest, operation: "continue", reason: "read_only_release" }, origin);
+      delete value.recoveryRestriction;
+      value.requests.push({ requestId, digest, runId, taskId: value.task.id });
+      store.save(value.revision, value);
+      journal.settle(requestId, "accepted", { runId, taskId: value.task.id, reason: "read_only_released" });
+      this.changed(workspaceId, agentId);
+      return { state: "released" as const, requestId, runId, duplicate: false };
+    } finally { lease.release(); }
   }
   answerApproval(clientId: string, workspaceId: string, id: string, approved: boolean, editedDraft?: unknown): void {
     const pending = this.pending.get(id), selection = this.clients.get(clientId);
