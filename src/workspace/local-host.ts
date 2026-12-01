@@ -77,6 +77,7 @@ import { WorkspaceUserInteraction, workspacePermissionInteraction, workspaceQues
 import { requestsRecoveryContinuation, workspaceQuestionChecks, workspaceToolRecoveryChoices, type WorkspaceQuestionDecision } from "./question-decisions.js";
 import { boundWorkspaceText } from "./model-context.js";
 import { createWorkspaceProvider } from "./provider.js";
+import { probeWorkspaceConnection, WORKSPACE_CONNECTION_PROBE_TIMEOUT_MS, workspaceConnectionProbeTimeout } from "./connection-probe.js";
 import { legacyWorkspaceProviderFailure, workspaceProviderBlockReason, workspaceProviderLegacyHttp400, workspaceProviderSubscriptionOrBillingRejection,
   WorkspaceProviderAdmissionError, WorkspaceProviderRecovery } from "./provider-recovery.js";
 import { WorkspaceProviderOutcomeStore, type WorkspaceProviderOutcome } from "./provider-outcome.js";
@@ -217,6 +218,7 @@ export class LocalWorkspaceHost {
   private readonly jobs = new Map<string, LocalJob>();
   private readonly lifecycleChanges = new Set<string>();
   private readonly messageTimingEntries = new Map<string, MessageTimingEntry>();
+  private readonly connectionProbes = new Set<string>();
   private readonly pending = new Map<string, PendingApproval>();
   private readonly extensionProposals = new Map<string, { clientId: string; workspaceId: string; generation: string; epoch: number; revision: number; expiresAt: number; change: ExtensionChange; catalogLock: string }>();
   private readonly extensionClients = new Set<string>();
@@ -1228,6 +1230,43 @@ export class LocalWorkspaceHost {
     const value = await store.retryMigration(expected, this.credentialCall(workspaceId, context, request, true));
     this.changed(workspaceId);
     return value;
+  }
+  async probeConnection(workspaceId: string, input: { connectionId: string; expectedRevision: number; expectedConnectionRevision: number;
+    expectedCredentialGeneration: string; approved: true }, request: CredentialRequest & { clientId: string }) {
+    request.assertCurrent();
+    const selection = this.clients.get(request.clientId);
+    if (input.approved !== true || this.options.mode !== "workspace" || selection?.workspaceId !== workspaceId || selection.channelId)
+      throw new Error("Connection probe requires explicit approval in the selected Workspace settings");
+    const context = this.context(workspaceId), store = context.connections;
+    if (!(store instanceof WorkspaceSecureConnections) || this.agentCommandProtectionActive(workspaceId))
+      throw new Error("Connection probe requires the saved Workspace connection");
+    const call = this.credentialCall(workspaceId, context, request);
+    const assertView = () => {
+      assertCredentialCall(call);
+      const latest = store.list(), row = latest.connections.find(item => item.id === input.connectionId && item.status === "active");
+      if (this.clients.get(request.clientId) !== selection || latest.readOnly || latest.revision !== input.expectedRevision
+        || !row || row.revision !== input.expectedConnectionRevision || row.credentialGeneration !== input.expectedCredentialGeneration)
+        throw new Error("Workspace connection view changed; refresh before testing");
+    };
+    assertView();
+    const key = `${workspaceId}:${input.connectionId}`;
+    if (this.connectionProbes.has(key)) throw new Error("Workspace connection test is already running");
+    this.connectionProbes.add(key);
+    try {
+      const signal = AbortSignal.timeout(WORKSPACE_CONNECTION_PROBE_TIMEOUT_MS), binding = store.capture(input.connectionId);
+      let outcome;
+      try {
+        const connection = await store.resolve(binding, { signal, assertCurrent: assertView });
+        assertView();
+        outcome = await probeWorkspaceConnection(connection, binding, signal, assertView);
+      } catch (error) {
+        if (!signal.aborted) throw error;
+        outcome = workspaceConnectionProbeTimeout;
+      }
+      assertView();
+      return { connectionId: binding.connectionId, revision: input.expectedRevision, connectionRevision: binding.connectionRevision,
+        credentialGeneration: binding.credentialGeneration, checkedAt: new Date().toISOString(), outcome };
+    } finally { this.connectionProbes.delete(key); }
   }
   async listConnectionModels(workspaceId: string, agentId: string, connectionId: string, request?: { assertCurrent(): void }) {
     const context = this.context(workspaceId);
@@ -2502,7 +2541,7 @@ export class LocalWorkspaceHost {
       if (context.connections instanceof WorkspaceSecureConnections) checkAdmission();
       const providerConnection = connectionForObjective(connection, binding.connection, task.objective);
       const selectedProvider = this.realKey ? this.realKey.createProvider(connection, providerConnection)
-        : (this.options.providerFactory ?? (this.options.mode === "workspace" ? createWorkspaceProvider : createWorkspaceSyntheticProvider))(connection, providerConnection,
+        : (this.options.providerFactory ?? (this.options.mode === "workspace" ? (saved, frozen) => createWorkspaceProvider(saved, frozen) : createWorkspaceSyntheticProvider))(connection, providerConnection,
           { agent, objective: task.objective, colleagues: () => { const all = context.resources.agents.list().agents;
             return commandFacts?.routingChannelId ? all.filter(row => this.localChannels(workspaceId).routingAudience(commandFacts.routingChannelId!).memberIds.includes(row.agentId)) : all; } });
       const provider = new WorkspaceProviderRecovery(context.storage, agentId, channel?.id).observe(selectedProvider, binding.runId);

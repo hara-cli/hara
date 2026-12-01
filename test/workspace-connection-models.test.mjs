@@ -10,11 +10,20 @@ import { connectionModelEfforts } from "../dist/workspace/connection-models.js";
 import { LocalWorkspaceHost } from "../dist/workspace/local-host.js";
 import { MemoryCredentialVault } from "../dist/workspace/credential-vault.js";
 import { startLocalWorkspaceServe } from "../dist/serve/local-workspace.js";
+import { probeWorkspaceConnection } from "../dist/workspace/connection-probe.js";
 import { WebSocket } from "ws";
 
 const temporary = [];
 after(() => temporary.forEach(path => fs.rmSync(path, { recursive: true, force: true })));
 function dir() { const path = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "hara-connection-models-"))); temporary.push(path); return path; }
+function probeInput(view, row = view.connections.connections[0]) {
+  return { workspaceId: view.workspaceId, expectedGeneration: view.resourceGeneration, connectionId: row.id,
+    expectedRevision: view.connections.revision, expectedConnectionRevision: row.revision, expectedCredentialGeneration: row.credentialGeneration, approved: true };
+}
+function writeProbeText(response) {
+  response.writeHead(200, { "content-type": "text/event-stream" });
+  response.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "OK" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+}
 
 test("reasoning choices follow known provider wire semantics and hide unknown models", () => {
   assert.deepEqual(connectionModelEfforts({ provider: "anthropic", baseURL: "https://api.anthropic.com" }, "claude-sonnet-4-5"),
@@ -95,8 +104,23 @@ test("Workspace authority lists one connection for main and colleague without re
 
 test("connection model RPC advertises capability, keeps key in Core, and selects without another vault write", async () => {
   const key = "rpc-secret-never-return", root = dir(), hostHome = dir();
-  const server = http.createServer((request, response) => {
+  const calls = [];
+  const server = http.createServer(async (request, response) => {
     assert.equal(request.headers.authorization, `Bearer ${key}`);
+    calls.push(request.url);
+    if (request.url === "/v1/chat/completions") {
+      let bytes = "";
+      for await (const chunk of request) bytes += chunk;
+      const body = JSON.parse(bytes);
+      assert.equal(body.model, "gpt-5.6-sol");
+      assert.equal(body.max_tokens, 64);
+      assert.equal(body.tools, undefined);
+      assert.equal(body.reasoning_effort, undefined);
+      assert.deepEqual(body.messages, [{ role: "system", content: "This is a connection check. Reply with OK." }, { role: "user", content: "OK?" }]);
+      writeProbeText(response);
+      return;
+    }
+    assert.equal(request.url, "/v1/models");
     response.writeHead(200, { "Content-Type": "application/json" });
     response.end(JSON.stringify({ data: [{ id: "gpt-5.6-sol" }] }));
   });
@@ -116,12 +140,14 @@ test("connection model RPC advertises capability, keeps key in Core, and selects
   try {
     const init = await request("initialize", { token: handle.token });
     assert(init.capabilities.includes("workspace.connection-models.v1"));
+    assert(init.capabilities.includes("workspace.connection-probe.v1"));
     const created = await request("workspace.create", { label: "Fixture", expectedRevision: init.workspace.revision });
     const scope = { workspaceId: created.workspaceId, expectedGeneration: created.resourceGeneration };
     const catalog = await request("workspace.list");
     await request("workspace.select", { workspaceId: scope.workspaceId, expectedRevision: catalog.revision });
     await request("workspace.connection.add", { ...scope, expectedRevision: 0,
       input: { label: "Fixture", provider: "openai", baseURL: `http://127.0.0.1:${server.address().port}/v1`, apiKey: key, defaultModel: "gpt-5.6-sol" } });
+    assert.deepEqual(calls, [], "saving never triggers a provider test");
     const view = await request("workspace.snapshot", { workspaceId: scope.workspaceId, agentId: null });
     const connectionId = view.connections.connections[0].id, agentId = view.agents.find(row => row.kind === "main").agentId;
     const listed = await request("workspace.connection.listModels", { ...scope, agentId, connectionId });
@@ -134,5 +160,111 @@ test("connection model RPC advertises capability, keeps key in Core, and selects
     assert.equal(after.connections.connections[0].defaultReasoning, "high");
     assert(!JSON.stringify(after).includes(key));
     await assert.rejects(request("workspace.connection.listModels", { ...scope, agentId, connectionId: "mc_00000000-0000-4000-8000-000000000000" }), /Connection unavailable/);
+    const input = probeInput(after);
+    await assert.rejects(request("workspace.connection.probe", { ...input, approved: false }));
+    await assert.rejects(request("workspace.connection.probe", probeInput(view)));
+    await assert.rejects(request("workspace.connection.probe", { ...input, apiKey: "draft-must-not-be-sent" }));
+    assert.deepEqual(calls, ["/v1/models"]);
+    const { checkedAt, ...checked } = await request("workspace.connection.probe", input);
+    assert.equal(new Date(checkedAt).toISOString(), checkedAt);
+    assert.deepEqual(checked, { connectionId, revision: input.expectedRevision, connectionRevision: input.expectedConnectionRevision,
+      credentialGeneration: input.expectedCredentialGeneration, outcome: { kind: "available" } });
+    assert.deepEqual(calls, ["/v1/models", "/v1/chat/completions"]);
+    assert.equal(writes, 1);
+    const final = await request("workspace.snapshot", { workspaceId: scope.workspaceId, agentId });
+    assert.deepEqual(final.connections, after.connections);
+    assert.deepEqual(final.conversation, after.conversation);
   } finally { socket.close(); await handle.close(); server.close(); await once(server, "close"); }
+});
+
+test("connection probes keep the configured route, classify known failures, reject overlap and discard stale replies", async () => {
+  const root = dir(), vault = new MemoryCredentialVault(), calls = [];
+  const privateValue = "synthetic-private-request-id";
+  let status = 400, detail = "Your subscription has expired", release, whileInFlight;
+  const server = http.createServer(async (request, response) => {
+    let bytes = "";
+    for await (const chunk of request) bytes += chunk;
+    calls.push({ url: request.url, authorization: request.headers.authorization, anthropicKey: request.headers["x-api-key"], body: JSON.parse(bytes) });
+    if (whileInFlight) await whileInFlight();
+    if (status === 0) return request.socket.destroy();
+    if (status === 200) return writeProbeText(response);
+    if (status === 307) {
+      response.writeHead(307, { location: "/redirect-target" });
+      return response.end();
+    }
+    response.writeHead(status, { "content-type": "application/json", "retry-after": "4" });
+    response.end(JSON.stringify({ error: { message: `${detail}. RequestId: ${privateValue} https://invalid.example`, code: status === 404 ? "MODEL_NOT_FOUND" : "FIXTURE_ERROR" } }));
+  });
+  server.listen(0, "127.0.0.1"); await once(server, "listening");
+  const baseURL = `http://127.0.0.1:${server.address().port}/api/plan/v3`;
+  const host = new LocalWorkspaceHost(root, { mode: "workspace", hostHome: root, legacySourceHome: root, credentialVault: vault });
+  try {
+    const workspace = host.createWorkspace("Fixture", host.list().revision), workspaceId = workspace.workspaceId;
+    const view = () => host.snapshot(workspaceId);
+    const request = { clientId: "settings", assertCurrent() {} };
+    const save = { label: "Fixture", provider: "openai", baseURL, apiKey: "fixture-saved-key", defaultModel: "auto" };
+    await host.configureConnection(workspaceId, save, 0);
+    const probe = input => host.probeConnection(workspaceId, input ?? probeInput(view()), request);
+    await assert.rejects(probe(), /selected Workspace settings/);
+    host.select("settings", workspaceId, host.list().revision, true);
+    assert.equal(calls.length, 0);
+    for (const [code, message, kind, httpStatus] of [[400, "Your subscription has expired", "subscription", 400],
+      [400, "Insufficient account balance", "billing", 400], [400, "Model auto is not supported", "model_unavailable", 400],
+      [400, "Rejected without a supported reason", "invalid_request", 400], [429, "Request rate limited", "rate_limited", 429],
+      [404, "Model unavailable", "model_unavailable", 404], [307, "Redirect", "unknown", null], [0, "Socket closed", "network", null]]) {
+      status = code;
+      detail = message;
+      const count = calls.length, result = await probe();
+      assert.deepEqual(result.outcome, { kind, httpStatus, retryable: kind === "rate_limited" || kind === "network", ...(code === 429 ? { retryAfterMs: 4000 } : {}) });
+      assert.doesNotMatch(JSON.stringify(result), /synthetic-private-request-id|invalid\.example|fixture-saved-key|http:\/\//);
+      assert.equal(calls.length, count + 1);
+      assert.equal(calls.at(-1).url, "/api/plan/v3/chat/completions");
+      assert.equal(calls.at(-1).body.model, "auto");
+    }
+    let arrived;
+    const got = new Promise(resolve => { arrived = resolve; });
+    const gate = new Promise(resolve => { release = resolve; });
+    whileInFlight = async () => { arrived(); await gate; };
+    status = 200;
+    const oldInput = probeInput(view());
+    const stale = assert.rejects(probe(oldInput), /view changed/);
+    await got;
+    await assert.rejects(probe(oldInput), /already running/);
+    await host.editConnection(workspaceId, oldInput.connectionId, { ...save, provider: "anthropic", apiKey: "rotated-fixture-key" }, oldInput.expectedRevision);
+    release(); await stale;
+    await assert.rejects(probe(oldInput), /view changed/);
+    whileInFlight = undefined;
+    status = 401; detail = "Authentication refused";
+    assert.deepEqual((await probe()).outcome, { kind: "auth", httpStatus: 401, retryable: false });
+    assert.equal(calls.at(-1).url, "/api/plan/v3/v1/messages");
+    assert.equal(calls.at(-1).anthropicKey, "rotated-fixture-key");
+    assert.equal(calls.at(-1).body.max_tokens, 64);
+    assert.equal(calls.at(-1).body.thinking, undefined);
+    assert.deepEqual(calls.at(-1).body.tools, []);
+    assert(calls.every(row => row.url !== "/redirect-target"));
+  } finally { release?.(); await host.close(); server.closeAllConnections(); server.close(); await once(server, "close"); }
+});
+
+test("a probe respects its deadline before dispatch and while awaiting its only response", async () => {
+  const connection = { id: "fixture", credentialGeneration: "fixture", revision: 1, provider: "openai",
+    baseURL: "http://127.0.0.1:1/v1", defaultModel: "fixture", apiKey: "fixture-only", status: "active" };
+  const binding = { connectionId: connection.id, connectionRevision: 1, credentialGeneration: connection.credentialGeneration, model: "fixture", reasoning: null };
+  const timeout = { kind: "timeout", httpStatus: null, retryable: true };
+  let fences = 0;
+  assert.deepEqual(await probeWorkspaceConnection(connection, binding, AbortSignal.abort(), () => {
+    fences++;
+  }), timeout);
+  assert.equal(fences, 0);
+  const controller = new AbortController();
+  let calls = 0;
+  const server = http.createServer(request => {
+    request.resume(); calls++; controller.abort();
+  });
+  server.listen(0, "127.0.0.1"); await once(server, "listening");
+  try {
+    const guarded = { ...connection, baseURL: `http://127.0.0.1:${server.address().port}/v1` };
+    assert.deepEqual(await probeWorkspaceConnection(guarded, binding, controller.signal, () => { fences++; }), timeout);
+    assert.equal(calls, 1);
+    assert.equal(fences, 1);
+  } finally { server.closeAllConnections(); server.close(); await once(server, "close"); }
 });

@@ -153,7 +153,8 @@ export function buildThinkingParam(model: string, effort?: Effort):
   return { type: "enabled", budget_tokens: 24000 };
 }
 
-export function createAnthropicProvider(opts: { apiKey: string; model: string; baseURL?: string; reasoningEffort?: Effort; fetch?: typeof fetch; supportsImages?: boolean; workspaceScoped?: boolean }): Provider {
+export function createAnthropicProvider(opts: { apiKey: string; model: string; baseURL?: string; reasoningEffort?: Effort; fetch?: typeof fetch; supportsImages?: boolean; workspaceScoped?: boolean; maxOutputTokens?: number }): Provider {
+  if (opts.maxOutputTokens !== undefined && (!Number.isSafeInteger(opts.maxOutputTokens) || opts.maxOutputTokens < 1 || opts.maxOutputTokens > 32_000)) throw new Error("Invalid Anthropic output limit");
   const client = new Anthropic({
     apiKey: opts.apiKey,
     maxRetries: 0,
@@ -173,7 +174,7 @@ export function createAnthropicProvider(opts: { apiKey: string; model: string; b
       const stream = client.messages.stream(
         {
           model: opts.model,
-          max_tokens: 32000,
+          max_tokens: opts.maxOutputTokens ?? 32_000,
           ...(thinking ? { thinking } : {}),
           system: cachedSystem,
           tools: tools as Anthropic.Tool[],
