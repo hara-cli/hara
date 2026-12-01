@@ -98,6 +98,15 @@ test("two actual tool failures require a user; a mixed context batch never admit
   a.open().observe("workspace_read", undefined, true); assert.equal(a.interaction.question().reason, "tool_problem");
 });
 
+test("project memory lookup cannot share a batch with a write or a folder consent request", t => {
+  const a = gate(t);
+  a.interaction.prepared();
+  a.interaction.beginBatch(["workspace_project_memory", "workspace_write", "workspace_folder_request"]);
+  assert.doesNotThrow(() => a.interaction.admit("workspace_project_memory"));
+  assert.throws(() => a.interaction.admit("workspace_write"), /separate lookup batch/);
+  assert.throws(() => a.interaction.admit("workspace_folder_request"), /separate lookup batch/);
+});
+
 test("owner-composed personal and scoped memory have a real bounded lexical index, without paths or instructions", t => {
   const { root, storage } = storageFixture(t), home = join(root, "personal");
   fs.mkdirSync(join(home, ".hara", "memory"), { recursive: true, mode: 0o700 });

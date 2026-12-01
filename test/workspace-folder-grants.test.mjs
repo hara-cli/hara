@@ -111,8 +111,7 @@ test("project memory probes only fixed admitted entry points and never crosses i
   assert.throws(() => store.projectMemory("other", project.id, () => {}), { code: "HARA_FOLDER_AUTHORIZATION_REQUIRED" });
   assert.equal(store.read("reader", project.id, ".learnings/LEARNINGS.md", () => {}).text, "Synthetic note");
   assert.throws(() => store.read("reader", project.id, ".learnings/unlisted.md", () => {}), /unavailable/);
-  const external = store.claudeProjectMemoryPath(folder);
-  assert.equal(metadata.claudeProjectMemoryPossible, true);
+  const external = join(home, ".claude", "projects", folder.replaceAll("/", "-"), "memory");
   mkdirSync(external, { recursive: true, mode: 0o700 });
   writeFileSync(join(external, "MEMORY.md"), "Claude project fixture");
   writeFileSync(join(external, "conversation.jsonl"), "Must stay outside the allowed content");
@@ -133,6 +132,36 @@ test("project memory probes only fixed admitted entry points and never crosses i
   assert.throws(() => store.prepare(excluded), /unavailable/);
   const selected = store.register("reader", codex, 4).grants.at(-1);
   assert.deepEqual(store.projectMemory("reader", selected.id, () => {}).entries, []);
+  writeFileSync(join(codex, "MEMORY.md"), "Codex project fixture");
+  assert.equal(store.read("reader", selected.id, "MEMORY.md", () => {}).text, "Codex project fixture");
+  for (const name of ["rollout_summaries", "RAW_notes", "Archived-Sessions", "project_Summaries"]) {
+    const candidate = dir(join(codex, "..", name));
+    assert.throws(() => store.register("reader", candidate, 5), /unavailable/);
+    const file = name + ".md";
+    writeFileSync(join(codex, file), "Synthetic engine session");
+    let fenced = false;
+    assert.throws(() => store.read("reader", selected.id, file, () => { fenced = true; }), /unavailable/);
+    assert.equal(fenced, false);
+  }
+});
+
+test("engine aliases cannot convert an ordinary or retained grant into engine access", mac, t => {
+  const { root, folder, home, peer } = fixture(t);
+  const scope = new LocalWorkspaceCatalog(root).create("Engine alias", 1).scope;
+  const store = openStore(root, scope, home);
+  const [before] = store.register("reader", folder, 1).grants;
+  const alias = join(home, ".claude");
+  symlinkSync(folder, alias, "dir");
+  assert.equal(store.list("reader").grants[0].status, "unavailable");
+  let fenced = false;
+  assert.throws(() => store.read("reader", before.id, "notes/readme.txt", () => { fenced = true; }), /unavailable/);
+  assert.equal(fenced, false);
+  for (const path of [alias, join(alias, "notes"), folder, join(folder, "notes")]) {
+    assert.throws(() => store.prepare(path), /unavailable/);
+  }
+  assert.equal(store.prepare(peer).path, peer);
+  store.remove("reader", before.id, 2);
+  assert.deepEqual(store.list("reader").grants, []);
 });
 
 test("granted reads refuse known credential names before opening and credential values before making a receipt", async () => {

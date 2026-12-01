@@ -64,13 +64,34 @@ function safeComponents(parts: string[]): boolean {
     && !/[:\\]/.test(part) && !/^(?:node_modules|library|keychains?|credentials?|secrets?|id_rsa|id_ed25519)(?:\.|$)/i.test(part));
 }
 
-function engineMemoryRoot(home: string, path: string): boolean {
+const CODEX_SESSION_DATA = /rollout|raw|session|summar/iu;
+function engineMemoryRoot(home: string, path: string): "claude" | "codex" | undefined {
   const parts = relative(home, path).split(sep);
   // Admit only a selected project note folder, never an engine root, index or conversation directory.
-  return parts[0] === ".claude" && parts[1] === "projects" && parts.length === 4
-    && /^-[a-z0-9_-]+$/iu.test(parts[2]!) && parts[3] === "memory"
-    || parts[0] === ".codex" && parts[1] === "memories" && parts.length === 3 && safeComponents(parts.slice(2))
-    && !/^(?:sessions?|history|logs?|config|settings|auth|accounts?|keys?)(?:[._-]|$)/iu.test(parts[2]!);
+  if (parts[0] === ".claude" && parts[1] === "projects" && parts.length === 4
+    && /^-[a-z0-9_-]+$/iu.test(parts[2]!) && parts[3] === "memory") return "claude";
+  if (parts[0] === ".codex" && parts[1] === "memories" && parts.length === 3 && safeComponents(parts.slice(2))
+    && !CODEX_SESSION_DATA.test(parts[2]!)
+    && !/^(?:history|logs?|config|settings|auth|accounts?|keys?)(?:[._-]|$)/iu.test(parts[2]!)) return "codex";
+}
+
+function namesEngineDirectory(home: string, path: string): boolean {
+  const head = relative(home, path).split(sep)[0]?.toLowerCase();
+  return head === ".claude" || head === ".codex";
+}
+
+function insideEngineAlias(home: string, path: string): boolean {
+  // Look only at the fixed engine namespaces. A physical target of a namespace alias
+  // must not be admitted as an ordinary project directory through either spelling.
+  for (const name of [".claude", ".claude/projects", ".codex", ".codex/memories"]) {
+    const root = join(home, name);
+    try {
+      if (lstatSync(root).isSymbolicLink() && contains(realpathSync.native(root), path)) return true;
+    } catch (error) {
+      if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    }
+  }
+  return false;
 }
 
 export class WorkspaceFolderChangedError extends Error {
@@ -95,9 +116,10 @@ export class WorkspaceFolderGrants {
     const path = realpathSync.native(candidate);
     const external = /^\/Volumes\/([^/]+)\/(.+)$/u.exec(path);
     const selected = external ? external[2]!.split(sep) : relative(home, path).split(sep);
-    const memoryOnly = !external && engineMemoryRoot(home, path);
-    if ((!external && !contains(home, path)) || (!safeComponents(selected) && !memoryOnly)
-      || (memoryOnly && candidate !== path)
+    const memoryEngine = external ? undefined : engineMemoryRoot(home, path);
+    if ((!external && !contains(home, path)) || (!safeComponents(selected) && !memoryEngine)
+      || (candidate !== path && (memoryEngine || namesEngineDirectory(home, candidate) || namesEngineDirectory(this.accountHome, candidate)))
+      || insideEngineAlias(home, path)
       || (external && (!safeComponents([external[1]!]) || /^(?:Users|System|private|Applications)$/i.test(selected[0]!)))
       || contains(this.hostRoot, path) || contains(path, this.hostRoot) || lexicalSensitiveFileReason(path)) throw folderUnavailable();
     accessSync(path, constants.R_OK | constants.X_OK);
@@ -108,7 +130,7 @@ export class WorkspaceFolderGrants {
     const after = lstatSync(path, { bigint: true });
     if (!volumeId || (external && !hostVolumeId) || !after.isDirectory() || after.isSymbolicLink() || before.dev !== after.dev
       || before.ino !== after.ino || realpathSync.native(path) !== path) throw folderUnavailable();
-    return { path, volumeId, ...(hostVolumeId ? { hostVolumeId } : {}), inode: serializePersistentFileId(after.ino), dev: after.dev, memoryOnly };
+    return { path, volumeId, ...(hostVolumeId ? { hostVolumeId } : {}), inode: serializePersistentFileId(after.ino), dev: after.dev, memoryEngine };
   }
 
   private assertRoot(grant: WorkspaceFolderIdentity) {
@@ -134,10 +156,11 @@ export class WorkspaceFolderGrants {
     catch { return []; }
   }
 
-  prepare(path: string): WorkspaceFolderIdentity {
+  prepare(path: string, { allowEngineMemory = true } = {}): WorkspaceFolderIdentity {
     if (!text(path, MAX_PATH) || !isAbsolute(path) || lexicalSensitiveFileReason(path)) throw folderUnavailable();
     try {
-      const { dev: _currentDevice, memoryOnly: _memoryOnly, ...identity } = this.rootIdentity(path);
+      const { dev: _currentDevice, memoryEngine, ...identity } = this.rootIdentity(path);
+      if (memoryEngine && !allowEngineMemory) throw folderUnavailable();
       return Object.freeze(identity);
     } catch { throw folderUnavailable(); }
   }
@@ -178,12 +201,6 @@ export class WorkspaceFolderGrants {
     });
   }
 
-  claudeProjectMemoryPath(path: string): string | undefined {
-    // Derive a possible folder for a simple project path. Do not probe account indexes or files.
-    if (!/^\/[a-z0-9/_-]+$/iu.test(path) || path.length > 220 || engineMemoryRoot(this.accountHome, path)) return undefined;
-    return join(this.accountHome, ".claude", "projects", path.replace(/\//g, "-"), "memory");
-  }
-
   projectMemory(agentId: string, grantId: string, assertFile: (path: string) => void) {
     return this.state.withReadLock(() => {
       const grant = this.state.read().grants.find(row => row.id === grantId && row.agentId === agentId);
@@ -196,7 +213,7 @@ export class WorkspaceFolderGrants {
     try {
       const root = this.assertRoot(grant);
       const entries = PROJECT_MEMORY_ENTRIES.flatMap(path => {
-        if (root.memoryOnly && path.includes("/")) return [];
+        if (root.memoryEngine && path.includes("/")) return [];
         try {
           const target = join(root.path, path);
           if (lexicalSensitiveFileReason(target)) return [];
@@ -211,7 +228,7 @@ export class WorkspaceFolderGrants {
         } catch { return []; }
       });
       this.assertRoot(grant);
-      return { entries, memoryOnly: root.memoryOnly, claudeProjectMemoryPossible: this.claudeProjectMemoryPath(root.path) !== undefined };
+      return { entries, memoryOnly: Boolean(root.memoryEngine) };
     } catch { throw folderUnavailable(); }
   }
 
@@ -233,7 +250,8 @@ export class WorkspaceFolderGrants {
     if (isAbsolute(relativePath) || !safeComponents(parts.slice(learningIndex ? 1 : 0))) throw folderUnavailable();
     try {
       const root = this.assertRoot(grant), target = join(root.path, relativePath);
-      if (root.memoryOnly && (parts.length !== 1 || !/^(?:README|[^.][^/]*\.md)$/iu.test(relativePath))) throw folderUnavailable();
+      if (root.memoryEngine && (parts.length !== 1 || !/^(?:README|[^.][^/]*\.md)$/iu.test(relativePath))) throw folderUnavailable();
+      if (root.memoryEngine === "codex" && CODEX_SESSION_DATA.test(relativePath)) throw folderUnavailable();
       if (lexicalSensitiveFileReason(target)) throw folderUnavailable();
       assertFile(target);
       const before = this.inspectFile(root, parts);

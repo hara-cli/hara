@@ -84,7 +84,7 @@ export const MAX_ASYNC_QUESTIONS = 3;
 // Batch admission treats roster enumeration as context work. Successful agent_list results do not
 // count as missing references: enumeration has no query-specific resolved/missing evidence.
 // Failed listings still enter observe()'s ordinary consecutive tool-failure counter.
-const LOOKUPS = new Set(["workspace_context_lookup", "workspace_memory_search", "agent_list"]);
+const LOOKUPS = new Set(["workspace_context_lookup", "workspace_memory_search", "workspace_project_memory", "agent_list"]);
 const REASONS = ["lookup_missing", "lookup_ambiguous", "tool_problem", "budget_warning", "runaway_guard", "explicit"];
 function safe(value: string, cap: number): string {
   const result = redactSensitiveText(value).text.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim().slice(0, cap);

@@ -69,27 +69,27 @@ export class WorkspaceFolderAccess {
   dismiss() { this.finish({ state: "closed" }); }
   close() { this.grants.clear(); this.dismiss(); }
 
-  private prepare(path: string): WorkspaceFolderIdentity {
+  private prepare(path: string, allowEngineMemory = true): WorkspaceFolderIdentity {
     const assertDisplayable = (candidate: string) => {
       if (containsFolderCredentialValue(candidate, this.input.apiKey)) throw new Error("Workspace folder selection may expose credentials");
     };
     assertDisplayable(path);
-    const identity = this.input.store.prepare(path);
+    const identity = this.input.store.prepare(path, { allowEngineMemory });
     assertDisplayable(identity.path);
     return identity;
   }
 
   ask(path: string): Promise<Result> {
     let folder: WorkspaceFolderIdentity;
-    try {
-      this.input.assertController();
-      if (this.pending || this.requestCount >= 8) return Promise.resolve({ state: "unavailable" });
-      folder = this.prepare(path);
-    } catch { return Promise.resolve({ state: "unavailable" }); }
-    if (this.declined.has(folder.path)) return Promise.resolve({ state: "declined" });
     const user = this.input.userMessage;
     const source: Source = user && workspaceFolderPathMentioned(user.text) === path
       ? { kind: "user_message", messageId: user.id } : { kind: "unverified_context" };
+    try {
+      this.input.assertController();
+      if (this.pending || this.requestCount >= 8) return Promise.resolve({ state: "unavailable" });
+      folder = this.prepare(path, source.kind === "user_message");
+    } catch { return Promise.resolve({ state: "unavailable" }); }
+    if (this.declined.has(folder.path)) return Promise.resolve({ state: "declined" });
     return new Promise(resolve => {
       this.requestCount++;
       this.pending = { card: this.offer(folder, source), identity: folder, resolve };

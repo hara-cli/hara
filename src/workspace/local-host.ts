@@ -1916,21 +1916,19 @@ export class LocalWorkspaceHost {
         const result = grant ? store.projectMemoryConfirmed(grant, fence) : store.projectMemory(agent.agentId, input.grantId, fence);
         assertCurrent();
         const engineMemory = !result.memoryOnly && access
-          ? { ...(result.claudeProjectMemoryPossible ? { claude: "possible_separate_folder" } : {}), codex: "owner_selected_project_memory_only" } : undefined;
+          ? { claude: "owner_selected_project_memory_only", codex: "owner_selected_project_memory_only" } : undefined;
         return JSON.stringify({ entries: result.entries, untrustedContextOnly: true, ...(engineMemory ? { engineMemory } : {}) });
       },
     });
     if (access) tools.push({ name: "workspace_folder_request", kind: "read",
-      description: "Ask the user before reading a specifically needed external folder. Pass path, or use projectMemory='claude' with the authorized project's grantId if workspace_project_memory suggests a separate folder. For Codex, ask the user to choose its project-specific memory folder; never request engine roots, settings or sessions. Wait for a real decision. After approval use workspace_project_memory to find project entry points or workspace_read with the returned grantId and a relative file path.",
-      input_schema: { type: "object", properties: { path: { type: "string" }, projectMemory: { type: "string", enum: ["claude"] }, grantId: { type: "string" } } },
+      description: "Ask the user before reading a specifically needed external folder. Pass its exact path. For Claude or Codex project memory, ask the owner to select the project-specific notes folder in the folder settings or supply its exact path. Do not guess an engine path from a project name or directory. Never request engine roots, settings or sessions. Wait for a real decision. After approval use workspace_project_memory or workspace_read with the returned grantId and a relative file path.",
+      input_schema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
       async run(input) {
         if (plain(input) && exact(input, ["path"]) && text(input.path, 4096)) return JSON.stringify(await access.ask(input.path));
         if (plain(input) && exact(input, ["projectMemory", "grantId"]) && input.projectMemory === "claude"
           && typeof input.grantId === "string" && UUID.test(input.grantId)) {
           assertCurrent();
-          const grant = access.taskGrant(input.grantId) ?? store!.references(agent.agentId).find(row => row.id === input.grantId);
-          const path = grant && store!.claudeProjectMemoryPath(grant.path);
-          return JSON.stringify(path ? await access.ask(path) : { state: "unavailable" });
+          return JSON.stringify({ state: "unavailable", reason: "owner_selection_required" });
         }
         throw new Error("Invalid Workspace folder request");
       },
