@@ -1755,11 +1755,12 @@ export class LocalWorkspaceHost {
     choices?: ReturnType<typeof workspaceToolRecoveryChoices>;
     headingTarget?: string;
   } {
+    if (question.reason !== "tool_problem") return {};
     const failures = this.toolQuestionFailures(context, value, question);
-    if (!failures?.length) return {};
-    const choices = interactive && this.supportsQuestionDecisions(value) ? workspaceToolRecoveryChoices(failures) : undefined;
-    return { failures, ...(choices ? { choices } : {}),
-      ...(failures.length === 1 ? { headingTarget: failures[0]!.target ?? failures[0]!.tool } : {}) };
+    const choices = interactive && this.supportsQuestionDecisions(value)
+      ? workspaceToolRecoveryChoices(failures ?? [], value.recoveryRestriction?.kind === "unknown_outcome") : undefined;
+    return { ...(failures?.length ? { failures } : {}), ...(choices ? { choices } : {}),
+      ...(failures?.length === 1 ? { headingTarget: failures[0]!.target ?? failures[0]!.tool } : {}) };
   }
   private supportsQuestionDecisions(value: WorkspaceConversation) {
     return !this.options.boundaryCommandControl && value.task?.workspaceRunBinding?.agent.runtimeId === "pi";
@@ -2204,6 +2205,8 @@ export class LocalWorkspaceHost {
       if ([...this.jobs.values()].some(job => !job.closed && job.workspaceId === workspaceId && job.store.sessionId === store.sessionId)) throw new Error("Agent is still running or draining");
       lease = WorkspaceSessionLease.acquire(context.storage, store.sessionId);
       let value = store.read(); // lock BEFORE loading the resumable state
+      if (!resume && origin.source === "automatic_retry" && value.recoveryRestriction)
+        throw new Error("Automatic retry must resume the existing read-only recovery");
       if (resume && stoppedToolProblem(value)) throw new Error("This Workspace task was stopped; start a new task");
       const pendingQuestion = this.pendingUserQuestion(context, value);
       const savedInteraction = this.interactionFor(context, value);
@@ -2220,12 +2223,13 @@ export class LocalWorkspaceHost {
       if (questionId && (!resume || answerableQuestion?.id !== questionId || isContinue)) {
         throw new Error("Workspace question changed or has no answer; refresh before answering");
       }
-      let readOnlyRecovery = false;
+      let recoveryRestriction = resume ? value.recoveryRestriction?.kind : undefined;
+      let readOnlyRetry = false;
       if (decision?.kind === "continue_with_assumption") {
         if (!pendingQuestion || !canContinueWithAssumption(pendingQuestion)) throw new Error("This Workspace question requires a direct answer");
         // An assumption resolves the question, but is not a confirmation to invoke a side effect.
         if (!this.supportsQuestionDecisions(value)) throw new Error("Assumption continuation requires the Pi runtime");
-        readOnlyRecovery = true;
+        recoveryRestriction ??= "assumption";
       } else if (decision?.kind === "tool_problem") {
         if (answerableQuestion?.reason !== "tool_problem") throw new Error("This Workspace question is not a tool failure");
         const { choices, failures } = this.toolQuestionDetails(context, value, answerableQuestion);
@@ -2248,13 +2252,22 @@ export class LocalWorkspaceHost {
           savedInteraction!.answer(questionId!);
           lease.release(); this.changed(workspaceId, agentId); return { runId, duplicate: false };
         }
-        readOnlyRecovery = decision.action === "retry" || decision.action === "retry_all" || decision.action === "check_outcome"
-          || Boolean(failures?.some(failure => failure.outcome === "unknown"));
+        if (decision.action === "check_outcome" || failures?.some(failure => failure.outcome === "unknown"))
+          recoveryRestriction = "unknown_outcome";
+        readOnlyRetry = decision.action === "retry" || decision.action === "retry_all";
       }
       const discardPaused = !questionId && bareContinue && paused?.reason === "tool_problem"
         && this.readOnlyToolRecovery(context, value, agentId);
       const answerQuestion = questionId ? answerableQuestion : paused?.reason === "tool_problem" && (!bareContinue || discardPaused) ? paused : null;
       const answeredQuestionId = answerQuestion?.id;
+      const selection = this.clients.get(clientId);
+      // An explicit free-form answer can replace the restriction. Card choices, resume commands
+      // and client-labelled retries never do so. Identical option text is ambiguous on this RPC.
+      if (recoveryRestriction && questionId && answerQuestion && !decision && !bareContinue
+        && (answerQuestion.reason === "tool_problem" || canContinueWithAssumption(answerQuestion))
+        && origin.source === "ui" && origin.channel === "rpc" && !channel && !parent
+        && selection?.workspaceId === workspaceId && selection.agentId === agentId && !selection.channelId
+        && !answerQuestion.options.some(option => option.trim() === message.trim())) recoveryRestriction = undefined;
 
       if (resume && value.task?.workspaceRunBinding) {
         const failure = this.resumeProviderFailure(context, value, channel?.id);
@@ -2427,6 +2440,8 @@ export class LocalWorkspaceHost {
       acceptCommand();
       const modelHistoryStart = value.history.length;
       value.history.push({ role: "user", content: message }); value.task = task;
+      if (recoveryRestriction) value.recoveryRestriction = { runId: binding.runId, kind: recoveryRestriction };
+      else delete value.recoveryRestriction;
       value.attempt = { attemptId: lease.attemptId, fence: (value.attempt?.fence ?? 0) + 1, runId: binding.runId, state: "running", startedAt: new Date().toISOString(), endedAt: null };
       value.requests.push({ requestId, digest, taskId: task.id, runId: binding.runId }); value = store.save(value.revision, value,
         commandFacts?.recovery ? commandExecution!.control.claimProjection(commandExecution!.intake) : undefined);
@@ -2477,7 +2492,7 @@ export class LocalWorkspaceHost {
       const configuration = context.resources.agents.resolveTask(binding.agent);
       const tools = (commandExecution ? localWorkspaceFileTools(binding.project.root, () => { assertWorkspaceRunAdmission(owned.permit, owned.options!, binding.agent.runtimeId); },
         { legacyProject: context.project, ownHome: context.homes.path(agentId), beginWrite: () => beginWorkspaceHostWrite(context.project), onWrite: () => invalidateWorkspaceNativeEvidenceForHostWrite(context.project) }) : this.jobTools(owned, agent, folderAccessNotice, connection.apiKey))
-        .filter(tool => (!readOnlyRecovery || RECOVERY_READ_TOOLS.has(tool.name) && tool.kind === "read" && !tool.classify && tool.trustBoundary !== "external")
+        .filter(tool => (!(recoveryRestriction || readOnlyRetry) || RECOVERY_READ_TOOLS.has(tool.name) && tool.kind === "read" && !tool.classify && tool.trustBoundary !== "external")
         && (!commandExecution || isWorkspaceScopedFileTool(tool))
         && legacyPolicyAllowsTool(configuration.toolPolicy, tool.name, tool.kind));
       const agentBoundary = commandExecution ? createAgentBoundaryExecutionGate({ binding, authority: this.authorityForContext(context),
@@ -2502,7 +2517,12 @@ export class LocalWorkspaceHost {
         onRuntimeStageChanged: () => { this.saveRuntimeStages(owned); this.changed(owned.workspaceId, owned.agentId); },
         compactionSource: () => owned.value,
         interaction: owned.interaction, interactionUsage: () => tree.read().usage,
-        onQuestion: question => { this.commit(owned, this.questionCheckpoint(owned.value.task!, question)); },
+        onQuestion: question => {
+          if (!owned.channelId && this.supportsQuestionDecisions(owned.value)
+            && this.toolQuestionFailures(context, owned.value, question)?.some(failure => failure.outcome === "unknown"))
+            owned.value.recoveryRestriction = { runId: binding.runId, kind: "unknown_outcome" };
+          this.commit(owned, this.questionCheckpoint(owned.value.task!, question));
+        },
         onInteractionChanged: () => { this.changed(owned.workspaceId, owned.agentId); },
         updateUsage: next => {
           const delta = ZERO_USAGE(); for (const key of Object.keys(delta) as (keyof WorkspaceUsage)[]) delta[key] = next[key] - owned.value.runUsage[key];

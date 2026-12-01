@@ -27,6 +27,8 @@ export interface WorkspaceConversation {
   history: NeutralMsg[];
   task: TaskExecution | null;
   attempt: WorkspaceAttempt | null;
+  /** Host-owned restriction for the current run, saved with the admission receipt. */
+  recoveryRestriction?: { runId: string; kind: "unknown_outcome" | "assumption" };
   usage: WorkspaceUsage;
   runUsage: WorkspaceUsage;
   pastTasks: { task: TaskExecution; usage: WorkspaceUsage; endedAt: string }[];
@@ -73,9 +75,10 @@ export class WorkspaceConversationStore {
     if (!isWorkspaceAgentId(agentId)) throw new Error("invalid scoped conversation Agent");
     this.sessionId = channelId ? channelSessionId(channelId, agentId) : agentId.slice(3);
     const binding = () => this.state.binding();
-    this.state = new WorkspaceJsonState(storage, `conversation-${this.sessionId}.json`, value => {
+    this.state = new WorkspaceJsonState<WorkspaceConversation>(storage, `conversation-${this.sessionId}.json`, value => {
       const fail = (): never => { throw new Error("invalid scoped conversation; history preserved and execution refused"); };
-      if (!plain(value) || !exact(value, ["schemaVersion", "resourceBinding", "revision", "sessionId", "agentId", "history", "task", "attempt", "usage", "runUsage", "pastTasks", "requests"])
+      if (!plain(value) || !exact(value, ["schemaVersion", "resourceBinding", "revision", "sessionId", "agentId", "history", "task", "attempt", "usage", "runUsage", "pastTasks", "requests",
+        ...(Object.hasOwn(value, "recoveryRestriction") ? ["recoveryRestriction"] : [])])
         || value.schemaVersion !== 2 || !positive(value.revision) || value.sessionId !== this.sessionId || value.agentId !== agentId
         || !sameWorkspaceResourceBinding(value.resourceBinding as WorkspaceResourceBinding, binding()) || !historyValid(value.history)
         || closedWorkspaceHistory(value.history).length !== value.history.length
@@ -99,6 +102,10 @@ export class WorkspaceConversationStore {
       if (value.task !== null && (!isTaskExecution(value.task) || !workspaceRunMatchesTask(value.task.workspaceRunBinding, value.task)
         || !sameWorkspaceResourceBinding(value.task.workspaceAgentBinding!.resourceBinding, binding())
         || value.task.workspaceAgentBinding?.agentId !== agentId || value.task.workspaceRunBinding?.sessionId !== this.sessionId)) return fail();
+      const recovery = value.recoveryRestriction;
+      if (Object.hasOwn(value, "recoveryRestriction") && (!plain(recovery) || !exact(recovery, ["runId", "kind"])
+        || typeof recovery.runId !== "string" || recovery.runId !== (value.task as TaskExecution | null)?.workspaceRunBinding?.runId
+        || (recovery.kind !== "unknown_outcome" && recovery.kind !== "assumption"))) return fail();
       if (value.attempt !== null && (!plain(value.attempt)
         || !exact(value.attempt, ["attemptId", "fence", "runId", "state", "startedAt", "endedAt"])
         || typeof value.attempt.attemptId !== "string" || !UUID.test(value.attempt.attemptId) || !positive(value.attempt.fence)

@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import { LocalWorkspaceHost } from "../dist/workspace/local-host.js";
+import { WorkspaceConversationStore } from "../dist/workspace/conversations.js";
 import { parseWorkspaceQuestionDecision, workspaceQuestionDecisionMessage, workspaceToolRecoveryChoices } from "../dist/workspace/question-decisions.js";
 import { hostFixture, tools } from "./helpers/workspace-user-interaction.mjs";
 import { fixture as colleagueRpcFixture } from "./helpers/workspace-colleague-rpc.mjs";
@@ -64,6 +66,110 @@ test("checking an unknown outcome keeps the same run and cannot dispatch a write
   assert.equal(existsSync(join(a.root, "project", a.workspace.workspaceId, "must-not-exist")), false);
   assert.equal((await decide(a, q.id, decision, requestId)).duplicate, true);
   await assert.rejects(decide(a, q.id, decision), /changed|no answer/);
+});
+
+function assertReadOnlyTurn(turn) {
+  const names = turn.tools.map(tool => tool.name);
+  assert(names.includes("workspace_read"));
+  for (const name of ["workspace_write", "schedule_create", "agent_rename", "workspace_folder_request"]) {
+    assert(!names.includes(name), `${name} must stay outside recovery`);
+  }
+}
+
+function readConversation(a) {
+  return new WorkspaceConversationStore(a.storage, a.workspace.selectedAgentId).read();
+}
+
+async function answer(a, questionId, message) {
+  const { host, workspace } = a, clientId = "client";
+  const receipt = await host.start(clientId, workspace.workspaceId, workspace.selectedAgentId, message, randomUUID(), true,
+    undefined, undefined, { source: "ui", channel: "rpc", clientId }, undefined, questionId);
+  await host.wait(receipt.runId);
+}
+
+test("A: failed read-only checks retain the unknown outcome across a later card and skip", async t => {
+  const a = hostFixture(t, n => n === 1 ? failures() : n === 2
+    ? tools(["workspace_read", { path: ".env" }], ["workspace_read", { path: ".env.local" }]) : done);
+  const { runId, conversation } = await start(a);
+  const first = conversation.pendingQuestion;
+  assert.deepEqual(readConversation(a).recoveryRestriction, { runId, kind: "unknown_outcome" });
+  await decide(a, first.id, { kind: "tool_problem", action: "check_outcome" });
+  await a.host.wait(runId);
+
+  const { pendingQuestion: second } = a.host.snapshot(a.workspace.workspaceId).conversation;
+  assert.notEqual(first.id, second.id);
+  assert.equal(second.failures.length, 2);
+  assert(second.failures.every(failure => failure.action === "read" && failure.outcome === "failed"));
+  assert.deepEqual(second.choices.map(choice => choice.action), ["check_outcome", "skip_step", "stop"]);
+  await assert.rejects(decide(a, second.id, { kind: "tool_problem", action: "change_approach" }), /unavailable/);
+  assert.equal(a.turns.length, 2);
+  assert.equal((await decide(a, second.id, { kind: "tool_problem", action: "skip_step" })).runId, runId);
+  await a.host.wait(runId);
+  assertReadOnlyTurn(a.turns[1]);
+  assertReadOnlyTurn(a.turns[2]);
+  assert.deepEqual(readConversation(a).recoveryRestriction, { runId, kind: "unknown_outcome" });
+});
+
+for (const kind of ["unknown_outcome", "assumption"]) test(`B: ${kind} recovery stays read-only after disconnect, Host restart and retries`, async t => {
+  const disconnected = { text: "", toolUses: [], stop: "error", errorMsg: "ECONNRESET" };
+  const a = hostFixture(t, n => n === 1 ? kind === "unknown_outcome" ? failures()
+    : tools(["ask_user", { question: "Which source should be used?" }]) : n <= 4 ? disconnected : done);
+  const { runId, conversation } = await start(a);
+  const decision = kind === "unknown_outcome" ? { kind: "tool_problem", action: "check_outcome" }
+    : { kind: "continue_with_assumption", assumption: "Use the summary as provisional evidence." };
+  await decide(a, conversation.pendingQuestion.id, decision);
+  await a.host.wait(runId);
+  assert.equal(a.host.snapshot(a.workspace.workspaceId).conversation.pendingQuestion, null);
+  assert.deepEqual(readConversation(a).recoveryRestriction, { runId, kind });
+
+  await a.host.close();
+  const reopened = new LocalWorkspaceHost(a.root, a.options);
+  const { workspaceId, selectedAgentId } = a.workspace, clientId = "client";
+  try {
+    reopened.select(clientId, workspaceId, reopened.list().revision);
+    const automatic = { source: "automatic_retry", channel: "rpc", clientId };
+    await assert.rejects(reopened.start(clientId, workspaceId, selectedAgentId, "Replay the original request", randomUUID(),
+      false, undefined, undefined, automatic), /must resume/);
+    const normal = await reopened.start(clientId, workspaceId, selectedAgentId, "/continue", randomUUID());
+    assert.equal(normal.runId, runId);
+    await reopened.wait(runId);
+    const retry = await reopened.start(clientId, workspaceId, selectedAgentId, "Retry from the saved task", randomUUID(),
+      true, undefined, undefined, automatic);
+    assert.equal(retry.runId, runId);
+    await reopened.wait(runId);
+    assert(a.turns.slice(1).length === 3);
+    a.turns.slice(1).forEach(assertReadOnlyTurn);
+    assert.deepEqual(readConversation(a).recoveryRestriction, { runId, kind });
+
+    const fresh = await reopened.start(clientId, workspaceId, selectedAgentId, "Write a different synthetic report", randomUUID(),
+      false, undefined, undefined, { source: "ui", channel: "rpc", clientId },
+      undefined, undefined, undefined, undefined, undefined, undefined, true);
+    await reopened.wait(fresh.runId);
+    assert.notEqual(fresh.runId, runId);
+    assert(a.turns[4].tools.some(tool => tool.name === "workspace_write"));
+    assert.equal(readConversation(a).recoveryRestriction, undefined);
+  } finally { await reopened.close(); }
+});
+
+test("a model-supplied choice keeps the restriction, while a free-form answer to the current card clears it", async t => {
+  const suggested = "Use the existing summary";
+  const a = hostFixture(t, n => {
+    if (n === 1) return failures();
+    if (n === 2) return tools(["ask_user", { question: "Which existing material should I consult?", options: [suggested, "Use the log"] }]);
+    if (n === 3) return tools(["ask_user", { question: "What should I do after checking the available material?" }]);
+    return done;
+  });
+  const { runId, conversation } = await start(a);
+  await decide(a, conversation.pendingQuestion.id, { kind: "tool_problem", action: "check_outcome" });
+  await a.host.wait(runId);
+  const current = () => a.host.snapshot(a.workspace.workspaceId).conversation.pendingQuestion;
+  assert(current().options.includes(suggested));
+  await answer(a, current().id, suggested);
+  assertReadOnlyTurn(a.turns[2]);
+  assert.equal(readConversation(a).recoveryRestriction.kind, "unknown_outcome");
+  await answer(a, current().id, "Leave the first file alone and prepare a separate summary.");
+  assert.equal(readConversation(a).recoveryRestriction, undefined);
+  assert(a.turns[3].tools.some(tool => tool.name === "workspace_write"));
 });
 
 test("stopping retains history and leaves no resumable attempt or provider call", async t => {

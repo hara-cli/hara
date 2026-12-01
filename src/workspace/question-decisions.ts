@@ -33,10 +33,13 @@ export function workspaceQuestionDecisionMessage(decision: WorkspaceQuestionDeci
     : `Continue using this assumption from the user. State the assumption and do not treat it as permission: ${decision.assumption}`;
 }
 
-export function workspaceToolRecoveryChoices(failures: readonly { retryable: boolean; outcome: "failed" | "unknown"; attempts: number | null }[]) {
-  if (!failures.length) return undefined;
+export function workspaceToolRecoveryChoices(
+  failures: readonly { retryable: boolean; outcome: "failed" | "unknown"; attempts: number | null }[],
+  unresolvedOutcome = false,
+) {
+  if (!failures.length && !unresolvedOutcome) return undefined;
   const actions: WorkspaceToolRecoveryAction[] = ["change_approach"];
-  if (failures.some(row => row.outcome === "unknown")) actions.splice(0, 1, "check_outcome");
+  if (unresolvedOutcome || failures.some(row => row.outcome === "unknown")) actions.splice(0, 1, "check_outcome");
   else if (failures.every(row => row.retryable && row.attempts !== null && row.attempts < 3)) {
     if (failures.length === 1) actions.unshift("retry");
     else actions.push("retry_all");
