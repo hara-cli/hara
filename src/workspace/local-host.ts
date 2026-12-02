@@ -75,7 +75,7 @@ import { pruneWorkspaceExecutionAudits, WorkspaceExecutionAudit } from "./execut
 import { prepareWorkspaceStartContext, workspaceReferenceQuestionOptions, WORKSPACE_START_CONTEXT_GOVERNANCE } from "./start-context.js";
 import { prepareWorkspaceProjectLocations } from "./project-locations.js";
 import { WorkspaceColleagueReferences } from "./colleague-references.js";
-import { WorkspaceUserInteraction, workspacePermissionInteraction, workspaceQuestionOptions, type WorkspaceInteractionRequest, type WorkspaceUserQuestion } from "./user-interaction.js";
+import { WorkspaceUserInteraction, workspacePermissionInteraction, workspaceQuestionOptions, type WorkspaceClosedQuestion, type WorkspaceInteractionRequest, type WorkspaceUserQuestion } from "./user-interaction.js";
 import { WORKSPACE_APPROVAL_DEADLINE_MS, WorkspaceApprovalReceipts, type WorkspaceClosedApproval } from "./approval-receipts.js";
 import { requestsRecoveryContinuation, workspaceQuestionChecks, workspaceToolRecoveryChoices, type WorkspaceQuestionDecision } from "./question-decisions.js";
 import { boundWorkspaceText } from "./model-context.js";
@@ -128,8 +128,9 @@ import { codexThreadState, codexThreadView } from "./codex-thread.js";
 
 const ZERO_USAGE = (): WorkspaceUsage => ({ modelCalls: 0, toolCalls: 0, inputTokens: 0, outputTokens: 0 });
 const RECOVERY_READ_TOOLS = new Set(["workspace_read", "workspace_context_lookup", "workspace_memory_search", "workspace_project_memory", "agent_list"]);
-const stoppedToolProblem = (value: WorkspaceConversation) =>
+const stoppedWorkspaceTask = (value: WorkspaceConversation) =>
   value.attempt?.state === "cancelled" && value.task?.status === "blocked" && value.task.lastOutcome === "halted";
+const endedWorkspaceTask = (value: WorkspaceConversation) => value.task?.status === "completed" || stoppedWorkspaceTask(value);
 const canContinueWithAssumption = (question: WorkspaceUserQuestion) => question.reason === "explicit" || question.reason === "lookup_ambiguous";
 /** Which runs may see the bounded recent view of their private conversation. Only a human's (ui/cli)
  * new task in a private conversation. Excluded, each for a stated reason:
@@ -208,6 +209,7 @@ interface LocalJob {
   folderAccess?: WorkspaceFolderAccess;
   liveTraceTimer?: ReturnType<typeof setInterval>;
   liveTraceKey?: string;
+  stopRequested?: true;
   folderUserMessage?: { id: string; text: string };
 }
 export type LocalWorkspaceProviderFactory = (connection: ScopedConnection, binding: ScopedRunConnection,
@@ -835,22 +837,22 @@ export class LocalWorkspaceHost {
   channelSnapshot(workspaceId: string, channelId: string, clientId: string) {
     const context = this.context(workspaceId), channel = this.localChannels(workspaceId).get(channelId), snapshot = this.localChannels(workspaceId).snapshot(channelId);
     const approvals = this.visibleApprovals(row => row.clientId === clientId && row.card.workspaceId === workspaceId && row.card.channelId === channelId);
-    const closedInteractions: (WorkspaceClosedApproval & { agentId: string })[] = [];
+    const closedInteractions: ((WorkspaceClosedApproval | WorkspaceClosedQuestion) & { agentId: string })[] = [];
     const participants = new Set(snapshot.turns.flatMap(turn => turn.replies
       .filter(reply => reply.started).map(reply => reply.agentId)));
     const questions = channel.memberIds.filter(agentId => participants.has(agentId)).flatMap(agentId => {
       const value = new WorkspaceConversationStore(context.storage, agentId, channelId).read(), pendingQuestion = this.pendingUserQuestion(context, value, false);
-      closedInteractions.push(...this.closedApprovals(context, value.sessionId).map(row => ({ ...row, agentId })));
+      closedInteractions.push(...this.closedInteractions(context, value).map(row => ({ ...row, agentId })));
       const pendingInteractions = this.pendingInteractions(context, value, [], false);
       if (!pendingQuestion && !pendingInteractions.length) return [];
       const live = value.task?.workspaceRunBinding ? this.jobs.get(value.task.workspaceRunBinding.runId) : undefined;
       const resumeAdmission = this.resumeAdmission(context, value, channelId);
       return [{ agentId, displayName: context.resources.agents.get(agentId)?.identity.displayName ?? agentId,
-        conversation: { pendingQuestion, pendingInteractions, taskState: value.task?.status ?? null, state: !pendingQuestion ? "running" : live ? "draining" : "awaiting_user",
+        conversation: { pendingQuestion, pendingInteractions, taskState: value.task?.status ?? null, state: live ? pendingQuestion ? "draining" : "running" : "awaiting_user",
           blockReason: workspaceProviderBlockReason(value.task?.checkpoint?.blockReason, resumeAdmission.reason), resumeAdmission } }];
     });
     return { workspaceId, resourceGeneration: this.snapshotGeneration(workspaceId), ...snapshot, questions, approvals,
-      ...(closedInteractions.length ? { closedInteractions } : {}) };
+      ...(closedInteractions.length ? { closedInteractions: closedInteractions.slice(-128) } : {}) };
   }
   /** Reserved engine boundary. No RPC, environment, persisted metadata or prompt can enable dispatch. */
   startChannelAutonomy(): never { return assertChannelAutonomyProductionDispatch(); }
@@ -1571,7 +1573,8 @@ export class LocalWorkspaceHost {
     const value = new WorkspaceConversationStore(context.storage, selected).read();
     const approvals = this.visibleApprovals(pending => pending.card.workspaceId === workspaceId
       && pending.card.agentId === selected && !pending.card.channelId && pending.clientId === clientId);
-    const closedInteractions = this.closedApprovals(context, value.sessionId);
+    const pendingQuestion = this.pendingUserQuestion(context, value);
+    const closedInteractions = this.closedInteractions(context, value);
     const live = [...this.jobs.values()].find(job => !job.closed && job.workspaceId === workspaceId && job.agentId === selected && !job.channelId);
     const trace = live && clientId === live.clientId ? this.liveTrace(live) : undefined;
     const connections = this.connectionSnapshot(context), selectedAgent = catalog.agents.find(agent => agent.agentId === selected)!;
@@ -1594,8 +1597,8 @@ export class LocalWorkspaceHost {
         ...this.usageCache.read(account) })), conversation: { revision: value.revision, sessionId: value.sessionId,
         updatedAt: value.attempt?.endedAt ?? value.attempt?.startedAt,
         state: live ? live.controller.signal.aborted ? "draining" : "running"
+          : pendingQuestion ? "awaiting_user"
           : value.attempt?.state === "running" || value.attempt?.state === "draining" ? "needs_recovery"
-          : this.pendingUserQuestion(context, value) ? "awaiting_user"
           : value.attempt?.state === "completed" && value.task?.status !== "completed" ? "blocked" : value.attempt?.state ?? "idle",
         taskId: value.task?.id ?? null, objective: value.task?.objective ?? "", taskState: value.task?.status ?? null,
         runId: value.task?.workspaceRunBinding?.runId ?? null,
@@ -1607,7 +1610,7 @@ export class LocalWorkspaceHost {
         ...(nativeSessionFailure ? { nativeSessionFailure } : {}),
         ...providerFailure,
         ...(connectionRecovery ? { connectionRecovery } : {}),
-        pendingQuestion: this.pendingUserQuestion(context, value), recoveryQuestion: this.recoveryQuestion(context, value),
+        pendingQuestion, recoveryQuestion: this.recoveryQuestion(context, value),
         ...(clientId && this.folderAccessClients.has(clientId) && live?.clientId === clientId
           ? { folderAccessRequest: live.folderAccess?.card() ?? null } : {}),
         // Unified interaction view (permission + sync/async ask). pendingQuestion stays the legacy sync shape.
@@ -1765,7 +1768,7 @@ export class LocalWorkspaceHost {
   }
   private resumeAdmission(context: WorkspaceHostContext, value: WorkspaceConversation, channelId?: string) {
     const binding = value.task?.workspaceRunBinding;
-    if (!binding || value.task?.status === "completed" || stoppedToolProblem(value)) return { allowed: false, reason: "no_resumable_task" };
+    if (!binding || endedWorkspaceTask(value)) return { allowed: false, reason: "no_resumable_task" };
     const failure = this.resumeProviderFailure(context, value, channelId);
     if (failure) return { allowed: false, reason: failure };
     try { new WorkspaceTreeBudget(context.storage, binding.lineage.rootRunId ?? binding.runId, binding.budget, binding.lineage.depth === 1).assertResumeAdmission(value.runUsage); return { allowed: true, reason: null }; }
@@ -1847,9 +1850,22 @@ export class LocalWorkspaceHost {
       return [];
     });
   }
-  private closedApprovals(context: WorkspaceHostContext, sessionId: string): WorkspaceClosedApproval[] {
-    try { return new WorkspaceApprovalReceipts(context.storage, sessionId).closed(); }
-    catch { return []; } // Unavailable receipts cannot grant approval or block unrelated reads.
+  private closedInteractions(context: WorkspaceHostContext, value: WorkspaceConversation): (WorkspaceClosedApproval | WorkspaceClosedQuestion)[] {
+    const closed: (WorkspaceClosedApproval | WorkspaceClosedQuestion)[] = [];
+    try { closed.push(...new WorkspaceApprovalReceipts(context.storage, value.sessionId).closed()); }
+    catch { /* Unavailable receipts cannot grant approval or block unrelated reads. */ }
+    const tasks = [...value.pastTasks.slice(-8).map(row => row.task), ...(value.task ? [value.task] : [])];
+    for (const task of tasks) {
+      const binding = task.workspaceRunBinding;
+      if (!binding) continue;
+      const ended = task !== value.task || task.status === "completed" ? "run_ended" : stoppedWorkspaceTask(value) ? "aborted" : undefined;
+      try {
+        const interaction = new WorkspaceUserInteraction(context.storage, binding, task.id, replyCopyLanguage(task.objective));
+        const answered = new Set(task.decisions?.map(row => row.callId));
+        closed.push(...interaction.closedQuestions(ended).filter(row => !answered.has(row.requestId)));
+      } catch { /* Invalid old interaction history is not permission to act or report an answer. */ }
+    }
+    return closed.slice(-128);
   }
   answerApproval(clientId: string, workspaceId: string, id: string, approved: boolean, editedDraft?: unknown): void {
     const pending = this.pending.get(id), selection = this.clients.get(clientId);
@@ -1986,6 +2002,7 @@ export class LocalWorkspaceHost {
     return !this.options.boundaryCommandControl && value.task?.workspaceRunBinding?.agent.runtimeId === "pi";
   }
   private recoveryQuestion(context: WorkspaceHostContext, value: WorkspaceConversation) {
+    if (endedWorkspaceTask(value)) return null;
     const interaction = this.interactionFor(context, value);
     const question = interaction?.isDismissed() ? interaction.retainedQuestion() : null;
     if (!question) return null;
@@ -1994,6 +2011,7 @@ export class LocalWorkspaceHost {
       ...this.toolQuestionDetails(context, value, question) };
   }
   private pendingUserQuestion(context: WorkspaceHostContext, value: WorkspaceConversation, interactive = true) {
+    if (endedWorkspaceTask(value)) return null;
     const interaction = this.interactionFor(context, value); if (!interaction) return null;
     interaction.reconcile(value.task?.decisions);
     if (interaction.isDismissed() || interaction.retainedQuestion()?.reason === "lookup_missing") return null;
@@ -2042,24 +2060,54 @@ export class LocalWorkspaceHost {
       this.changed(workspaceId, agentId); return { state: "paused" as const };
     } finally { lease.release(); }
   }
-  /** Answer a still-open async card of the live run. The answer reaches the model at its next boundary. */
+  /** Accept an explicit answer under the current conversation's lease, even after a Host restart. */
   answerAsyncQuestion(clientId: string, workspaceId: string, agentId: string, questionId: string, answer: string, channelId?: string) {
-    if (channelId) this.channelView(clientId, workspaceId, channelId);
+    if (channelId) {
+      this.channelView(clientId, workspaceId, channelId);
+      if (!this.localChannels(workspaceId).get(channelId).memberIds.includes(agentId)) throw new Error("Workspace async question belongs to another view");
+    } else {
+      const view = this.clients.get(clientId);
+      if (view?.workspaceId !== workspaceId || view.agentId !== agentId || view.channelId) throw new Error("Workspace async question belongs to another view");
+    }
     const job = [...this.jobs.values()].find(row => !row.closed && row.workspaceId === workspaceId && row.agentId === agentId && (row.channelId ?? undefined) === channelId);
-    if (!job?.interaction || job.signal.aborted) throw new Error("Workspace async question expired with its run; ask again if still needed");
-    job.lease.assertCurrent(); job.interaction.answerAsync(questionId, answer);
+    if (job) {
+      if (!job.interaction || job.signal.aborted || this.closing || this.updateLease)
+        throw new Error("Workspace async question is draining; refresh before answering");
+      job.lease.assertCurrent(); job.interaction.answerAsync(questionId, answer);
+    } else {
+      if (this.closing || this.updateLease) throw new Error("Workspace Host is closing or updating");
+      const context = this.context(workspaceId), store = new WorkspaceConversationStore(context.storage, agentId, channelId);
+      const lease = WorkspaceSessionLease.acquire(context.storage, store.sessionId);
+      try {
+        const value = store.read(), interaction = this.interactionFor(context, value);
+        if (!interaction || endedWorkspaceTask(value)) throw new Error("Workspace async question expired with its run; ask again if still needed");
+        interaction.answerAsync(questionId, answer);
+      } finally { lease.release(); }
+    }
     this.changed(workspaceId, agentId); return { accepted: true as const };
   }
-  /** Run end closes the run-bound cards: unanswered async asks are dismissed (never a user skip), and an
-   * abort/Host close hides the sync card as dismissed while retaining it for an explicit continuation. */
+  /** An interrupted attempt leaves ordinary questions open. Explicit Stop consumes the outstanding cards. */
   private closeRunInteractions(job: LocalJob): void {
     const interaction = job.interaction; if (!interaction) return;
-    interaction.closeAsync(job.signal.aborted ? "aborted" : "run_ended");
-    if (job.signal.aborted && interaction.question()) interaction.dismiss("aborted");
+    const question = interaction.question();
+    if (job.stopRequested) {
+      const retained = interaction.retainedQuestion();
+      if (retained && !canContinueWithAssumption(retained)) {
+        interaction.closeAsync("aborted");
+        interaction.dismiss("aborted");
+      } else interaction.closeQuestions("aborted");
+      return;
+    }
+    if (job.signal.aborted) {
+      if (question && !canContinueWithAssumption(question)) interaction.dismiss("aborted");
+      return;
+    }
+    if (job.value.task?.status === "completed") interaction.closeQuestions("run_ended");
+    else if (!question || !canContinueWithAssumption(question)) interaction.closeAsync("run_ended");
   }
   private pendingInteractions(context: WorkspaceHostContext, value: WorkspaceConversation, cards: readonly LocalWorkspaceApproval[], interactive = true): WorkspaceInteractionRequest[] {
     const pending = this.pendingUserQuestion(context, value, interactive);
-    const asks = this.interactionFor(context, value)?.pendingInteractions().filter(row => row.metadata.reason !== "lookup_missing") ?? [];
+    const asks = endedWorkspaceTask(value) ? [] : this.interactionFor(context, value)?.pendingInteractions().filter(row => row.metadata.reason !== "lookup_missing") ?? [];
     return [...cards.map(card => workspacePermissionInteraction({ id: card.id, kind: card.kind, runId: card.runId, requestedAt: card.requestedAt, expiresAt: card.expiresAt, draft: { displayName: card.kind === "schedule_create" ? (card.draft as { title: string }).title : card.kind === "group_create" ? (card.draft as GroupCreateDraft).name : card.kind === "instruction_update" ? (card.draft as InstructionDraft).file : card.kind === "memory_promote" ? "Shared memory" : (card.draft as { displayName: string }).displayName } })), ...asks.map(ask => {
       if (pending?.id !== ask.requestId) return ask;
       const { failures, choices, headingTarget, canContinueWithAssumption, why, missing, checked, optionDetails, displayId } = pending;
@@ -2088,7 +2136,7 @@ export class LocalWorkspaceHost {
     if (job.closed) throw new Error("Workspace job is closed");
     if (task) job.value.task = task;
     const completion = freshTaskCompletion(job.value.task ?? undefined);
-    if (completion?.state === "awaiting_user" && completion.dependency?.kind === "material_choice") {
+    if (!job.stopRequested && completion?.state === "awaiting_user" && completion.dependency?.kind === "material_choice") {
       job.interaction?.request("explicit", completion.dependency.detail, completion.dependency.options);
     }
     const liveHistory = job.value.history;
@@ -2478,7 +2526,7 @@ export class LocalWorkspaceHost {
         if (origin.source === "automatic_retry") throw new Error("Automatic retry must resume the existing read-only recovery");
         if (parent || origin.channel === "internal") throw new WorkspaceRecoveryPendingError();
       }
-      if (resume && stoppedToolProblem(value)) throw new Error("This Workspace task was stopped; start a new task");
+      if (resume && stoppedWorkspaceTask(value)) throw new Error("This Workspace task was stopped; start a new task");
       const pendingQuestion = this.pendingUserQuestion(context, value);
       const savedInteraction = this.interactionFor(context, value);
       const retainedQuestion = savedInteraction?.retainedQuestion();
@@ -2490,7 +2538,7 @@ export class LocalWorkspaceHost {
         throw new Error("Workspace is waiting for a specific answer; use the current question card");
       }
       const answerableQuestion = pendingQuestion ?? (obsoleteLookup && questionId === obsoleteLookup.id ? obsoleteLookup
-        : paused?.reason === "tool_problem" ? paused : null);
+        : paused && (paused.reason === "tool_problem" || questionId === paused.id && canContinueWithAssumption(paused)) ? paused : null);
       if (questionId && (!resume || answerableQuestion?.id !== questionId || isContinue)) {
         throw new Error("Workspace question changed or has no answer; refresh before answering");
       }
@@ -3065,6 +3113,7 @@ export class LocalWorkspaceHost {
     } finally { lease.release(); }
   }
   private cancelOwnedJob(job: LocalJob): void {
+    job.stopRequested = true;
     job.controller.abort();
     for (const pending of [...this.pending.values()]) if (pending.job === job) pending.finish({ approved: false, state: "aborted" });
     this.closeRunInteractions(job);
@@ -3073,8 +3122,33 @@ export class LocalWorkspaceHost {
   cancel(workspaceId: string, agentId: string, runId: string): void {
     if (this.options.boundaryCommandControl || this.agentCommandProtectionActive(workspaceId)) throw new AgentBoundaryContractError("AUTHORITY_UNVERIFIED", "control.commandRequired");
     const job = this.jobs.get(runId);
-    if (!job || job.workspaceId !== workspaceId || job.agentId !== agentId || job.closed) throw new Error("active Workspace run unavailable");
-    this.cancelOwnedJob(job);
+    if (job && !job.closed) {
+      if (job.workspaceId !== workspaceId || job.agentId !== agentId) throw new Error("active Workspace run unavailable");
+      this.cancelOwnedJob(job);
+      return;
+    }
+    const context = this.context(workspaceId), store = new WorkspaceConversationStore(context.storage, agentId);
+    const lease = WorkspaceSessionLease.acquire(context.storage, store.sessionId);
+    try {
+      const value = store.read(), task = value.task, interaction = this.interactionFor(context, value);
+      if (!interaction || !value.attempt || task?.workspaceRunBinding?.runId !== runId || endedWorkspaceTask(value))
+        throw new Error("active Workspace run unavailable");
+      interaction.reconcile(task.decisions);
+      const question = interaction.retainedQuestion();
+      if (!(question && canContinueWithAssumption(question)) && !interaction.hasAsyncQuestions())
+        throw new Error("active Workspace run unavailable");
+      const now = new Date().toISOString();
+      value.task = { ...task, status: "blocked", lastOutcome: "halted", endedAt: now, updatedAt: now };
+      if (task.checkpoint?.completion?.state === "awaiting_user" && task.checkpoint.completion.dependency?.kind === "material_choice") {
+        const { completion: _completion, blockedStep: _step, blockReason: _reason, ...checkpoint } = task.checkpoint;
+        value.task.checkpoint = checkpoint;
+      }
+      value.attempt = { ...value.attempt, state: "cancelled", endedAt: now };
+      store.save(value.revision, value);
+      // If the second write is interrupted, the durable stopped task still closes these IDs in the snapshot.
+      interaction.closeQuestions("aborted");
+      this.changed(workspaceId, agentId);
+    } finally { lease.release(); }
   }
   async wait(runId: string): Promise<void> { const job = this.jobs.get(runId); if (job) await job.promise; }
   async close(): Promise<void> {

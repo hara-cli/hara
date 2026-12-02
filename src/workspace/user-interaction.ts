@@ -24,6 +24,10 @@ export interface WorkspaceUserQuestion {
 export type WorkspaceInteractionKind = "permission" | "ask_user_question" | "plan_review";
 export type WorkspaceInteractionDelivery = "sync" | "async";
 export type WorkspaceInteractionDismissReason = "paused" | "aborted" | "run_ended" | "superseded";
+type RunEnd = "run_ended" | "aborted";
+export interface WorkspaceClosedQuestion {
+  requestId: string; kind: "ask_user_question"; runId: string; taskId: string; outcome: RunEnd | "superseded";
+}
 export interface WorkspaceAskUserQuestionRequest {
   requestId: string; kind: "ask_user_question"; delivery: WorkspaceInteractionDelivery;
   questions: { question: string; header?: string; options: string[]; optionDetails?: WorkspaceQuestionOption[] }[];
@@ -149,6 +153,18 @@ export class WorkspaceUserInteraction {
     if (!row) return null;
     return row.outcome === "answered" ? { requestId, dismissed: false } : { requestId, dismissed: true, reason: row.outcome };
   }
+  closedQuestions(ended?: RunEnd): WorkspaceClosedQuestion[] {
+    const s = this.state.read();
+    const open = new Set([...(s.question ? [s.question.id] : []), ...s.asyncQuestions.map(q => q.id)]);
+    const latest = new Map(s.decisions.map(row => [row.id, row.outcome]));
+    for (const id of open) {
+      if (ended) latest.set(id, ended);
+      else latest.delete(id);
+    }
+    return [...latest].flatMap(([requestId, outcome]) => outcome === "run_ended" || outcome === "aborted" || outcome === "superseded"
+      ? [{ requestId, kind: "ask_user_question" as const, runId: this.binding.runId, taskId: this.taskId, outcome }] : []).slice(-64);
+  }
+  hasAsyncQuestions(): boolean { return this.state.read().asyncQuestions.length > 0; }
   isDismissed(): boolean { return this.state.read().dismissed; }
   /** Hide the sync card without answering it. The question stays retained: a continuation reopens it. */
   dismiss(reason: Extract<WorkspaceInteractionDismissReason, "paused" | "aborted"> = "paused"): void {
@@ -182,13 +198,14 @@ export class WorkspaceUserInteraction {
     const s = this.state.read(); if (!s.asyncAnswers.length) return [];
     this.state.update(s.revision, value => ({ ...value, asyncAnswers: [] })); return s.asyncAnswers;
   }
-  /** Run end: close every unanswered async card as dismissed (never as a user skip). */
-  closeAsync(reason: Extract<WorkspaceInteractionDismissReason, "run_ended" | "aborted">): number {
-    const s = this.state.read();
-    if (!s.asyncQuestions.length && !s.asyncAnswers.length) return 0;
-    this.state.update(s.revision, value => ({ ...value, asyncQuestions: [], asyncAnswers: [],
-      decisions: [...value.decisions, ...value.asyncQuestions.map(q => ({ id: q.id, outcome: reason }))].slice(-64) }));
-    return s.asyncQuestions.length;
+  closeAsync(reason: RunEnd): number { return this.closeQuestions(reason, false); }
+  /** Ending the task consumes any remaining asks without creating an answer or approval. */
+  closeQuestions(reason: RunEnd, includeSync = true): number {
+    const s = this.state.read(), questions = [...(includeSync && s.question ? [s.question] : []), ...s.asyncQuestions];
+    if (!questions.length && !s.asyncAnswers.length) return 0;
+    this.state.update(s.revision, value => ({ ...value, ...(includeSync ? { question: null, dismissed: false } : {}), asyncQuestions: [], asyncAnswers: [],
+      decisions: [...value.decisions, ...questions.map(q => ({ id: q.id, outcome: reason }))].slice(-64) }));
+    return questions.length;
   }
   reconcile(decisions: readonly { callId: string; answer?: string }[] = []): void {
     const question = this.retainedQuestion();

@@ -187,6 +187,8 @@ test("Host: an unanswered async ask is dismissed when the run ends and cannot be
   const run = await a.host.start("client", a.workspace.workspaceId, a.workspace.selectedAgentId, "Prepare the report", randomUUID()); await a.host.wait(run.runId);
   const view = a.host.snapshot(a.workspace.workspaceId).conversation;
   assert.equal(view.pendingQuestion, null); assert.deepEqual(view.pendingInteractions, []); assert.notEqual(view.state, "awaiting_user");
+  assert.deepEqual(view.closedInteractions, [{ requestId: questionId, kind: "ask_user_question", runId: run.runId,
+    taskId: view.taskId, outcome: "run_ended" }]);
   assert.throws(() => a.host.answerAsyncQuestion("client", a.workspace.workspaceId, a.workspace.selectedAgentId, questionId, "late"), /expired/);
   const stored = new WorkspaceConversationStore(a.storage, a.workspace.selectedAgentId).read();
   const interaction = new WorkspaceUserInteraction(a.storage, stored.task.workspaceRunBinding, stored.task.id, false);
