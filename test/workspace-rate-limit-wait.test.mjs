@@ -49,23 +49,54 @@ test("the wait releases only an observed live deadline, including after a large 
   assert.equal(await simulate(0, 5000), false);
 });
 
-test("live rate limit waits once for the same run and shows blocked on its next 429", async t => {
-  const f = hostFixture(t, turn => rateLimit(turn === 1 ? 500 : 60_000));
+async function runAtRateLimitWake(t, overdueMs) {
+  const startedAt = Date.now(), retryAfterMs = 10;
+  let elapsed = 0;
+  t.mock.method(Date, "now", () => startedAt + elapsed);
+  t.mock.method(performance, "now", () => elapsed);
+
+  const f = hostFixture(t, turn => rateLimit(turn === 1 ? retryAfterMs : 60_000));
   f.host.setLiveTraceCapability("client", true);
-  const run = await begin(f), waiting = await state(f, "waiting");
+  let waiting, callsWhileWaiting;
+  f.options.onChange = () => {
+    if (waiting) return;
+    const view = read(f);
+    if (view.rateLimit?.state !== "waiting") return;
+    waiting = view;
+    callsWhileWaiting = f.turns.length;
+    // Move both clocks after the Host's synchronous notification and first timer registration.
+    queueMicrotask(() => { elapsed = retryAfterMs + overdueMs; });
+  };
+
+  const run = await begin(f);
+  await f.host.wait(run.runId);
+  assert(waiting, "The Host must publish the live wait before the simulated wake");
   assert.equal(waiting.rateLimit.runId, run.runId);
   assert.equal(waiting.rateLimit.waitedOnce, true);
+  assert.equal(Date.parse(waiting.rateLimit.resetAt), startedAt + retryAfterMs);
+  assert.equal(callsWhileWaiting, 1);
+  return { waiting, settled: read(f), calls: f.turns.length };
+}
+
+test("live rate limit waits once for the same run and shows blocked on its next 429", async t => {
+  const { waiting, settled, calls } = await runAtRateLimitWake(t, 0);
   assert.equal(waiting.liveTrace.waitingFor, "rate_limit");
   assert(waiting.liveTrace.active.every(row => !row.quiet));
   assert(waiting.liveTrace.report.events.some(row => row.kind === "retry" && row.resetAt === waiting.rateLimit.resetAt && row.waitedOnce));
-  assert.equal(f.turns.length, 1);
-  await f.host.wait(run.runId);
-  const blocked = read(f).rateLimit;
+  const blocked = settled.rateLimit;
   assert.equal(blocked.state, "blocked");
   assert.equal(blocked.waitedOnce, true);
   assert(Date.parse(blocked.resetAt) > Date.parse(waiting.rateLimit.resetAt));
-  assert.equal(f.turns.length, 2);
-  assert.equal(read(f).usage.modelCalls, 2);
+  assert.equal(blocked.runId, waiting.rateLimit.runId);
+  assert.equal(calls, 2);
+  assert.equal(settled.usage.modelCalls, 2);
+});
+
+test("a live wake just outside the retry window is missed without a second model call", async t => {
+  const { waiting, settled, calls } = await runAtRateLimitWake(t, 251);
+  assert.deepEqual(settled.rateLimit, { ...waiting.rateLimit, state: "missed" });
+  assert.equal(calls, 1);
+  assert.equal(settled.usage.modelCalls, 1);
 });
 
 for (const [description, after, activity] of [
