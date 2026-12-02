@@ -15,7 +15,24 @@ const onMac = { skip: process.platform !== "darwin", timeout: 45_000 };
 const statusPath = "/workspace-file-links/native-v1/status";
 const cwd = fileURLToPath(new URL("..", import.meta.url));
 const loaders = process.execArgv.flatMap((flag, index) => flag === "--require" ? [flag, process.execArgv[index + 1]] : []);
-const bootstrap = 'process.argv.splice(1, 0, "hara"); await import("./dist/cli.js");';
+const bootstrap = `
+  import { fstatSync } from "node:fs";
+  import { registerHooks } from "node:module";
+  function statFd3() { try { return fstatSync(3, { bigint: true }); } catch { return undefined; } }
+  const inherited = statFd3();
+  if (inherited?.isFIFO() && process.argv.includes("--file-links-native-fd")) {
+    registerHooks({ resolve(specifier, context, nextResolve) {
+      if (specifier === "../serve/local-workspace.js") {
+        const current = statFd3();
+        if (current?.isFIFO() && current.ino === inherited.ino && current.dev === inherited.dev)
+          throw new Error("The original writer must be retired before loading the Workspace Host");
+      }
+      return nextResolve(specifier, context);
+    } });
+  }
+  process.argv.splice(1, 0, "hara");
+  await import("./dist/cli.js");
+`;
 
 function fixture(t) {
   const directory = realpathSync.native(mkdtempSync(join(tmpdir(), "hara-native-file-links-")));

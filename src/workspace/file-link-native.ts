@@ -1,5 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { closeSync, fstatSync, lstatSync, realpathSync, writeSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, realpathSync, writeSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 
 export const WORKSPACE_FILE_LINK_NATIVE_FD = 3;
@@ -7,6 +7,43 @@ export const WORKSPACE_FILE_LINK_NATIVE_STATUS = "/workspace-file-links/native-v
 const PROTOCOL = "workspace.file-links.native.v1";
 const SCHEME = "HaraFileLink ";
 const CREDENTIAL = /^wfl1\.[a-f0-9]{64}$/;
+// Darwin sys/fcntl.h. Neither Node nor Bun exports O_CLOEXEC in fs.constants.
+const DARWIN_O_CLOEXEC = 0x01000000;
+
+export interface WorkspaceFileLinkNativePipe {
+  write(frame: Buffer): boolean;
+  close(): void;
+}
+
+function closePipeFd(fd: number): void {
+  try { closeSync(fd); } catch { /* An unusable optional pipe cannot enable file links. */ }
+}
+
+/** Claim before loading the Host. Keep only a close-on-exec duplicate of the inherited writer. */
+export function claimWorkspaceFileLinkNativePipe(fd: typeof WORKSPACE_FILE_LINK_NATIVE_FD): WorkspaceFileLinkNativePipe | undefined {
+  if (process.platform !== "darwin" || fd !== WORKSPACE_FILE_LINK_NATIVE_FD) return;
+  let inherited;
+  try { inherited = fstatSync(fd, { bigint: true }); } catch { return; }
+  if (!inherited.isFIFO()) return;
+  let copy: number | undefined;
+  const close = () => {
+    if (copy === undefined) return;
+    const opened = copy;
+    copy = undefined;
+    closePipeFd(opened);
+  };
+  try {
+    copy = openSync(`/dev/fd/${fd}`, constants.O_WRONLY | DARWIN_O_CLOEXEC);
+    const current = fstatSync(copy, { bigint: true });
+    if (!current.isFIFO() || inherited.dev !== current.dev || inherited.ino !== current.ino) throw new Error();
+    return { close, write(frame) {
+      if (copy === undefined) return false;
+      try { return writeSync(copy, frame) === frame.length; }
+      finally { close(); }
+    } };
+  } catch { close(); return; }
+  finally { closePipeFd(fd); }
+}
 
 function rootIdentity(path: string) {
   const info = lstatSync(path, { bigint: true });
@@ -28,14 +65,9 @@ function singleHeader(request: IncomingMessage, name: string): string | undefine
 
 /** An explicit native spawn hands this one frame to its parent on a dedicated inherited pipe.
  * Default CLI, Dev/Lab, and existing attach start without this private capability. */
-export function offerWorkspaceFileLinkNative(fd: typeof WORKSPACE_FILE_LINK_NATIVE_FD, root: string, instanceId: string, port: number,
+export function offerWorkspaceFileLinkNative(pipe: WorkspaceFileLinkNativePipe, root: string, instanceId: string, port: number,
   permitted: () => boolean) {
-  if (process.platform !== "darwin" || fd !== WORKSPACE_FILE_LINK_NATIVE_FD) return;
-  let inherited = false;
   try {
-    const pipe = fstatSync(fd);
-    if (!pipe.isFIFO()) return;
-    inherited = true;
     if (!permitted()) return;
     const identity = rootIdentity(root);
     const credential = "wfl1." + randomBytes(32).toString("hex");
@@ -43,7 +75,7 @@ export function offerWorkspaceFileLinkNative(fd: typeof WORKSPACE_FILE_LINK_NATI
     const status = Object.freeze({ protocol: PROTOCOL, instanceId, pid: process.pid, port, ...identity });
     const frame = Buffer.from(JSON.stringify({ ...status, credential }) + "\n", "ascii");
     try {
-      if (writeSync(fd, frame) !== frame.length) {
+      if (!pipe.write(frame)) {
         expected.fill(0);
         return;
       }
@@ -74,7 +106,5 @@ export function offerWorkspaceFileLinkNative(fd: typeof WORKSPACE_FILE_LINK_NATI
   } catch {
     // A missing or unusable parent pipe disables file links. No fallback key is published.
     return;
-  } finally {
-    if (inherited) try { closeSync(fd); } catch { /* The optional inherited descriptor was unavailable. */ }
-  }
+  } finally { pipe.close(); }
 }

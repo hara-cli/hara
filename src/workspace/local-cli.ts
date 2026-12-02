@@ -1,12 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { startLocalWorkspaceServe } from "../serve/local-workspace.js";
-import { LocalWorkspaceHost } from "./local-host.js";
+import type { ServeHandle } from "../serve/server.js";
 import { messageBody, text } from "./local-state.js";
 import { ARK_CONTEXT_TRIM_SLICE } from "./real-key-provider.js";
 import { WorkspaceBudgetAdmissionError } from "./tree-budget.js";
 import { homedir, userInfo } from "node:os";
 import { HARA_RUNTIME_VERSION } from "../version.js";
-import { WORKSPACE_FILE_LINK_NATIVE_FD } from "./file-link-native.js";
+import { claimWorkspaceFileLinkNativePipe, WORKSPACE_FILE_LINK_NATIVE_FD } from "./file-link-native.js";
 
 /** Operator-only paths, never accepted from model/RPC. Writes stay under hostHome; discovery and
  * legacy reads use the OS account Home, not the Workspace/SDK/isolated process HOME. */
@@ -44,16 +43,21 @@ export async function mainLocalWorkspaceCli(args: string[], mode?: "workspace"):
   const hostSources = discovered ? { ...discovered, legacySourceHome: process.env.HARA_WORKSPACE_LEGACY_SOURCE_HOME ? discovered.legacySourceHome : undefined } : {};
   if (command === "serve") {
     const port = Number(values.get("--port") ?? 0);
-    const handle = await startLocalWorkspaceServe({ host: "127.0.0.1", port, cwd: root,
-      ...(process.env.HARA_WORKSPACE_DEV_TOKEN ? { token: process.env.HARA_WORKSPACE_DEV_TOKEN } : {}) },
-      { root, mode, ...hostSources, ...(mode ? { backgroundRuntimeDetectionMs: 3000 } : {}),
-        ...(fileLinkFd === undefined ? {} : { fileLinksNativeFd: WORKSPACE_FILE_LINK_NATIVE_FD }),
-        realKeyFile: values.get("--ark-key-file"), realKeySlice: slice, version: HARA_RUNTIME_VERSION, allowedOrigins: ["http://127.0.0.1:1437", "http://localhost:1437", "http://localhost:1420", "http://127.0.0.1:1420"] });
+    const fileLinksNativePipe = fileLinkFd === undefined ? undefined : claimWorkspaceFileLinkNativePipe(WORKSPACE_FILE_LINK_NATIVE_FD);
+    let handle: ServeHandle;
+    try {
+      const { startLocalWorkspaceServe } = await import("../serve/local-workspace.js");
+      handle = await startLocalWorkspaceServe({ host: "127.0.0.1", port, cwd: root,
+        ...(process.env.HARA_WORKSPACE_DEV_TOKEN ? { token: process.env.HARA_WORKSPACE_DEV_TOKEN } : {}) },
+        { root, mode, ...hostSources, ...(mode ? { backgroundRuntimeDetectionMs: 3000 } : {}), fileLinksNativePipe,
+          realKeyFile: values.get("--ark-key-file"), realKeySlice: slice, version: HARA_RUNTIME_VERSION, allowedOrigins: ["http://127.0.0.1:1437", "http://localhost:1437", "http://localhost:1420", "http://127.0.0.1:1420"] });
+    } finally { fileLinksNativePipe?.close(); }
     console.log(JSON.stringify({ type: mode ? "workspace-ready" : "workspace-dev-ready", protocol: 1, capability: mode ? "workspace.v1" : "workspace.local-dev.v2", port: handle.port, syntheticOnly: !mode && !values.has("--ark-key-file") }));
     let stopping = false;
     const stop = () => { if (stopping) return; stopping = true; void handle.close().catch(() => { process.exitCode = 1; }); };
     process.once("SIGTERM", stop); process.once("SIGINT", stop); return;
   }
+  const { LocalWorkspaceHost } = await import("./local-host.js");
   const host = new LocalWorkspaceHost(root, { mode, ...hostSources, interactiveApprovals: false, realKeyFile: values.get("--ark-key-file"), realKeySlice: slice });
   try {
     await host.initialize();
