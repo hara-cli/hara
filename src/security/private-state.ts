@@ -904,7 +904,7 @@ export function writePrivateStateBytesOnceSync(
  */
 export function writePrivateStateFileSync(
   binding: PrivateStateFileBinding,
-  text: string,
+  input: string | ((staging: Pick<Stats, "dev" | "ino" | "birthtimeMs">) => string),
   options: PrivateStateWriteOptions = {},
 ): void {
   privateStateMutations++;
@@ -930,8 +930,13 @@ export function writePrivateStateFileSync(
   if (options.expectedText !== undefined && existing?.text !== options.expectedText) {
     throw new PrivateStateConflictError(`private Hara state file no longer matches the expected version: '${path}'`);
   }
-  const nextHash = observer ? createHash("sha256").update(text).digest("hex") : undefined;
-  if (observer) observe(() => observer.before(path, existing ? createHash("sha256").update(existing.text).digest("hex") : null, nextHash!));
+  const observeText = (text: string): string | undefined => {
+    if (!observer) return;
+    const hash = createHash("sha256").update(text).digest("hex");
+    observe(() => observer.before(path, existing ? createHash("sha256").update(existing.text).digest("hex") : null, hash));
+    return hash;
+  };
+  let nextHash = typeof input === "string" ? observeText(input) : undefined;
   verifyPrivateDirectory(directory);
 
   const temp = join(directory.path, `.hara-private-${process.pid}-${randomUUID()}.tmp`);
@@ -941,8 +946,23 @@ export function writePrivateStateFileSync(
     // `wx` maps to O_WRONLY|O_CREAT|O_EXCL/CREATE_NEW and refuses an already-present symlink or file.
     // Bun's Windows numeric-open compatibility can otherwise turn this valid create into a false ENOENT.
     fd = openSync(temp, "wx", 0o600);
-    assertCurrent();
-    verifyPrivateDirectory(directory);
+    let text: string;
+    if (typeof input === "string") {
+      assertCurrent();
+      verifyPrivateDirectory(directory);
+      text = input;
+    } else {
+      // The trusted producer can seal this exact inode before any record bytes are published.
+      const opened = fstatSync(fd);
+      if (!opened.isFile() || opened.nlink !== 1) throw new Error("unsafe private Hara state staging inode");
+      staged = { dev: opened.dev, ino: opened.ino, mode: opened.mode & 0o777, nlink: 1 };
+      assertCurrent();
+      verifyPrivateDirectory(directory);
+      text = input({ dev: opened.dev, ino: opened.ino, birthtimeMs: opened.birthtimeMs });
+      nextHash = observeText(text);
+      assertCurrent();
+      verifyPrivateDirectory(directory);
+    }
     writeFileSync(fd, text, "utf8");
     tightenPrivateDescriptorMode(fd, 0o600);
     fsyncSync(fd);

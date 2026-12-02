@@ -19,6 +19,7 @@ import { CodexHistoryBoundaries } from "./codex-history-boundary.js";
 import { parseWorkspaceAssistantPreview, type WorkspaceAssistantPreview } from "./assistant-preview.js";
 import { MessageTimingRecorder, type MessageTimingIdentity, type MessageTimingInput, type MessageTimingReport } from "./message-timing.js";
 import { WorkspaceMessageTimingStore } from "./message-timing-store.js";
+import { WorkspaceConversationDiagnostics } from "./conversation-diagnostics.js";
 import { connectionForObjective } from "./connection-effort.js";
 import { queryConnectionCatalog, type ConnectionCatalogQuery } from "./connection-catalog.js";
 import { WorkspaceMcpOwnerReview, type McpOwnerContext } from "./extension-owner-review.js";
@@ -50,7 +51,8 @@ import { isWorkspaceScopedFileTool, WORKSPACE_SCOPED_FILE_TOOLS } from "./scoped
 import { WorkspaceAgentCommandControl, agentCommandIntakeFacts, type AgentCommandIntake, type AgentCommandRunPreparation } from "./agent-command-control.js";
 import type { AgentHubDirectory } from "../agent-hub/contracts.js";
 import { WorkspaceResources } from "./resources.js";
-import { currentWorkspaceResourceBinding, sameWorkspaceResourceBinding, workspaceStateHome, WorkspaceResourceStorage } from "./resource-context.js";
+import { currentWorkspaceResourceBinding, sameWorkspaceResourceBinding, workspaceResourceCommitGuard,
+  workspaceStateHome, WorkspaceResourceStorage } from "./resource-context.js";
 import { isScopedRunConnection, WorkspaceConnectionStoreV2, type ScopedConnection, type ScopedRunConnection } from "./scoped-connections.js";
 import { closedWorkspaceHistory, WorkspaceRecoveryPendingError, WorkspaceConversationStore, type WorkspaceConversation, type WorkspaceUsage } from "./conversations.js";
 import { WorkspaceSessionLease } from "./session-lease.js";
@@ -232,6 +234,7 @@ export class LocalWorkspaceHost {
   private readonly jobs = new Map<string, LocalJob>();
   private readonly lifecycleChanges = new Set<string>();
   private readonly messageTimingEntries = new Map<string, MessageTimingEntry>();
+  private readonly conversationDiagnostics?: WorkspaceConversationDiagnostics;
   private readonly connectionProbes = new Set<string>();
   private readonly pending = new Map<string, PendingApproval>();
   private readonly extensionProposals = new Map<string, { clientId: string; workspaceId: string; generation: string; epoch: number; revision: number; expiresAt: number; change: ExtensionChange; catalogLock: string }>();
@@ -317,6 +320,12 @@ export class LocalWorkspaceHost {
     }
     if (options.mode && (options.realKeyFile || options.realKeySlice)) throw new Error("Workspace mode cannot inherit an acceptance Key lane");
     const opened = openLocalWorkspaceDevRoot(root, options.mode ?? "synthetic"); this.root = opened.root; this.home = opened.home; this.project = opened.project;
+    if (options.mode === "workspace" && process.platform !== "win32") {
+      try {
+        this.conversationDiagnostics = new WorkspaceConversationDiagnostics(this.home);
+        this.conversationDiagnostics.prune();
+      } catch { /* Optional diagnostics cannot delay or prevent Workspace initialization. */ }
+    }
     this.catalog = new LocalWorkspaceCatalog(this.home);
     const reviewHome = options.mcpReviewHome ?? (options.mode === "workspace" ? options.hostHome : undefined) ?? this.home;
     this.mcpOwnerReview = new WorkspaceMcpOwnerReview({ home: reviewHome, sources: () => this.extensionCandidates(),
@@ -1688,7 +1697,7 @@ export class LocalWorkspaceHost {
     catch { /* Optional push; authoritative state stays in the Host. */ }
   }
 
-  private saveRuntimeStages(job: LocalJob, force = false): void {
+  private saveRuntimeStages(job: LocalJob, force = false, archive = true): void {
     if (!job.runtimeStages || !job.stageStore || !force && Date.now() - (job.stageSavedAt ?? 0) < 1000) return;
     if (force && job.stageSavePending) { clearImmediate(job.stageSavePending.handle); job.stageSavePending = undefined; }
     const store = job.stageStore;
@@ -1697,6 +1706,20 @@ export class LocalWorkspaceHost {
     const save = (value: RuntimeStageReport): void => {
       try { store.save(value); job.stageSavedAt = Date.now(); }
       catch { /* Diagnostics are optional; corrupt/changed private state is preserved. */ }
+      const diagnostics = this.conversationDiagnostics;
+      if (!archive || !diagnostics) return;
+      try {
+        job.context.storage.run(() => {
+          if (value.resourceGeneration !== currentWorkspaceResourceBinding()?.generation) return;
+          const timing = this.messageTimingEntries.get(value.attemptId);
+          const attempt = job.value.attempt;
+          diagnostics.save(value, {
+            channelId: job.channelId, timing: timing?.recorder.snapshot(timing.identity),
+            endedAt: attempt?.attemptId === value.attemptId && attempt.runId === value.runId ? attempt.endedAt ?? undefined : undefined,
+            assertScope: workspaceResourceCommitGuard(),
+          });
+        });
+      } catch { /* Archive failures never change an accepted attempt or legacy diagnostics. */ }
     };
     if (force) { save(report); return; }
     if (job.stageSavePending) { job.stageSavePending.report = report; return; }
@@ -3201,7 +3224,7 @@ export class LocalWorkspaceHost {
         const state = job.signal.aborted ? "cancelled" : job.outcome?.status === "error" ? "error"
           : job.value.task?.status === "completed" ? "completed" : "blocked";
         job.runtimeStages?.finish(state, state === "error" ? runtimeStageErrorKind(job.outcome?.status === "error" ? job.outcome.error : job.error) : undefined);
-        this.saveRuntimeStages(job, true);
+        this.saveRuntimeStages(job, true, drained);
       } catch { /* A diagnostic failure never rewrites the task outcome. */ }
       if (job.liveTraceTimer) {
         clearInterval(job.liveTraceTimer);
