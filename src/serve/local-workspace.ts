@@ -35,13 +35,16 @@ import { isAgentRuntimeId } from "../agent-runtime/bindings.js";
 import type { ExtensionCatalogProvider } from "../workspace/extension-catalog.js";
 import type { WorkspaceAgentPersonaInput } from "../workspace/agents.js";
 import { MediaImportSessions, parseMediaImportChunk } from "../workspace/media-import.js";
+import { offerWorkspaceFileLinkNative, WORKSPACE_FILE_LINK_NATIVE_FD, WORKSPACE_FILE_LINK_NATIVE_STATUS } from "../workspace/file-link-native.js";
 
 const CAPABILITY = "workspace.local-dev.v2";
 function tokenMatches(actual: unknown, expected: string): boolean {
   if (typeof actual !== "string" || !/^[a-f0-9]{64}$/.test(actual) || actual.length !== expected.length) return false;
   return timingSafeEqual(Buffer.from(actual), Buffer.from(expected));
 }
-export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: string; version: string; mode?: "workspace"; hostHome?: string; discoveryHome?: string; legacySourceHome?: string; credentialVault?: CredentialVault; asyncCredentialVault?: AsyncCredentialVault; credentialStorageDescriptor?: CredentialStorageDescriptor; defaultRuntimeRole?: WorkspaceDefaultRuntimeRole; realKeyFile?: string; realKeySlice?: ArkAcceptanceSlice; allowedOrigins?: readonly string[]; providerFactory?: LocalWorkspaceProviderFactory; extensionCatalog?: ExtensionCatalogProvider; reviewedMcpSources?: () => readonly ReviewedMcpSource[]; mcpReviewHome?: string; mcpLaunchCandidate?: WorkspaceMcpLaunchProvider; runtimeInstallerOptions?: ConstructorParameters<typeof WorkspaceRuntimeInstaller>[1]; backgroundRuntimeDetectionMs?: number; mediaImportIdleMs?: number; agentBoundaries?: { commandControl?: boolean; lifecycleControl?: boolean; routing?: AgentRoutingHostOptions; ownerCredential: string; maxCommandLifetimeMs?: number; externalDirectory?: AgentHubDirectory } }): Promise<ServeHandle> {
+export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: string; version: string; mode?: "workspace"; hostHome?: string; discoveryHome?: string; legacySourceHome?: string; credentialVault?: CredentialVault; asyncCredentialVault?: AsyncCredentialVault; credentialStorageDescriptor?: CredentialStorageDescriptor; defaultRuntimeRole?: WorkspaceDefaultRuntimeRole; realKeyFile?: string; realKeySlice?: ArkAcceptanceSlice; allowedOrigins?: readonly string[]; providerFactory?: LocalWorkspaceProviderFactory; extensionCatalog?: ExtensionCatalogProvider; reviewedMcpSources?: () => readonly ReviewedMcpSource[]; mcpReviewHome?: string; mcpLaunchCandidate?: WorkspaceMcpLaunchProvider; runtimeInstallerOptions?: ConstructorParameters<typeof WorkspaceRuntimeInstaller>[1]; backgroundRuntimeDetectionMs?: number; mediaImportIdleMs?: number;
+  fileLinksNativeFd?: typeof WORKSPACE_FILE_LINK_NATIVE_FD;
+  agentBoundaries?: { commandControl?: boolean; lifecycleControl?: boolean; routing?: AgentRoutingHostOptions; ownerCredential: string; maxCommandLifetimeMs?: number; externalDirectory?: AgentHubDirectory } }): Promise<ServeHandle> {
   if (opts.host !== "127.0.0.1" || !Number.isSafeInteger(opts.port) || opts.port < 0 || opts.port > 65535) throw new Error("Workspace Dev listens only on explicit IPv4 loopback");
   if (input.agentBoundaries?.lifecycleControl && !input.agentBoundaries.commandControl) throw new AgentBoundaryContractError("AUTHORITY_UNVERIFIED", "lifecycle.bootstrap");
   if (input.agentBoundaries?.routing && !input.agentBoundaries.lifecycleControl) throw new AgentBoundaryContractError("AUTHORITY_UNVERIFIED", "routing.bootstrap");
@@ -60,6 +63,7 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
   };
   const clients = new Map<WebSocket, Client>();
   let closing = false;
+  let nativeFileLinks: ReturnType<typeof offerWorkspaceFileLinkNative>;
   const capability = input.mode === "workspace" ? "workspace.v1" : CAPABILITY;
   const host = new LocalWorkspaceHost(input.root, { boundaryCommandControl: input.agentBoundaries?.commandControl, boundaryLifecycleControl: input.agentBoundaries?.lifecycleControl, boundaryTransports, boundaryRouting: input.agentBoundaries?.routing, boundaryMaxCommandLifetimeMs: input.agentBoundaries?.maxCommandLifetimeMs, boundaryExternalDirectory: input.agentBoundaries?.externalDirectory, mode: input.mode, hostHome: input.hostHome, discoveryHome: input.discoveryHome, legacySourceHome: input.legacySourceHome, credentialVault: input.credentialVault,
     asyncCredentialVault: input.asyncCredentialVault, credentialStorageDescriptor: input.credentialStorageDescriptor, defaultRuntimeRole: input.defaultRuntimeRole, realKeyFile: input.realKeyFile, realKeySlice: input.realKeySlice, providerFactory: input.providerFactory, extensionCatalog: input.extensionCatalog, reviewedMcpSources: input.reviewedMcpSources, mcpReviewHome: input.mcpReviewHome, mcpLaunchCandidate: input.mcpLaunchCandidate, runtimeInstallerOptions: input.runtimeInstallerOptions, backgroundRuntimeDetectionMs: input.backgroundRuntimeDetectionMs, onChange(event) {
@@ -84,6 +88,11 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
   const server = createServer((request, response) => {
     response.setHeader("Cache-Control", "no-store"); response.setHeader("X-Content-Type-Options", "nosniff");
     response.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+    if (!closing && request.method === "GET" && request.url === WORKSPACE_FILE_LINK_NATIVE_STATUS && nativeFileLinks?.accepts(request)) {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify(nativeFileLinks.status));
+      return;
+    }
     const match = /^\/workspace-media\/([a-f0-9]{64})(\/path)?$/u.exec(request.url ?? "");
     const authorization = request.headers.authorization;
     if (closing || !match || !authorization?.startsWith("Bearer ") || !tokenMatches(authorization.slice(7), token) || !["GET", "HEAD"].includes(request.method ?? "")) {
@@ -118,6 +127,10 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
   try { writePrivateStateFileSync(receiptFile, JSON.stringify(receipt) + "\n", { expectedMissing: true }); }
   catch (error) { wss.close(); server.close(); await host.close(); throw error; }
   const ownedReceipt = readPrivateStateFileSnapshotSync(receiptFile.path, 4096)!;
+  if (input.fileLinksNativeFd !== undefined) {
+    nativeFileLinks = offerWorkspaceFileLinkNative(input.fileLinksNativeFd, host.root, receipt.instanceId, port,
+      () => input.mode === "workspace" && !input.agentBoundaries && !host.hasProtectedAgentCommands());
+  }
   const dispatchMethod = async (client: Client, method: string, params: unknown, rpcId: string | number, receivedAt: number): Promise<unknown> => {
     if (!plain(params)) throw new Error("invalid Workspace RPC parameters");
     if (method === "initialize") {
@@ -688,6 +701,7 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
   host.startScheduler();
   return { port, token, async close() {
     if (closing) return; closing = true; mediaImports.close(); boundaryTransports?.close();
+    nativeFileLinks?.close();
     await host.close();
     for (const client of clients.keys()) client.terminate();
     await new Promise<void>(resolve => wss.close(() => resolve()));

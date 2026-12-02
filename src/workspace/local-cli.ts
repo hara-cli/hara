@@ -6,6 +6,7 @@ import { ARK_CONTEXT_TRIM_SLICE } from "./real-key-provider.js";
 import { WorkspaceBudgetAdmissionError } from "./tree-budget.js";
 import { homedir, userInfo } from "node:os";
 import { HARA_RUNTIME_VERSION } from "../version.js";
+import { WORKSPACE_FILE_LINK_NATIVE_FD } from "./file-link-native.js";
 
 /** Operator-only paths, never accepted from model/RPC. Writes stay under hostHome; discovery and
  * legacy reads use the OS account Home, not the Workspace/SDK/isolated process HOME. */
@@ -26,10 +27,14 @@ export async function mainLocalWorkspaceCli(args: string[], mode?: "workspace"):
   for (let index = 1; index < args.length; index++) {
     const key = args[index]!;
     if (key === "--resume" && !resume) { resume = true; continue; }
-    if (!["--root", "--port", "--workspace", "--agent", "--message", "--request-id", "--ark-key-file", "--ark-slice"].includes(key) || values.has(key) || index + 1 >= args.length) throw new Error("invalid Workspace Dev option");
+    if (!["--root", "--port", "--workspace", "--agent", "--message", "--request-id", "--ark-key-file", "--ark-slice", "--file-links-native-fd"].includes(key)
+      || values.has(key) || index + 1 >= args.length) throw new Error("invalid Workspace Dev option");
     values.set(key, args[++index]!);
   }
   const root = values.get("--root"); if (!text(root, 4096)) throw new Error("explicit --root private fixture directory is required");
+  const fileLinkFd = values.get("--file-links-native-fd");
+  if (fileLinkFd !== undefined && (command !== "serve" || mode !== "workspace" || process.platform !== "darwin"
+    || fileLinkFd !== String(WORKSPACE_FILE_LINK_NATIVE_FD))) throw new Error("invalid Workspace native file link bootstrap");
   if (mode && (values.has("--ark-key-file") || values.has("--ark-slice"))) throw new Error("Workspace mode cannot import acceptance credentials");
   const slice = values.get("--ark-slice");
   if (slice !== undefined && (slice !== ARK_CONTEXT_TRIM_SLICE || !values.has("--ark-key-file"))) throw new Error("invalid explicit real-key slice");
@@ -41,7 +46,9 @@ export async function mainLocalWorkspaceCli(args: string[], mode?: "workspace"):
     const port = Number(values.get("--port") ?? 0);
     const handle = await startLocalWorkspaceServe({ host: "127.0.0.1", port, cwd: root,
       ...(process.env.HARA_WORKSPACE_DEV_TOKEN ? { token: process.env.HARA_WORKSPACE_DEV_TOKEN } : {}) },
-      { root, mode, ...hostSources, ...(mode ? { backgroundRuntimeDetectionMs: 3000 } : {}), realKeyFile: values.get("--ark-key-file"), realKeySlice: slice, version: HARA_RUNTIME_VERSION, allowedOrigins: ["http://127.0.0.1:1437", "http://localhost:1437", "http://localhost:1420", "http://127.0.0.1:1420"] });
+      { root, mode, ...hostSources, ...(mode ? { backgroundRuntimeDetectionMs: 3000 } : {}),
+        ...(fileLinkFd === undefined ? {} : { fileLinksNativeFd: WORKSPACE_FILE_LINK_NATIVE_FD }),
+        realKeyFile: values.get("--ark-key-file"), realKeySlice: slice, version: HARA_RUNTIME_VERSION, allowedOrigins: ["http://127.0.0.1:1437", "http://localhost:1437", "http://localhost:1420", "http://127.0.0.1:1420"] });
     console.log(JSON.stringify({ type: mode ? "workspace-ready" : "workspace-dev-ready", protocol: 1, capability: mode ? "workspace.v1" : "workspace.local-dev.v2", port: handle.port, syntheticOnly: !mode && !values.has("--ark-key-file") }));
     let stopping = false;
     const stop = () => { if (stopping) return; stopping = true; void handle.close().catch(() => { process.exitCode = 1; }); };
