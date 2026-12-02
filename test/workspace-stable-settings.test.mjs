@@ -75,9 +75,10 @@ test("denied old-Key cleanup is persisted, revoked immediately and explicitly re
  const storage=resource(),memory=new MemoryCredentialVault();let deny=true;
  const vault={get:ref=>memory.get(ref),set:(ref,key)=>memory.set(ref,key),remove(ref){if(deny)throw new Error("fixture Keychain denied");memory.remove(ref);}};
  const store=new WorkspaceSecureConnections(storage,vault),row=await store.add(input(),0),binding=store.capture();
- await store.edit(row.id,{...input(),apiKey:""},1);await assert.rejects(()=>store.resolve(binding),/generation unavailable/);
+ const rotatedKey=fakeKey+"-rotated";
+ await store.edit(row.id,{...input(),apiKey:rotatedKey},1);await assert.rejects(()=>store.resolve(binding),/generation unavailable/);
  const resumed=new WorkspaceSecureConnections(storage,vault);assert.equal(resumed.list().connections[0].cleanupPending,true);
- deny=false;await resumed.cleanupCredentials(row.id,resumed.list().revision);assert.equal(resumed.list().connections[0].cleanupPending,false);assert.equal((await resumed.resolve(resumed.capture())).apiKey,fakeKey);
+ deny=false;await resumed.cleanupCredentials(row.id,resumed.list().revision);assert.equal(resumed.list().connections[0].cleanupPending,false);assert.equal((await resumed.resolve(resumed.capture())).apiKey,rotatedKey);
  deny=true;await resumed.revoke(row.id,resumed.list().revision);assert.throws(()=>resumed.capture());assert.equal(resumed.list().connections[0].cleanupPending,true);
  deny=false;await resumed.cleanupCredentials(row.id,resumed.list().revision);assert.equal(resumed.list().connections[0].cleanupPending,false);
 });
@@ -89,8 +90,9 @@ test("post-commit backup failure never deletes a new credential referenced by du
  // Rotate under the same uncertain post-commit boundary; neither the new key nor the pending old
  // cleanup may be lost. A later explicit action can clean the retired generation.
  backups=0;fs.linkSync=function(from,to){if(to===backup&&++backups===2)throw new Error("fixture backup commit denied");return original.apply(this,arguments);};syncBuiltinESMExports();
- try {await store.edit(store.list().connections[0].id,{...input(),apiKey:""},store.list().revision);}finally{fs.linkSync=original;syncBuiltinESMExports();}
- assert.equal((await store.resolve(store.capture())).apiKey,fakeKey);assert.equal(store.list().connections[0].cleanupPending,true);
+ const rotatedKey=fakeKey+"-rotated";
+ try {await store.edit(store.list().connections[0].id,{...input(),apiKey:rotatedKey},store.list().revision);}finally{fs.linkSync=original;syncBuiltinESMExports();}
+ assert.equal((await store.resolve(store.capture())).apiKey,rotatedKey);assert.equal(store.list().connections[0].cleanupPending,true);
 });
 test("legacy source preview accepts readonly public config, rejects writable/hard-linked config and excludes the current workspace source",()=>{
  const home=dir(),path=join(home,".hara/config.json");fs.mkdirSync(dirname(path),{recursive:true,mode:0o700});fs.writeFileSync(path,JSON.stringify(input()),{mode:0o600});const catalog=new LegacyConnectionCatalog(home,new MemoryCredentialVault());

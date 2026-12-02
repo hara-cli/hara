@@ -18,9 +18,13 @@ namespace. Host Home for discovery/import is separate from the private runtime/S
   or cross-scope connection is selected as fallback. Storage authority checks remain fail-closed.
 - Keychain service `tech.nanhara.hara.workspace.credentials.v1` is fixed; accounts bind scope, connection
   and credential generation. Never put real Keys in JSON, browser storage, logs, snapshots or argv.
-- `activeConnectionId` (RPC alias `defaultConnectionId`) selects new runs only. Editing rotates the
-  generation, blank Key preserves the credential. Deletion invalidates the old run and chooses the
-  oldest remaining active connection, then ID, or none. Never fall back to another scope.
+- `activeConnectionId` (RPC alias `defaultConnectionId`) selects new runs only. Edits to name,
+  default model or reasoning with a blank Key and the same provider and endpoint retain the
+  connection revision and credential generation. They advance the settings revision, and new
+  runs pick up the new defaults. An invalid or missing credential keeps that status on these
+  edits. An explicit Key, provider change or endpoint change rotates the generation. Deletion
+  invalidates the old run and selects the oldest remaining active
+  connection, then ID, or none. Never fall back to another scope.
 - Known legacy files offer metadata previews. Confirmed import copies one credential into the selected
   space with a deduplicated source revision; unsafe/unsupported sources remain untouched.
 - Persist retired keyRefs before cleanup. Denial/crash leaves explicit retryable cleanup via
@@ -46,6 +50,14 @@ namespace. Host Home for discovery/import is separate from the private runtime/S
   same-round batches. Skills grant no shell, fork execution, binary assets, global paths or credentials.
 
 ## Schedules and verification limits
+
+Chat-created schedules keep their original route, credential generation, model and reasoning.
+`workspace.features.list` reports a blocked occurrence's `scheduler.runs[].reason` as
+`chat_connection_changed` when the active connection revision or generation changed, or
+`chat_connection_unavailable` when the bound connection or credential cannot be resolved.
+Conversation/Agent/Runtime anchor failures retain their own reasons. The occurrence has no run ID
+when dispatch was refused. Schedules created in settings or an Agent page resolve the current
+connection when triggered.
 
 The visible scoped schedules panel manages plan data, not a second scheduler. Real old schedules remain
 untouched. The fixture-only offline migration backs up bytes, preserves schedule/enablement and existing

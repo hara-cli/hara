@@ -8,8 +8,13 @@ import type { WorkspaceFeatures, WorkspaceSchedule } from "./features.js";
 interface ScheduleRun { id: string; scheduleId: string; definitionHash: string; requestId: string; occurredAt: number; runId: string | null;
   state: "running" | "completed" | "blocked" | "unknown"; reason: string | null }
 interface State { revision: number; resourceBinding: WorkspaceResourceBinding; enabled: boolean; migratedEnabled: boolean; runs: ScheduleRun[] }
+export type ChatScheduleBlockReason = "chat_anchor_unavailable" | "chat_agent_missing" | "chat_runtime_changed"
+  | "chat_conversation_missing" | "chat_connection_changed" | "chat_connection_unavailable";
+export class ChatScheduleAdmissionError extends Error {
+  constructor(readonly reason: ChatScheduleBlockReason) { super(reason); }
+}
 interface Executor { available(agentId: string): boolean; execute(agentId: string, task: string, requestId: string, row: WorkspaceSchedule): Promise<{ runId: string; completed: boolean }>;
-  validateAnchor?(row: WorkspaceSchedule): string | null | Promise<string | null>;
+  validateAnchor?(row: WorkspaceSchedule): ChatScheduleBlockReason | null | Promise<ChatScheduleBlockReason | null>;
   executeLegacy?(row: WorkspaceSchedule, requestId: string): Promise<{ runId: string; completed: boolean; unknown?: boolean }> }
 /** Durable claim precedes execution. Unknown/crashed claims never auto-replay; no global cron fallback. */
 export class WorkspaceScheduler {
@@ -75,6 +80,7 @@ export class WorkspaceScheduler {
           this.finish(run.id, unknown ? "unknown" : result.completed ? "completed" : "blocked", result.runId, unknown ? "execution_outcome_unconfirmed" : result.completed ? null : "task_not_completed");
         } catch (error) {
           if (error instanceof WorkspaceRecoveryPendingError) this.finish(run.id, "blocked", null, "read_only_recovery");
+          else if (error instanceof ChatScheduleAdmissionError) this.finish(run.id, "blocked", null, error.reason);
           else this.finish(run.id, "unknown", null, "execution_outcome_unconfirmed");
         }
       }

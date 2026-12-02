@@ -51,7 +51,7 @@ import { WorkspaceAgentCommandControl, agentCommandIntakeFacts, type AgentComman
 import type { AgentHubDirectory } from "../agent-hub/contracts.js";
 import { WorkspaceResources } from "./resources.js";
 import { currentWorkspaceResourceBinding, sameWorkspaceResourceBinding, workspaceStateHome, WorkspaceResourceStorage } from "./resource-context.js";
-import { WorkspaceConnectionStoreV2, type ScopedConnection, type ScopedRunConnection } from "./scoped-connections.js";
+import { isScopedRunConnection, WorkspaceConnectionStoreV2, type ScopedConnection, type ScopedRunConnection } from "./scoped-connections.js";
 import { closedWorkspaceHistory, WorkspaceRecoveryPendingError, WorkspaceConversationStore, type WorkspaceConversation, type WorkspaceUsage } from "./conversations.js";
 import { WorkspaceSessionLease } from "./session-lease.js";
 import { compactWorkspaceRoster, prepareWorkspaceManagementContext } from "./management-context.js";
@@ -107,7 +107,7 @@ import { workspaceSkillTool } from "./skills.js";
 import { isWorkspaceOperationSkill, withWorkspaceOperationSkill, workspaceOperationSkill } from "./operation-cards.js";
 import { WorkspaceLocalChannels } from "./local-channels.js";
 import { assertChannelAutonomyProductionDispatch } from "./channel-autonomy.js";
-import { WorkspaceScheduler } from "./scheduler.js";
+import { ChatScheduleAdmissionError, type ChatScheduleBlockReason, WorkspaceScheduler } from "./scheduler.js";
 import { parseChatScheduleTime } from "./chat-schedule.js";
 import type { WorkspaceSchedule } from "./features.js";
 import { legacyPolicyAllowsTool } from "./legacy-role-policy.js";
@@ -628,11 +628,11 @@ export class LocalWorkspaceHost {
     context.legacyBusiness = this.options.legacyBusinessFactory?.({ storage, features: context.features, resources: folders })
       ?? new WorkspaceLegacyBusiness(storage, context.features, folders, { commands: { authorize: () => undefined,
         async launch() { throw new Error("Explicit legacy Host authority required"); } }, notifications: { authorize: () => undefined } });
-    const chatAnchorReason = async (row: WorkspaceSchedule): Promise<string | null> => {
+    const chatAnchorReason = async (row: WorkspaceSchedule): Promise<ChatScheduleBlockReason | null> => {
       if (row.source !== "chat") return null;
       const anchor = row.definition.anchor;
       if (!plain(anchor) || anchor.workspaceId !== workspaceId || anchor.agentId !== row.definition.agentId || typeof anchor.conversationId !== "string"
-        || typeof anchor.messageId !== "string" || typeof anchor.runtimeId !== "string") return "chat_anchor_unavailable";
+        || typeof anchor.messageId !== "string" || typeof anchor.runtimeId !== "string" || !isScopedRunConnection(anchor.connection)) return "chat_anchor_unavailable";
       const agent = resources.agents.get(anchor.agentId as string);
       if (!agent || agent.state !== "active") return "chat_agent_missing";
       if (agent.runtime.id !== anchor.runtimeId || agent.configRevision !== anchor.configRevision || agent.agentEpoch !== anchor.agentEpoch) return "chat_runtime_changed";
@@ -641,8 +641,12 @@ export class LocalWorkspaceHost {
         if (channelId && !this.localChannels(workspaceId).get(channelId).memberIds.includes(agent.agentId)) return "chat_conversation_missing";
         const store = new WorkspaceConversationStore(storage, agent.agentId, channelId);
         if (store.sessionId !== anchor.conversationId || !store.read().requests.some(request => request.requestId === anchor.messageId)) return "chat_conversation_missing";
-        await this.resolveConnection(workspaceId, context, anchor.connection as ScopedRunConnection);
       } catch { return "chat_conversation_missing"; }
+      try { await this.resolveScheduledConnection(workspaceId, context, anchor.connection); }
+      catch (error) {
+        if (error instanceof ChatScheduleAdmissionError) return error.reason;
+        throw error;
+      }
       return null;
     };
     context.scheduler = new WorkspaceScheduler(storage, context.features, {
@@ -650,7 +654,8 @@ export class LocalWorkspaceHost {
       available: agentId => !this.closing && !this.updateLease && !this.lifecycleChanges.has(JSON.stringify([workspaceId, agentId])) && Boolean(resources.agents.get(agentId)?.state === "active")
         && ![...this.jobs.values()].some(job => !job.closed && job.workspaceId === workspaceId && job.agentId === agentId),
       execute: async (agentId, task, requestId, row) => {
-        if (await chatAnchorReason(row)) return { runId: "", completed: false };
+        const reason = await chatAnchorReason(row);
+        if (reason) throw new ChatScheduleAdmissionError(reason);
         const anchor = row.source === "chat" && plain(row.definition.anchor) ? row.definition.anchor : null;
         const channelId = anchor && typeof anchor.channelId === "string" ? anchor.channelId : undefined;
         const accepted = await this.start(`schedule:${workspaceId}`, workspaceId, agentId, task, requestId, false, undefined, undefined,
@@ -1202,6 +1207,19 @@ export class LocalWorkspaceHost {
   private resolveConnection(workspaceId: string, context: WorkspaceHostContext, binding: ScopedRunConnection, call?: CredentialCall) {
     return context.connections instanceof WorkspaceSecureConnections
       ? context.connections.resolve(binding, call ?? this.credentialCall(workspaceId, context)) : context.connections.resolve(binding);
+  }
+  private async resolveScheduledConnection(workspaceId: string, context: WorkspaceHostContext, binding: ScopedRunConnection, call?: CredentialCall) {
+    try { return await this.resolveConnection(workspaceId, context, binding, call); }
+    catch {
+      // If the run's own admission changed, leave its original failure path in control.
+      call?.assertCurrent?.();
+      let row;
+      try { row = context.connections.list().connections.find(item => item.id === binding.connectionId); }
+      catch { /* Unreadable connection settings also prevent dispatch. */ }
+      const changed = row?.status === "active" && (row.credentialGeneration !== binding.credentialGeneration
+        || row.revision !== binding.connectionRevision);
+      throw new ChatScheduleAdmissionError(changed ? "chat_connection_changed" : "chat_connection_unavailable");
+    }
   }
   private connectionSource(workspaceId: string) { return this.context(workspaceId).storage.run(() => join(workspaceStateHome(), ".hara/workspace-connections-v2.json")); }
   legacyConnections(workspaceId: string) { return this.legacy?.list(this.connectionSource(workspaceId)) ?? []; }
@@ -2611,10 +2629,13 @@ export class LocalWorkspaceHost {
       };
       // The legacy Lab path stays synchronous through publication. Workspace credentials are
       // resolved under the frozen lease and re-fenced before even constructing a provider.
-      const connection = context.connections instanceof WorkspaceSecureConnections
-        ? await context.connections.resolve(binding.connection, this.credentialCall(workspaceId, context, { assertCurrent: checkAdmission }))
-        : context.connections.resolve(binding.connection);
-      if (context.connections instanceof WorkspaceSecureConnections) checkAdmission();
+      const admissionCredentialCall = context.connections instanceof WorkspaceSecureConnections
+        ? this.credentialCall(workspaceId, context, { assertCurrent: checkAdmission }) : undefined;
+      const connection = scheduledConnection ? await this.resolveScheduledConnection(workspaceId, context, binding.connection, admissionCredentialCall)
+        : context.connections instanceof WorkspaceSecureConnections
+          ? await context.connections.resolve(binding.connection, admissionCredentialCall)
+          : context.connections.resolve(binding.connection);
+      if (admissionCredentialCall) checkAdmission();
       if (previousConnectionBinding) prepareWorkspaceCompletionConnectionReplacement(context.storage, previousConnectionBinding, binding, completionRecovery);
       const providerConnection = connectionForObjective(connection, binding.connection, task.objective);
       const workspaceProxy = this.options.mode === "workspace" && !this.options.providerFactory

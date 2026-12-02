@@ -97,6 +97,10 @@ test("observed authentication rejection marks only the frozen credential generat
   const store = new WorkspaceSecureConnections(storage, new MemoryCredentialVault()), input = { label: "Fixture", provider: "openai", baseURL: "https://example.invalid/v1", defaultModel: "fixture", apiKey: secret };
   const added = await store.add(input, 0), binding = store.capture(); store.markCredentialInvalid(binding);
   assert.equal(store.list().defaultConnectionId, null); assert.equal(store.list().connections[0].keyState, "invalid"); assert.throws(() => store.capture());
-  await store.edit(added.id, { ...input, apiKey: "" }, store.list().revision); assert.equal(store.list().connections[0].keyState, "saved");
+  await store.edit(added.id, { ...input, label: "Renamed", apiKey: "" }, store.list().revision);
+  assert.equal(store.list().connections[0].keyState, "invalid");
+  assert.equal(store.list().connections[0].credentialGeneration, binding.credentialGeneration);
+  await store.edit(added.id, { ...input, label: "Renamed", apiKey: secret + "-rotated" }, store.list().revision);
+  assert.equal(store.list().connections[0].keyState, "saved");
   store.markCredentialInvalid(binding); assert.equal(store.list().connections[0].keyState, "saved"); assert.equal(JSON.stringify(store.list()).includes(secret), false);
 });

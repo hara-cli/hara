@@ -217,19 +217,28 @@ export class WorkspaceSecureConnections {
     const metadata = checked(value), state = this.document.read(), row = state.value.connections.find(item => item.id === id && item.status === "active");
     this.requireWritable(state, expected);
     if (!row || !plain(value)) throw new Error("Connection changed; refresh before editing");
-    const key = value.apiKey === "" || value.apiKey === undefined ? row.credentialMissing ? undefined : await this.vault.get(row.keyRef, call) : value.apiKey;
+    const keepKey = value.apiKey === "" || value.apiKey === undefined;
+    const defaultReasoning = Object.hasOwn(value, "defaultReasoning") ? metadata.defaultReasoning ?? null
+      : metadata.defaultModel === row.defaultModel ? row.defaultReasoning ?? null
+      : defaultEffortForLevels(connectionModelEfforts(metadata, metadata.defaultModel)) as ScopedConnection["defaultReasoning"];
+    const publish = (next: Metadata) => this.document.update(expected, current => ({ ...current,
+      connections: current.connections.map(item => item.id === id ? next : item),
+    }), () => assertCredentialCall(call));
+    if (keepKey && metadata.provider === row.provider && metadata.baseURL === row.baseURL) {
+      // Runs and chat schedules freeze model and reasoning. Only the settings document
+      // revision advances for these edits; the bound route and credential stay valid.
+      publish({ ...row, ...metadata, defaultReasoning, updatedAt: new Date().toISOString() });
+      return;
+    }
+    const key = keepKey ? row.credentialMissing ? undefined : await this.vault.get(row.keyRef, call) : value.apiKey;
     if (!validCredentialKey(key)) throw new CredentialVaultError("credential_unreadable");
     assertCredentialCall(call); this.requireWritable(this.document.read(), expected);
     const generation = "gen_" + randomUUID(), ref = this.ref(id, generation);
     const retiredKeyRefs = [...new Set([...(row.retiredKeyRefs ?? []), ...(row.credentialMissing ? [] : [row.keyRef])])];
     if (retiredKeyRefs.length > 256) throw new CredentialVaultError("unavailable");
-    const next: Metadata = { ...row, ...metadata, defaultReasoning: Object.hasOwn(value, "defaultReasoning") ? metadata.defaultReasoning ?? null
-      : metadata.defaultModel === row.defaultModel ? row.defaultReasoning ?? null
-      : defaultEffortForLevels(connectionModelEfforts(metadata, metadata.defaultModel)) as ScopedConnection["defaultReasoning"],
+    const next: Metadata = { ...row, ...metadata, defaultReasoning,
       keyRef: ref, credentialInvalid: false, credentialMissing: false, retiredKeyRefs, credentialGeneration: generation, revision: row.revision + 1, updatedAt: new Date().toISOString() };
-    const saved = await this.writeNew([{ ref, key }], call, () => this.document.update(expected, current => ({ ...current,
-      connections: current.connections.map(item => item.id === id ? next : item),
-    }), () => assertCredentialCall(call)));
+    const saved = await this.writeNew([{ ref, key }], call, () => publish(next));
     this.onGenerationChanged?.(id);
     try { await this.cleanupRetired(id, saved.revision, call); }
     catch { /* The new generation is published. Existing cleanupPending flags the old refs. */ }
