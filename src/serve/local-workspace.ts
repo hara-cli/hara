@@ -136,6 +136,7 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
     if (method === "initialize") {
       // Every reauthentication first retires the old connection authority, including failures.
       boundaryTransports?.disconnect(client.boundaryTransport); client.boundaryTransport = undefined; client.initialized = false; client.credentialEpoch++;
+      host.invalidateFileLinkView(client.id);
       host.setFolderAccessCapability(client.id, false);
       host.setLiveTraceCapability(client.id, false);
       host.setPausedCloseoutCapability(client.id, false);

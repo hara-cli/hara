@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { accessSync, constants, lstatSync, readdirSync, realpathSync } from "node:fs";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { homedir } from "node:os";
 import { readVerifiedRegularFileSnapshotSync } from "../fs-read.js";
 import { isPersistentFileId, serializePersistentFileId, type PersistentFileId } from "../fs-identity.js";
@@ -9,6 +9,8 @@ import { lexicalSensitiveFileReason } from "../security/sensitive-files.js";
 import { exact, plain, positive, text, UUID, WorkspaceJsonState } from "./local-state.js";
 import type { WorkspaceResourceStorage } from "./resource-context.js";
 import { WorkspaceFolderReadAccessDenied } from "./folder-reference.js";
+import { workspaceFileLinkPathComponents } from "./file-link-source.js";
+import { isFolderCredentialFile } from "./folder-model-safety.js";
 
 export const FOLDER_GRANTS_CAPABILITY = "workspace.folder-grants.read.v1";
 const MAX_GRANTS = 24;
@@ -58,6 +60,8 @@ function contains(root: string, candidate: string): boolean {
   const tail = relative(root, candidate);
   return tail === "" || (!isAbsolute(tail) && tail !== ".." && !tail.startsWith(".." + sep));
 }
+
+function fileLinkFold(path: string): string { return path.normalize("NFC").toLowerCase(); }
 
 function safeComponents(parts: string[]): boolean {
   return parts.every(part => part && !part.startsWith(".") && !/[. ]$/.test(part)
@@ -119,7 +123,8 @@ function folderUnavailable(): Error {
 export class WorkspaceFolderGrants {
   private readonly state: WorkspaceJsonState<GrantState>;
 
-  constructor(storage: WorkspaceResourceStorage, private readonly hostRoot: string, private readonly accountHome = homedir()) {
+  constructor(storage: WorkspaceResourceStorage, private readonly hostRoot: string, private readonly accountHome = homedir(),
+    private readonly onGrantChange?: () => void) {
     this.state = new WorkspaceJsonState(storage, "folder-grants.json", parseGrants, () => ({ revision: 1, grants: [] }));
   }
 
@@ -170,6 +175,28 @@ export class WorkspaceFolderGrants {
     catch { return []; }
   }
 
+  /** Authority and root identity only. Native code supplies the no-follow leaf observation. */
+  fileLinkTarget(agentId: string, absolutePath: string) {
+    if (process.platform !== "darwin" || !absolutePath.startsWith("/") || !workspaceFileLinkPathComponents(absolutePath)
+      || lexicalSensitiveFileReason(absolutePath.normalize("NFC")) || isFolderCredentialFile(absolutePath)) return;
+    const folded = fileLinkFold(absolutePath);
+    if (contains(fileLinkFold(this.hostRoot), folded)) return;
+    try {
+      return this.state.withReadLock(() => {
+        const { revision, grants } = this.state.read();
+        const matches = grants.filter(grant => grant.agentId === agentId && contains(fileLinkFold(grant.path), folded));
+        if (matches.length !== 1) return;
+        const grant = matches[0]!;
+        const components = workspaceFileLinkPathComponents(relative(grant.path, absolutePath));
+        if (!components || !safeComponents(components) || join(grant.path, ...components) !== absolutePath) return;
+        const root = this.assertRoot(grant);
+        if (root.memoryEngine || root.engineAliases.some(alias => contains(fileLinkFold(alias), folded))) return;
+        return { grantId: grant.id, grantRevision: revision, root: root.path, rootLabel: basename(root.path), components,
+          volumeId: root.volumeId.slice("apfs:".length), rootDevice: String(root.dev), rootInode: String(root.inode) };
+      });
+    } catch { return; }
+  }
+
   prepare(path: string, { allowEngineMemory = true } = {}): WorkspaceFolderIdentity {
     if (!text(path, MAX_PATH) || !isAbsolute(path) || lexicalSensitiveFileReason(path)) throw folderUnavailable();
     try {
@@ -185,6 +212,7 @@ export class WorkspaceFolderGrants {
   }
 
   remember(grant: WorkspaceFolderGrant, expectedRevision = this.state.read().revision): void {
+    this.onGrantChange?.();
     this.state.update(expectedRevision, state => {
       try { this.assertRoot(grant); } catch { throw new WorkspaceFolderChangedError(); }
       if (state.grants.some(row => row.agentId === grant.agentId && contains(row.path, grant.path))) throw new Error("Workspace folder is already covered");
@@ -200,6 +228,7 @@ export class WorkspaceFolderGrants {
   }
 
   remove(agentId: string, id: string, expectedRevision: number) {
+    this.onGrantChange?.();
     this.state.update(expectedRevision, state => {
       if (!state.grants.some(row => row.id === id && row.agentId === agentId)) throw folderUnavailable();
       return { ...state, grants: state.grants.filter(row => row.id !== id) };

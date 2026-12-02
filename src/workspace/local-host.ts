@@ -64,6 +64,8 @@ import { WorkspaceRequestJournal, type WorkspaceRequestOrigin } from "./request-
 import { openLocalWorkspaceDevRoot } from "./local-dev-root.js";
 import { localWorkspaceFileTools, withWorkspaceToolReceipts } from "./local-tools.js";
 import { WorkspaceFolderGrants } from "./folder-grants.js";
+import { workspaceFileLinkMessageRef, workspaceSavedFileLinkCandidates, type WorkspaceFileLinkMessageRef } from "./file-link-source.js";
+import { WorkspaceFileLinkTickets, type WorkspaceFileLinkView, type WorkspaceOpenedFileLink } from "./file-link-tickets.js";
 import { WorkspaceFolderAccess, type FolderAccessDecision } from "./folder-access.js";
 import { createWorkspaceSyntheticProvider, SYNTHETIC_CONNECTION } from "./synthetic-provider.js";
 import { canonical, exact, messageBody, plain, positive, text, UUID } from "./local-state.js";
@@ -246,6 +248,7 @@ export class LocalWorkspaceHost {
   private readonly ownerReviewClients = new Set<string>();
   private readonly mcpOwnerReview: WorkspaceMcpOwnerReview;
   private readonly clients = new Map<string, { workspaceId: string | null; agentId: string | null; channelId?: string; epoch: number }>();
+  private readonly fileLinkTickets = new WorkspaceFileLinkTickets();
   private readonly channels = new Map<string, WorkspaceLocalChannels>();
   private closing = false;
   private updateLease: { clientId: string; id: string } | null = null;
@@ -609,8 +612,13 @@ export class LocalWorkspaceHost {
     if (found) { found.storage.run(() => {}); this.pruneExecutionAudits(workspaceId, found); return found; }
     const expected = canonical([row.scope, row.actorId, row.policyRevision, row.grantId, row.grantRevision]);
     const assertAuthority = () => {
-      const current = this.catalog.resolve(workspaceId);
-      if (canonical([current.scope, current.actorId, current.policyRevision, current.grantId, current.grantRevision]) !== expected) throw new Error("Workspace authority changed; reopen explicitly");
+      try {
+        const current = this.catalog.resolve(workspaceId);
+        if (canonical([current.scope, current.actorId, current.policyRevision, current.grantId, current.grantRevision]) !== expected) throw new Error("Workspace authority changed; reopen explicitly");
+      } catch (error) {
+        this.fileLinkTickets.invalidate(scope => scope.workspaceId === workspaceId);
+        throw error;
+      }
     };
     const storage = new WorkspaceResourceStorage(this.home, row.scope, assertAuthority); storage.initialize();
     // The fixture project is workspace data too. Sharing the container root would let B observe
@@ -640,7 +648,8 @@ export class LocalWorkspaceHost {
     if (this.options.backgroundRuntimeDetectionMs !== undefined) runtimes.scheduleDiscovery(this.options.backgroundRuntimeDetectionMs);
     const folders = new WorkspaceLegacyResources(storage);
     if (this.options.mode === "workspace" && process.platform === "darwin" && storage.scope.authority.kind === "local") {
-      context.folderGrants = new WorkspaceFolderGrants(storage, this.root, this.options.discoveryHome ?? this.options.hostHome);
+      context.folderGrants = new WorkspaceFolderGrants(storage, this.root, this.options.discoveryHome ?? this.options.hostHome,
+        () => this.fileLinkTickets.invalidate(scope => scope.workspaceId === workspaceId));
     }
     context.legacyBusiness = this.options.legacyBusinessFactory?.({ storage, features: context.features, resources: folders })
       ?? new WorkspaceLegacyBusiness(storage, context.features, folders, { commands: { authorize: () => undefined,
@@ -761,6 +770,65 @@ export class LocalWorkspaceHost {
     for (const context of this.contexts.values()) if (context.media?.has(id)) return context.media.read(id, range, head, pathOnly);
     throw new Error("Workspace media unavailable");
   }
+  private fileLinkConversation(view: WorkspaceFileLinkView) {
+    try {
+      const selected = this.clients.get(view.clientId), context = this.contexts.get(view.workspaceId);
+      if (!selected || !context?.folderGrants || this.closing || this.updateLease || selected.channelId
+        || selected.workspaceId !== view.workspaceId || selected.agentId !== view.agentId || selected.epoch !== view.viewEpoch
+        || this.options.boundaryCommandControl || this.agentCommandProtectionActive(view.workspaceId)) throw new Error();
+      return context.storage.run(() => {
+        const agent = context.resources.agents.get(view.agentId);
+        if (currentWorkspaceResourceBinding()?.generation !== view.generation || agent?.kind !== "colleague"
+          || agent.state !== "active" || agent.runtime.id !== "pi") throw new Error();
+        const conversation = new WorkspaceConversationStore(context.storage, view.agentId).read();
+        if (conversation.sessionId !== view.sessionId) throw new Error();
+        return { conversation, agentEpoch: agent.agentEpoch, grants: context.folderGrants! };
+      });
+    } catch {
+      this.invalidateFileLinkView(view.clientId);
+      throw new Error("Workspace file link unavailable");
+    }
+  }
+
+  /** Host-only adapter inputs. The transport binds view to the originating authenticated connection. */
+  fileLinkMessageRef(view: WorkspaceFileLinkView, historyIndex: number) {
+    return workspaceFileLinkMessageRef(this.fileLinkConversation(view).conversation.history, historyIndex);
+  }
+
+  private fileLinkTarget(view: WorkspaceFileLinkView, source: WorkspaceFileLinkMessageRef, start: number, actualPath?: string) {
+    const { conversation, agentEpoch, grants } = this.fileLinkConversation(view);
+    const candidate = workspaceSavedFileLinkCandidates(conversation.history, source).find(row => row.start === start);
+    if (!candidate || (actualPath !== undefined && actualPath !== candidate.path)) throw new Error("Workspace file link unavailable");
+    const grant = grants.fileLinkTarget(view.agentId, actualPath ?? candidate.path);
+    if (!grant) throw new Error("Workspace file link unavailable");
+    return { candidate, agentEpoch, grant };
+  }
+
+  prepareFileLink(view: WorkspaceFileLinkView, source: WorkspaceFileLinkMessageRef, start: number) {
+    const { candidate, agentEpoch, grant } = this.fileLinkTarget(view, source, start);
+    return { ...grant, agentEpoch, start: candidate.start, end: candidate.end, line: candidate.line };
+  }
+
+  registerFileLink(view: WorkspaceFileLinkView, source: WorkspaceFileLinkMessageRef, start: number,
+    basis: { agentEpoch: number; grantId: string; grantRevision: number }, observed: WorkspaceOpenedFileLink) {
+    const savedSource = Object.freeze({ ...source });
+    const { candidate, agentEpoch, grant } = this.fileLinkTarget(view, savedSource, start);
+    if (basis.agentEpoch !== agentEpoch || basis.grantId !== grant.grantId || basis.grantRevision !== grant.grantRevision || !plain(observed)
+      || observed.actualPath !== candidate.path || observed.rootDevice !== grant.rootDevice || observed.rootInode !== grant.rootInode
+      || observed.volumeId !== grant.volumeId) throw new Error("Workspace file link unavailable");
+    return this.fileLinkTickets.register({ ...view, messageDigest: savedSource.digest, grantId: grant.grantId, grantRevision: grant.grantRevision },
+      { root: grant.root, components: grant.components, line: candidate.line, expected: observed }, (_phase, scope, actualPath) => {
+        const current = this.fileLinkTarget(scope, savedSource, start, actualPath);
+        if (current.agentEpoch !== agentEpoch || canonical(current.grant) !== canonical(grant)) throw new Error("Workspace file link unavailable");
+        return true;
+      });
+  }
+
+  issueFileLink(view: WorkspaceFileLinkView, linkId: string) { return this.fileLinkTickets.issue(linkId, view); }
+  openFileLink(view: WorkspaceFileLinkView, ticketId: string) { return this.fileLinkTickets.open(ticketId, view); }
+  confirmFileLink(view: WorkspaceFileLinkView, ticketId: string, observed: unknown) { this.fileLinkTickets.confirm(ticketId, view, observed); }
+  invalidateFileLinkView(clientId: string): void { this.fileLinkTickets.invalidate(scope => scope.clientId === clientId); }
+
   list() {
     const value = this.catalog.read();
     return { revision: value.revision, activeWorkspaceId: value.activeWorkspaceId,
@@ -782,12 +850,14 @@ export class LocalWorkspaceHost {
     if (settingsOnly) { if (this.catalog.read().revision !== expectedRevision) throw new Error("Workspace directory changed"); this.catalog.resolve(workspaceId); }
     else this.catalog.select(workspaceId, expectedRevision);
     const previous = this.clients.get(clientId);
+    this.invalidateFileLinkView(clientId);
     this.clients.set(clientId, { workspaceId, agentId: this.context(workspaceId).resources.agents.list().mainAgentId, epoch: (previous?.epoch ?? 0) + 1 });
     this.dismissApprovals(clientId); // selection never cancels/retargets a background run
   }
   selectAgent(clientId: string, workspaceId: string, agentId: string): void {
     const selection = this.clients.get(clientId);
     if (!selection || selection.workspaceId !== workspaceId || !this.context(workspaceId).resources.agents.get(agentId)) throw new Error("Agent selection belongs to another Workspace view");
+    this.invalidateFileLinkView(clientId);
     this.clients.set(clientId, { workspaceId, agentId, epoch: selection.epoch + 1 }); this.dismissApprovals(clientId);
   }
   setLiveTraceCapability(clientId: string, enabled: boolean) {
@@ -816,7 +886,7 @@ export class LocalWorkspaceHost {
   setExtensionOwnerReviewCapability(clientId: string, supported: boolean): void {
     if (supported) this.ownerReviewClients.add(clientId); else { this.ownerReviewClients.delete(clientId); this.mcpOwnerReview.dismiss(clientId); }
   }
-  disconnect(clientId: string): void { this.setLiveTraceCapability(clientId, false); this.setPausedCloseoutCapability(clientId, false); this.setFolderAccessCapability(clientId, false); this.previewClients.delete(clientId); this.ownerReviewClients.delete(clientId); this.extensionClients.delete(clientId); this.dismissApprovals(clientId); this.clients.delete(clientId); if (this.updateLease?.clientId === clientId) this.updateLease = null; }
+  disconnect(clientId: string): void { this.invalidateFileLinkView(clientId); this.setLiveTraceCapability(clientId, false); this.setPausedCloseoutCapability(clientId, false); this.setFolderAccessCapability(clientId, false); this.previewClients.delete(clientId); this.ownerReviewClients.delete(clientId); this.extensionClients.delete(clientId); this.dismissApprovals(clientId); this.clients.delete(clientId); if (this.updateLease?.clientId === clientId) this.updateLease = null; }
   private localChannels(workspaceId: string) {
     const context = this.context(workspaceId);
     let rooms = this.channels.get(workspaceId);
@@ -851,6 +921,7 @@ export class LocalWorkspaceHost {
   }
   selectChannel(clientId: string, workspaceId: string, channelId: string) {
     const previous = this.channelView(clientId, workspaceId); this.localChannels(workspaceId).get(channelId);
+    this.invalidateFileLinkView(clientId);
     this.clients.set(clientId, { workspaceId, agentId: null, channelId, epoch: previous.epoch + 1 }); this.dismissApprovals(clientId);
     return this.channelSnapshot(workspaceId, channelId, clientId);
   }
@@ -3340,6 +3411,7 @@ export class LocalWorkspaceHost {
     if (this.usageTimer) clearInterval(this.usageTimer);
     this.extensionProposals.clear();
     this.closing = true;
+    this.fileLinkTickets.invalidate();
     await this.credentialStorage.vault.close();
     for (const context of this.contexts.values()) context.routing?.close();
     for (const pending of [...this.pending.values()]) pending.finish({ approved: false, state: "aborted" });
