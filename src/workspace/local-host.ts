@@ -123,6 +123,7 @@ import { RuntimeStageRecorder, WorkspaceRuntimeStageStore, projectRuntimeStageRe
   MAX_RUNTIME_STAGE_REPORTS, type RuntimeStageReport } from "./runtime-stage-events.js";
 import { waitForWorkspaceRateLimit, workspaceRateLimitResetTime, workspaceRateLimitRetryFresh, WorkspaceRateLimitWaitStore,
   WORKSPACE_RATE_LIMIT_WAIT_MS } from "./rate-limit-wait.js";
+import { WorkspacePausedCloseoutStore } from "./paused-closeout.js";
 import { runtimeStageErrorKind } from "../agent-runtime/stage-observer.js";
 import { RECENT_CONVERSATION, recentConversation, WorkspaceContextCompactions } from "./context-compaction.js";
 import { CODEX_SESSION_ORIGIN_MISMATCH, codexSessionPool } from "../agent-runtime/codex-session.js";
@@ -237,6 +238,7 @@ export class LocalWorkspaceHost {
   private readonly extensionClients = new Set<string>();
   private readonly folderAccessClients = new Set<string>();
   private readonly liveTraceClients = new Set<string>();
+  private readonly pausedCloseoutClients = new Set<string>();
   private readonly previewClients = new Set<string>();
   private readonly ownerReviewClients = new Set<string>();
   private readonly mcpOwnerReview: WorkspaceMcpOwnerReview;
@@ -783,6 +785,10 @@ export class LocalWorkspaceHost {
     if (enabled) this.liveTraceClients.add(clientId);
     else this.liveTraceClients.delete(clientId);
   }
+  setPausedCloseoutCapability(clientId: string, enabled: boolean) {
+    if (enabled) this.pausedCloseoutClients.add(clientId);
+    else this.pausedCloseoutClients.delete(clientId);
+  }
   setFolderAccessCapability(clientId: string, enabled: boolean) {
     for (const job of this.jobs.values()) if (job.clientId === clientId) job.folderAccess?.dismiss();
     if (enabled) this.folderAccessClients.add(clientId);
@@ -801,7 +807,7 @@ export class LocalWorkspaceHost {
   setExtensionOwnerReviewCapability(clientId: string, supported: boolean): void {
     if (supported) this.ownerReviewClients.add(clientId); else { this.ownerReviewClients.delete(clientId); this.mcpOwnerReview.dismiss(clientId); }
   }
-  disconnect(clientId: string): void { this.setLiveTraceCapability(clientId, false); this.setFolderAccessCapability(clientId, false); this.previewClients.delete(clientId); this.ownerReviewClients.delete(clientId); this.extensionClients.delete(clientId); this.dismissApprovals(clientId); this.clients.delete(clientId); if (this.updateLease?.clientId === clientId) this.updateLease = null; }
+  disconnect(clientId: string): void { this.setLiveTraceCapability(clientId, false); this.setPausedCloseoutCapability(clientId, false); this.setFolderAccessCapability(clientId, false); this.previewClients.delete(clientId); this.ownerReviewClients.delete(clientId); this.extensionClients.delete(clientId); this.dismissApprovals(clientId); this.clients.delete(clientId); if (this.updateLease?.clientId === clientId) this.updateLease = null; }
   private localChannels(workspaceId: string) {
     const context = this.context(workspaceId);
     let rooms = this.channels.get(workspaceId);
@@ -1589,6 +1595,7 @@ export class LocalWorkspaceHost {
     const nativeSessionFailure = !live && selectedNative?.threadId ? this.nativeSessionFailure(value, runtimeStages) : undefined;
     const providerFailure = live ? {} : this.providerFailureSnapshot(context, value, runtimeStages);
     const rateLimit = this.rateLimitProjection(context, value, Boolean(live?.rateLimitWait));
+    const pausedCloseout = !live && !pendingQuestion && !rateLimit ? this.pausedCloseout(context, value, resumeAdmission.allowed) : undefined;
     const connectionRecovery = !live && this.options.mode === "workspace" && !this.agentCommandProtectionActive(workspaceId)
       ? this.connectionRecovery(context, value, providerFailure.providerOutcome) : undefined;
     return { workspaceId, resourceGeneration: context.storage.run(() => currentWorkspaceResourceBinding()!.generation),
@@ -1622,6 +1629,7 @@ export class LocalWorkspaceHost {
         // Unified interaction view (permission + sync/async ask). pendingQuestion stays the legacy sync shape.
         pendingInteractions: this.pendingInteractions(context, value, approvals, true, !live),
         ...(rateLimit ? { rateLimit } : {}),
+        ...(pausedCloseout ? { pausedCloseout } : {}),
         ...(closedInteractions.length ? { closedInteractions } : {}),
         usage: value.usage, runUsage: value.runUsage, pastTaskCount: value.pastTasks.length,
         contextCompactions: new WorkspaceContextCompactions(context.storage, selected, value.sessionId).views(),
@@ -1791,6 +1799,12 @@ export class LocalWorkspaceHost {
     if (!value.attempt || endedWorkspaceTask(value) || value.recoveryRestriction?.kind === "unknown_outcome") return;
     try { return new WorkspaceRateLimitWaitStore(context.storage, value.attempt.runId).view(value.attempt.attemptId, liveWaiting); }
     catch { return undefined; }
+  }
+  private pausedCloseout(context: WorkspaceHostContext, value: WorkspaceConversation, canResume: boolean) {
+    if (!value.attempt || endedWorkspaceTask(value) || value.recoveryRestriction?.kind === "unknown_outcome") return;
+    try {
+      return new WorkspacePausedCloseoutStore(context.storage, value.sessionId).view(value.attempt.runId, value.attempt.attemptId, canResume);
+    } catch { return undefined; }
   }
   private privateChatAttached(job: LocalJob): boolean {
     const view = this.clients.get(job.clientId);
@@ -2941,6 +2955,11 @@ export class LocalWorkspaceHost {
               .record({ runId: binding.runId, attemptId: owned.lease.attemptId, modelCall, outcome });
           } catch { /* Optional display evidence cannot change the run's terminal state. */ }
         },
+        onPausedCloseout: !owned.channelId && this.pausedCloseoutClients.has(clientId) ? closeout => {
+          if (!this.pausedCloseoutClients.has(clientId) || owned.value.recoveryRestriction?.kind === "unknown_outcome")
+            throw new Error("Workspace structured pause is unavailable");
+          new WorkspacePausedCloseoutStore(context.storage, store.sessionId).record({ ...closeout, runId: owned.id, attemptId: owned.lease.attemptId });
+        } : undefined,
         onRateLimit: !parent && !channel && !scheduledConnection && !commandExecution && !this.realKey && binding.budget.mode === "interactive"
           && origin.source === "ui" && origin.channel === "rpc" ? (outcome, observedAt, replaySafe) => this.waitForRateLimit(owned, outcome, observedAt, replaySafe) : undefined,
         runtimeStages: owned.runtimeStages, messageTiming: owned.messageTiming,

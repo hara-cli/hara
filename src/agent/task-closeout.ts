@@ -25,6 +25,27 @@ function section(label: string, values: readonly string[]): string {
   return values.length ? `\n\n${label}\n${values.map((value) => `- ${value}`).join("\n")}` : "";
 }
 
+export const WORKSPACE_PAUSE_REASONS = ["deadline", "max_rounds", "task_round_budget", "no_progress", "strategy_stall",
+  "unattended_token_budget", "repeat_loop", "completion_verification", "native_prose_only", "native_context_limit", "native_resume_timeout"] as const;
+export type WorkspacePauseReason = typeof WORKSPACE_PAUSE_REASONS[number];
+export interface WorkspacePausedCloseoutDetails { reason: WorkspacePauseReason; done: string[]; artifacts: string[]; remaining: string[] }
+
+function pauseEvidence(task: TaskExecution, todos: readonly Todo[]) {
+  const done = lines(todos.filter(todo => todo.status === "done").map(todo => todo.text));
+  const pending = lines(todos.filter(todo => todo.status !== "done").map(todo => todo.text));
+  const checkpoint = task.checkpoint;
+  return { done, artifacts: lines(checkpoint?.artifacts ?? []),
+    remaining: pending.length ? pending : lines([checkpoint?.nextStep ?? checkpoint?.currentStep ?? ""]) };
+}
+
+/** Only the Host's settled stop reason and bounded task evidence are needed to render a paused card. */
+export function workspacePausedCloseout(task: TaskExecution, todos: readonly Todo[], outcome: RunOutcome): WorkspacePausedCloseoutDetails | undefined {
+  if (!isRecoverableRunPause(outcome) || !outcome.stopReason) return;
+  const reason = outcome.stopReason === "no_progress" && (outcome.progress ?? task.progress)?.trigger === "unattended_token_budget"
+    ? "unattended_token_budget" : outcome.stopReason;
+  return { reason, ...pauseEvidence(task, todos) };
+}
+
 function manualActionText(action: TaskUserDependency["manualAction"], language: CloseoutLanguage): string {
   if (!action) return "";
   const commands: string[] = [];
@@ -81,15 +102,12 @@ export function completionCloseoutText(task: TaskExecution | undefined, todos: r
 /** A stopped action needs a visible handoff, but never an invented completion receipt or an automatic
  * replay of uploads/messages. Completed checklist entries and artifacts are partial records only. */
 export function pausedCloseoutText(task: TaskExecution, todos: readonly Todo[], language: CloseoutLanguage, outcome?: RunOutcome): string {
-  const done = lines(todos.filter((todo) => todo.status === "done").map((todo) => todo.text));
-  const pending = lines(todos.filter((todo) => todo.status !== "done").map((todo) => todo.text));
-  const checkpoint = task.checkpoint;
+  const { done, artifacts, remaining } = pauseEvidence(task, todos);
   const progress = outcome?.progress ?? task.progress;
   const progressReason = outcome?.stopReason === "no_progress" && progress?.trigger === "unattended_token_budget"
     && [progress.tokens.total, progress.rounds, progress.checkpointStaleRounds].every((value) => Number.isSafeInteger(value) && value >= 0)
     ? (coreText("core.closeout.usage_guard_round_cumulative_model_i_o_tokens_working", language, { p1: progress.rounds, p2: progress.tokens.total.toLocaleString("en-US"), p3: progress.checkpointStaleRounds }))
     : undefined;
-  const remaining = pending.length ? pending : lines([checkpoint?.nextStep ?? checkpoint?.currentStep ?? ""]);
   const blocked = outcome !== undefined && (outcome.status === "error" || outcome.status === "empty"
     || (outcome.status === "halted" && !isRecoverableRunPause(outcome)));
   const boundaryReasons: Partial<Record<NonNullable<RunOutcome["stopReason"]>, string>> = {
@@ -118,7 +136,7 @@ export function pausedCloseoutText(task: TaskExecution, todos: readonly Todo[], 
     : coreText("core.closeout.the_task_is_paused_full_completion_has_not_been", language))
     + `\n${reason}`
     + section(coreText("core.closeout.steps_recorded_as_done", language), done)
-    + section(coreText("core.closeout.saved_artifacts_not_proof_of_full_completion", language), lines(checkpoint?.artifacts ?? []))
+    + section(coreText("core.closeout.saved_artifacts_not_proof_of_full_completion", language), artifacts)
     + section(coreText("core.closeout.still_to_do_or_verify", language), remaining)
     + (outcome?.stopReason === "native_context_limit"
       ? coreText("core.closeout.choose_open_new_session_then_send_a_new_message", language)

@@ -20,6 +20,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { NeutralMsg, Provider, ProviderRetryEvent, TurnResult, TurnArgs } from "../providers/types.js";
 import type { RunOpts } from "../agent/loop.js";
+import type { WorkspacePausedCloseoutDetails } from "../agent/task-closeout.js";
 import type { TaskExecution } from "../session/task.js";
 import type { Tool } from "../tools/registry.js";
 import type { LocalWorkspaceCatalog } from "./local-catalog.js";
@@ -86,6 +87,7 @@ interface PermitState {
   audit: WorkspaceExecutionAudit;
   providerFailure?: { modelCall: number; outcome: WorkspaceProviderOutcome; observedAt: number };
   onProviderFailure?: (modelCall: number, outcome: WorkspaceProviderOutcome) => void;
+  onPausedCloseout?: (closeout: WorkspacePausedCloseoutDetails) => void;
   onRateLimit?: (outcome: WorkspaceProviderOutcome, observedAt: number, replaySafe: boolean) => Promise<(() => void) | undefined>;
   rateLimitRetryCheck?: () => void;
   runtimeStages?: RuntimeStageRecorder;
@@ -171,6 +173,7 @@ export function createWorkspaceRunPermit(input: {
   modelHistory?: { history: NeutralMsg[]; start: number; retain?: (result: ToolResult) => string; usedTokens?: () => number; recentConversation?: boolean };
   observeContext?(value: WorkspaceContextObservation): void;
   onProviderFailure?(modelCall: number, outcome: WorkspaceProviderOutcome): void;
+  onPausedCloseout?: PermitState["onPausedCloseout"];
   onRateLimit?: PermitState["onRateLimit"];
   /** Host-created diagnostic recorder, never accepted from model/RPC data. */
   runtimeStages?: RuntimeStageRecorder;
@@ -359,6 +362,7 @@ export function createWorkspaceRunPermit(input: {
     updateUsage: input.updateUsage, pending: new Set(), lease: input.lease, retired: false, started: false, wakeChars: 0,
     interaction: input.interaction, questionFollowUp: input.questionFollowUp, retryActionKey: input.retryActionKey, onQuestion: input.onQuestion, onInteractionChanged: input.onInteractionChanged, interactionUsage: input.interactionUsage, startedAt: started, toolTail: Promise.resolve(),
     audit: new WorkspaceExecutionAudit(input.storage, binding.runId, binding.agent.agentId), onProviderFailure: input.onProviderFailure, onRateLimit: input.onRateLimit,
+    onPausedCloseout: input.onPausedCloseout,
     runtimeStages: input.runtimeStages, messageTiming: input.messageTiming, firstStageToken: false, onRuntimeStageChanged: input.onRuntimeStageChanged,
     ...(input.modelHistory ? { modelHistory: { ...input.modelHistory,
       prefixDigest: createHash("sha256").update(canonical(input.modelHistory.history.slice(0, input.modelHistory.start))).digest("hex") } } : {}) };
@@ -598,6 +602,15 @@ export function workspaceRunFinishProviderFailure(permit: WorkspaceRunPermit): W
   if (!failure || state.signal.aborted) return undefined;
   state.onProviderFailure?.(failure.modelCall, failure.outcome);
   return failure.outcome;
+}
+export function workspaceRunRecordPausedCloseout(permit: WorkspaceRunPermit, details: WorkspacePausedCloseoutDetails): boolean {
+  const state = stateOf(permit);
+  if (!state.onPausedCloseout || state.retired || state.signal.aborted) return false;
+  try {
+    state.lease.assertCurrent();
+    state.onPausedCloseout(details);
+    return true;
+  } catch { return false; }
 }
 export async function workspaceRunWaitForRateLimit(permit: WorkspaceRunPermit, replaySafe: boolean): Promise<"retry" | "question" | "blocked"> {
   const state = stateOf(permit), failure = state.providerFailure;

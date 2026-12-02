@@ -9,7 +9,7 @@ import type { Provider, NeutralMsg, ProviderRetryEvent, ToolResult, ImageAttachm
 import { isTaskRuntimeBinding } from "../agent-runtime/bindings.js";
 import { WORKSPACE_AGENT_EXECUTION_PENDING } from "../workspace/agent-binding.js";
 import { beginWorkspaceGovernedRun, executeWorkspaceTool, prepareWorkspaceRunHistory, prepareWorkspaceRunWakeBrief, workspaceRunToolAllowed, workspaceRunQuestion, workspaceRunIsInteractive, bindWorkspaceRoundClock, workspaceRunHasPendingInteraction, workspaceRunBeginToolBatch, workspaceRunAsk, workspaceRunAsyncAnswers, workspaceRunNativeEvidence, workspaceRunCanCompleteConversation, workspaceRunCompletionEvidence, type WorkspaceRunPermit } from "../workspace/execution.js";
-import { workspaceRunBeginProviderTurn, workspaceRunFinishProviderFailure, workspaceRunWaitForRateLimit } from "../workspace/execution.js";
+import { workspaceRunBeginProviderTurn, workspaceRunFinishProviderFailure, workspaceRunRecordPausedCloseout, workspaceRunWaitForRateLimit } from "../workspace/execution.js";
 import { workspaceProviderCheckpointDetail } from "../workspace/provider-outcome.js";
 import { createToolImageStore, redactOwnedToolImageText } from "../tools/tool-images.js";
 import { redactOwnedToolImageValue } from "../security/tool-media-redaction.js";
@@ -91,7 +91,7 @@ import { drainReminders, wrapReminders, wrapTurnContext, isSystemReminderContent
 import { coreDeferredToolsForHistory } from "./core-capabilities.js";
 import { setTurnPhase } from "./phase.js";
 import { AssistantTextSanitizer, sanitizeAssistantText } from "./assistant-text.js";
-import { completionCloseoutText, pausedCloseoutText } from "./task-closeout.js";
+import { completionCloseoutText, pausedCloseoutText, workspacePausedCloseout } from "./task-closeout.js";
 import { CompletionEvidenceLedger, completionEvidenceScope, nativeEvidenceAllowedForTask } from "./completion-evidence.js";
 import { ReadOnlyAnswerTrace } from "./readonly-light.js";
 import { engineTaskBrief, simpleChangeObjective, WorkspaceChangeTrace } from "./governance-c-lite.js";
@@ -1248,19 +1248,24 @@ export async function runGovernedAgent(
     const outcome = await runAgentInner(history, { ...opts, ctx: { ...opts.ctx, computerScope } }, life, media, taskAuthority, executeTurn);
     const task = opts.taskIntake?.current ? opts.taskIntake.current() : opts.taskIntake?.task;
     const sameTaskTurn = task && task.id === runTaskBinding?.id && task.turnId === runTaskBinding?.turnId;
-    if (sameTaskTurn && (task.brief?.intent === "change" || outcome.stopReason === "native_resume_timeout" || outcome.stopReason === "native_prose_only")
-      && outcome.status !== "completed" && !opts.signal?.aborted && !discussionHandback(history.slice(runStart), outcome)) {
-      // Notices carry diagnostics; an ordinary persisted assistant reply carries the human handoff.
-      // Do not ask the provider to summarize a stopped run, or re-run its external side effects.
-      const text = pausedCloseoutText(task, currentTodos(opts.ctx.todoScope), life.language, outcome);
-      history.push({ role: "assistant", text, toolUses: [] });
-      const item = { itemId: randomUUID(), kind: "message" as const, role: "assistant" as const };
-      emitRuntimeItem(opts, { ...item, state: "started" });
-      if (!opts.quiet) {
-        if (opts.ctx.ui) opts.ctx.ui.text(text);
-        else out(`${text}\n`);
+    const textCloseout = task?.brief?.intent === "change" || outcome.stopReason === "native_resume_timeout" || outcome.stopReason === "native_prose_only";
+    if (sameTaskTurn && (opts.workspaceRun || textCloseout) && outcome.status !== "completed" && !opts.signal?.aborted
+      && !discussionHandback(history.slice(runStart), outcome)) {
+      const todos = currentTodos(opts.ctx.todoScope);
+      const details = opts.workspaceRun ? workspacePausedCloseout(task, todos, outcome) : undefined;
+      const projected = details && opts.workspaceRun && workspaceRunRecordPausedCloseout(opts.workspaceRun, details);
+      if (!projected && textCloseout) {
+        // The text handoff remains available to CLI and existing clients. This never runs the model again.
+        const text = pausedCloseoutText(task, todos, life.language, outcome);
+        history.push({ role: "assistant", text, toolUses: [] });
+        const item = { itemId: randomUUID(), kind: "message" as const, role: "assistant" as const };
+        emitRuntimeItem(opts, { ...item, state: "started" });
+        if (!opts.quiet) {
+          if (opts.ctx.ui) opts.ctx.ui.text(text);
+          else out(`${text}\n`);
+        }
+        emitRuntimeItem(opts, { ...item, state: "completed" });
       }
-      emitRuntimeItem(opts, { ...item, state: "completed" });
     }
     const uncommittedRounds = life.rounds - life.taskRoundsCommitted;
     if (uncommittedRounds > 0 && sameTaskTurn && opts.taskIntake?.onRoundUsage) {
