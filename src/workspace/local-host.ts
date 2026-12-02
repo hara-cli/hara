@@ -19,7 +19,7 @@ import { CodexHistoryBoundaries } from "./codex-history-boundary.js";
 import { parseWorkspaceAssistantPreview, type WorkspaceAssistantPreview } from "./assistant-preview.js";
 import { MessageTimingRecorder, type MessageTimingIdentity, type MessageTimingInput, type MessageTimingReport } from "./message-timing.js";
 import { WorkspaceMessageTimingStore } from "./message-timing-store.js";
-import { WorkspaceConversationDiagnostics } from "./conversation-diagnostics.js";
+import { WorkspaceConversationDiagnostics, type ConversationDiagnosticScope } from "./conversation-diagnostics.js";
 import { connectionForObjective } from "./connection-effort.js";
 import { queryConnectionCatalog, type ConnectionCatalogQuery } from "./connection-catalog.js";
 import { WorkspaceMcpOwnerReview, type McpOwnerContext } from "./extension-owner-review.js";
@@ -1851,7 +1851,45 @@ export class LocalWorkspaceHost {
     return { ...(providerOutcome ? { providerOutcome } : {}),
       ...(legacyRejection ? { providerRequestRejection: { kind: "subscription_or_billing", httpStatus: 400 } } : {}) };
   }
-  /** Human transport only. Accept identity, never report content, filenames or a destination path. */
+  supportsConversationDiagnostics(): boolean {
+    return Boolean(this.conversationDiagnostics && !this.options.boundaryCommandControl && !this.hasProtectedAgentCommands());
+  }
+
+  conversationDiagnostic(clientId: string, scope: ConversationDiagnosticScope) {
+    try {
+      const diagnostics = this.conversationDiagnostics, selected = this.clients.get(clientId);
+      const context = this.contexts.get(scope.workspaceId);
+      if (!diagnostics || !context || !selected || selected.workspaceId !== scope.workspaceId
+        || context.storage.scope.authority.kind !== "local" || !this.supportsConversationDiagnostics()) return;
+      return context.storage.run(() => {
+        const fence = workspaceResourceCommitGuard();
+        const assertView = () => {
+          fence?.();
+          const agent = context.resources.agents.get(scope.agentId);
+          const privateView = scope.channelId === null;
+          if (this.closing || this.clients.get(clientId) !== selected || (selected.channelId ?? null) !== scope.channelId
+            || currentWorkspaceResourceBinding()?.generation !== scope.resourceGeneration || !agent || agent.state !== "active"
+            || (privateView ? selected.agentId !== scope.agentId
+              : !this.channels.get(scope.workspaceId)?.get(scope.channelId!)?.memberIds.includes(scope.agentId)))
+            throw new Error("Conversation diagnostic unavailable");
+          const conversation = new WorkspaceConversationStore(context.storage, scope.agentId, scope.channelId ?? undefined);
+          if (conversation.read().sessionId !== scope.sessionId) throw new Error("Conversation diagnostic unavailable");
+        };
+        assertView();
+        const read = diagnostics.read(scope, { assertScope: assertView });
+        if (!read) return;
+        const { stages } = read.record;
+        const job = this.jobs.get(scope.runId);
+        const active = stages.provenance?.coreInstanceId === this.runtimeStageCoreInstance && job && !job.closed
+          && job.context === context && job.agentId === scope.agentId && job.store.sessionId === scope.sessionId
+          && (job.channelId ?? null) === scope.channelId && job.lease.attemptId === scope.attemptId;
+        const projected = projectRuntimeStageReports([stages], new Set(active ? [scope.attemptId] : []))[0]!;
+        return { record: { ...read.record, stages: projected }, receipt: read.receipt };
+      });
+    } catch { return; }
+  }
+
+  /** Legacy human transport for Hosts without a conversation diagnostics archive. */
   exportRuntimeDiagnostic(workspaceId: string, agentId: string, sessionId: string, runId: string, attemptId: string) {
     if (![sessionId, runId, attemptId].every(value => UUID.test(value))) throw new Error("Invalid Runtime diagnostic identity");
     const context = this.context(workspaceId), agent = context.resources.agents.get(agentId);

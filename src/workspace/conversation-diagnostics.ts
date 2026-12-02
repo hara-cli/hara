@@ -14,6 +14,7 @@ import { parseRuntimeStageReport, type RuntimeStageReport } from "./runtime-stag
 
 export const CONVERSATION_DIAGNOSTICS_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 export const CONVERSATION_DIAGNOSTICS_MAX_BYTES = 50_000_000;
+export const CONVERSATION_DIAGNOSTICS_CAPABILITY = "workspace.conversation-diagnostics.v1";
 const MAX_RECORD_BYTES = 32 * 1024;
 const MAX_RECORD_EVENTS = 128;
 const MAX_RECORDS = 1024;
@@ -38,6 +39,16 @@ interface RecordData {
   channelId: string | null;
   endedAt?: string;
   timing?: MessageTimingReport;
+}
+
+export interface ConversationDiagnosticScope {
+  workspaceId: string;
+  resourceGeneration: string;
+  agentId: string;
+  sessionId: string;
+  channelId: string | null;
+  runId: string;
+  attemptId: string;
 }
 
 function projectRecord(input: unknown, channelId: string | null, timing?: unknown, endedAt?: unknown): RecordData {
@@ -239,6 +250,36 @@ export class WorkspaceConversationDiagnostics {
   prune(now = Date.now()): void {
     if (!Number.isSafeInteger(now) || now < 0) throw new Error("Invalid conversation diagnostic maintenance time");
     this.locked(false, archive => this.inventory(archive, now));
+  }
+
+  /** Return a single owned attempt, reprojected under the writer's lock. Reads never sweep or refresh a record. */
+  read(scope: ConversationDiagnosticScope, { assertScope, now }: { assertScope?: () => void; now?: number } = {}) {
+    if (!UUID.test(scope.attemptId) || (now !== undefined && (!Number.isSafeInteger(now) || now < 0))) return;
+    assertPrivateStateDirectory(this.root);
+    let directory = this.root;
+    for (const component of [".hara", ...SUBDIRECTORY]) {
+      const path = join(directory.path, component), info = lstatSync(path, { throwIfNoEntry: false });
+      if (!info) return;
+      directory = { path, dev: info.dev, ino: info.ino };
+      assertPrivateStateDirectory(directory);
+    }
+    return this.locked(false, archive => {
+      assertScope?.();
+      assertPrivateStateDirectory(directory);
+      if (archive.directory.dev !== directory.dev || archive.directory.ino !== directory.ino) return;
+      const entry = ownedLog(archive, recordFile(scope.attemptId));
+      if (!entry || (now ?? Date.now()) - entry.startedAt >= CONVERSATION_DIAGNOSTICS_TTL_MS) return;
+      const { data, text } = readOwnedRecord(entry);
+      const { stages } = data;
+      if (stages.workspaceId !== scope.workspaceId || stages.resourceGeneration !== scope.resourceGeneration
+        || stages.agentId !== scope.agentId || stages.sessionId !== scope.sessionId || data.channelId !== scope.channelId
+        || stages.runId !== scope.runId || stages.attemptId !== scope.attemptId) return;
+      archive.assertCurrent();
+      assertScope?.();
+      if ((now ?? Date.now()) - entry.startedAt >= CONVERSATION_DIAGNOSTICS_TTL_MS
+        || !unchanged(entry.info, lstatSync(entry.path, { throwIfNoEntry: false }))) return;
+      return { record: data, receipt: { fileName: entry.name, path: entry.path, bytes: entry.info.size, sha256: digest(text) } };
+    });
   }
 
   save(report: RuntimeStageReport, { channelId = null, timing, endedAt, assertScope, now = Date.now() }: {

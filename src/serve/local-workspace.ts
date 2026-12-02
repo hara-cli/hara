@@ -36,11 +36,25 @@ import type { ExtensionCatalogProvider } from "../workspace/extension-catalog.js
 import type { WorkspaceAgentPersonaInput } from "../workspace/agents.js";
 import { MediaImportSessions, parseMediaImportChunk } from "../workspace/media-import.js";
 import { offerWorkspaceFileLinkNative, WORKSPACE_FILE_LINK_NATIVE_STATUS, type WorkspaceFileLinkNativePipe } from "../workspace/file-link-native.js";
+import { CONVERSATION_DIAGNOSTICS_CAPABILITY, type ConversationDiagnosticScope } from "../workspace/conversation-diagnostics.js";
 
 const CAPABILITY = "workspace.local-dev.v2";
 function tokenMatches(actual: unknown, expected: string): boolean {
   if (typeof actual !== "string" || !/^[a-f0-9]{64}$/.test(actual) || actual.length !== expected.length) return false;
   return timingSafeEqual(Buffer.from(actual), Buffer.from(expected));
+}
+
+function conversationDiagnosticScope(params: Record<string, unknown>): ConversationDiagnosticScope | undefined {
+  const hasChannel = Object.hasOwn(params, "channelId");
+  const fields = ["workspaceId", "expectedGeneration", "agentId", "sessionId", "runId", "attemptId", ...(hasChannel ? ["channelId"] : [])];
+  const channel = hasChannel ? params.channelId : null;
+  if (!exact(params, fields)
+    || !text(params.workspaceId) || !text(params.agentId)
+    || ![params.expectedGeneration, params.sessionId, params.runId, params.attemptId]
+      .every(value => typeof value === "string" && UUID.test(value))
+    || (channel !== null && (typeof channel !== "string" || !UUID.test(channel)))) return;
+  return { workspaceId: params.workspaceId, resourceGeneration: params.expectedGeneration as string, agentId: params.agentId,
+    sessionId: params.sessionId as string, runId: params.runId as string, attemptId: params.attemptId as string, channelId: channel };
 }
 export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: string; version: string; mode?: "workspace"; hostHome?: string; discoveryHome?: string; legacySourceHome?: string; credentialVault?: CredentialVault; asyncCredentialVault?: AsyncCredentialVault; credentialStorageDescriptor?: CredentialStorageDescriptor; defaultRuntimeRole?: WorkspaceDefaultRuntimeRole; realKeyFile?: string; realKeySlice?: ArkAcceptanceSlice; allowedOrigins?: readonly string[]; providerFactory?: LocalWorkspaceProviderFactory; extensionCatalog?: ExtensionCatalogProvider; reviewedMcpSources?: () => readonly ReviewedMcpSource[]; mcpReviewHome?: string; mcpLaunchCandidate?: WorkspaceMcpLaunchProvider; runtimeInstallerOptions?: ConstructorParameters<typeof WorkspaceRuntimeInstaller>[1]; backgroundRuntimeDetectionMs?: number; mediaImportIdleMs?: number;
   fileLinksNativePipe?: WorkspaceFileLinkNativePipe;
@@ -54,7 +68,7 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
   // in the generic transport discovery receipt or returned ServeHandle. CLI defaults stay closed.
   if (input.agentBoundaries?.ownerCredential === token) throw new AgentBoundaryContractError("AUTHORITY_UNVERIFIED", "authority.bootstrap");
   const boundaryTransports = input.agentBoundaries ? new AgentBoundaryTransports(input.agentBoundaries.ownerCredential) : undefined;
-  type Client = { id: string; initialized: boolean; credentialEpoch: number; boundaryTransport?: AgentBoundaryTransport };
+  type Client = { id: string; initialized: boolean; credentialEpoch: number; conversationDiagnostics?: boolean; boundaryTransport?: AgentBoundaryTransport };
   const origins = new Set(["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost", ...(input.allowedOrigins ?? [])]);
   const dispatch: typeof dispatchMethod = (client, method, params, rpcId, receivedAt) => {
     if (!plain(params)) return Promise.reject(new Error("invalid Workspace RPC parameters"));
@@ -136,6 +150,7 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
     if (method === "initialize") {
       // Every reauthentication first retires the old connection authority, including failures.
       boundaryTransports?.disconnect(client.boundaryTransport); client.boundaryTransport = undefined; client.initialized = false; client.credentialEpoch++;
+      client.conversationDiagnostics = false;
       host.invalidateFileLinkView(client.id);
       host.setFolderAccessCapability(client.id, false);
       host.setLiveTraceCapability(client.id, false);
@@ -153,11 +168,16 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
       host.setExtensionOwnerReviewCapability(client.id, Array.isArray(params.clientCapabilities) && params.clientCapabilities.includes("workspace.extensions.owner-review.v1"));
       client.initialized = true;
       const mode = host.modelMode();
-      return { name: "hara", version: input.version, protocol: 1, provider: input.mode === "workspace" ? "workspace" : mode.syntheticOnly ? "synthetic" : "openai",
+      const supportsDiagnostics = host.supportsConversationDiagnostics();
+      client.conversationDiagnostics = supportsDiagnostics && Array.isArray(params.clientCapabilities)
+        && params.clientCapabilities.includes(CONVERSATION_DIAGNOSTICS_CAPABILITY);
+      const initialized = { name: "hara", version: input.version, protocol: 1, provider: input.mode === "workspace" ? "workspace" : mode.syntheticOnly ? "synthetic" : "openai",
         model: mode.budget?.model ?? (input.mode === "workspace" ? "workspace-selected" : "hara-synthetic-v1"), cwd: host.project,
         instanceId: receipt.instanceId,
         ...(input.mode === "workspace" ? { credentialStorage: host.credentialStorageSnapshot() } : {}),
         runtimePlatform: { writeProtection: runtimeWriteProtection(), permissionTiers: availableRuntimePermissionTiers() }, capabilities: [capability, ...(boundaryTransports ? ["workspace.agent-boundaries.authority.v1"] : []), ...(input.agentBoundaries?.commandControl ? ["workspace.agent-command-control.v1", "workspace.agent-command-receipt-lookup.v1"] : [WORKSPACE_QUESTION_DECISIONS_CAPABILITY, WORKSPACE_READ_ONLY_RELEASE_CAPABILITY]), ...(input.agentBoundaries?.lifecycleControl ? ["workspace.agent-lifecycle.v1"] : []), ...(input.agentBoundaries?.routing ? ["workspace.agent-routing.v1"] : []), "workspace.extensions.v1", "workspace.extensions.manager.v1", "workspace.extensions.owner-review.v1", "workspace.user-interaction.v1", "workspace.interaction.v2", WORKSPACE_INTERACTION_LIFECYCLE_CAPABILITY, WORKSPACE_RATE_LIMIT_WAIT_CAPABILITY, WORKSPACE_QUESTION_WITHDRAWAL_CAPABILITY, WORKSPACE_PAUSED_CLOSEOUT_CAPABILITY, "workspace.chat-recovery.v1", "workspace.local-channels.v1", "workspace.local-channels.peer.v1", "workspace.channel-pass.v1", "workspace.channel-queue.v1", "workspace.channel-autonomy.v1", "workspace.colleague-schedules.v1", "workspace.runtime-login-effort.v1", "workspace.runtime-form.v1", "workspace.default-runtime.v1", "workspace.onboarding.v1", "workspace.agents.create-batch.v1", "workspace.media.v1", "workspace.media.states.v1", "workspace.media.import.v1", "workspace.i18n.v1", "workspace.agents.archive.v1", "workspace.agents.appearance.v1", "workspace.runtime-proxy.v1", "workspace.runtime-stage-events.v1", WORKSPACE_LIVE_TRACE_CAPABILITY, "workspace.message-timing.v1", "workspace.assistant-preview.v1","workspace.native-session.v1","workspace.runtime-permissions.v1", WORKSPACE_PROVIDER_OUTCOME_CAPABILITY, ...(input.mode === "workspace" ? ["workspace.connection-models.v1", "workspace.connection-catalog.v1", WORKSPACE_CONNECTION_PROBE_CAPABILITY, WORKSPACE_CONNECTION_RESPONSES_CAPABILITY, ...(!input.agentBoundaries?.commandControl ? [WORKSPACE_CONNECTION_RESUME_CAPABILITY] : []), CREDENTIAL_STORAGE_CAPABILITY, ...(process.platform === "darwin" && !input.agentBoundaries?.commandControl ? [FOLDER_GRANTS_CAPABILITY, FOLDER_ACCESS_CAPABILITY] : [])] : []), ...(input.realKeyFile ? ["workspace.real-key-slice.v1"] : [])], workspace: host.list(), ...mode };
+      if (supportsDiagnostics) initialized.capabilities.push(CONVERSATION_DIAGNOSTICS_CAPABILITY);
+      return initialized;
     }
     if (!client.initialized) throw new Error("unauthorized");
     if (input.agentBoundaries?.commandControl || host.hasProtectedAgentCommands()) {
@@ -165,6 +185,16 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
       if (method.startsWith("workspace.update.")) throw new AgentBoundaryContractError("RUNTIME_UNSUPPORTED", "control.maintenance");
     }
     const fields = (allowed: readonly string[]) => { if (!exact(params, allowed)) throw new Error("unsupported Workspace RPC fields"); };
+    const readDiagnostic = method === "workspace.conversation-diagnostics.read";
+    const exportArchive = method === "workspace.runtime.diagnostics.export" && host.supportsConversationDiagnostics();
+    if (readDiagnostic || exportArchive) {
+      const scope = exportArchive || client.conversationDiagnostics ? conversationDiagnosticScope(params) : undefined;
+      const result = scope && host.conversationDiagnostic(client.id, scope);
+      if (readDiagnostic)
+        return result ? { state: "available", record: result.record } : { state: "unavailable" };
+      if (!result) throw new Error("Conversation diagnostic unavailable");
+      return result.receipt;
+    }
     const credentialEpoch = client.credentialEpoch;
     const credentialRequest = { clientId: client.id, assertCurrent() {
       if (closing || !client.initialized || client.credentialEpoch !== credentialEpoch) throw new Error("unauthorized");
