@@ -22,19 +22,21 @@ export interface WorkspaceUserQuestion {
 // Unified Workspace interaction contract (Hara-owned; modelled on a request/decision pair). Every
 // user-facing pause is one request kind on one channel. permission and plan_review are always sync.
 export const WORKSPACE_INTERACTION_LIFECYCLE_CAPABILITY = "workspace.interaction-lifecycle.v1";
+export const WORKSPACE_QUESTION_WITHDRAWAL_CAPABILITY = "workspace.question-withdrawal.v1";
+export const isWorkspaceOrdinaryQuestion = (question: WorkspaceUserQuestion) => question.reason === "explicit" || question.reason === "lookup_ambiguous";
 export type WorkspaceInteractionKind = "permission" | "ask_user_question" | "plan_review";
 export type WorkspaceInteractionDelivery = "sync" | "async";
 export type WorkspaceInteractionDismissReason = "paused" | "aborted" | "run_ended" | "superseded";
 type RunEnd = "run_ended" | "aborted";
-export interface WorkspaceClosedQuestion {
-  requestId: string; kind: "ask_user_question"; runId: string; taskId: string; outcome: RunEnd | "superseded";
-}
+type WithdrawalEvidence = { afterMessageId: string; afterMessageAt: string };
+export type WorkspaceClosedQuestion = { requestId: string; kind: "ask_user_question"; runId: string; taskId: string }
+  & ({ outcome: RunEnd | "superseded" } | ({ outcome: "withdrawn" } & WithdrawalEvidence));
 export interface WorkspaceAskUserQuestionRequest {
   requestId: string; kind: "ask_user_question"; delivery: WorkspaceInteractionDelivery;
   questions: { question: string; header?: string; options: string[]; optionDetails?: WorkspaceQuestionOption[] }[];
   metadata: { reason: WorkspaceQuestionReason; intent?: WorkspaceQuestionIntent; taskId: string; runId: string;
     failures?: ReturnType<WorkspaceExecutionAudit["recentToolFailures"]>; choices?: { action: WorkspaceToolRecoveryAction; recommended: boolean }[];
-    headingTarget?: string; displayId?: string; canContinueWithAssumption?: true; why?: string; missing?: string; checked?: WorkspaceQuestionCheck[] };
+    headingTarget?: string; displayId?: string; canContinueWithAssumption?: true; canFollowUp?: true; why?: string; missing?: string; checked?: WorkspaceQuestionCheck[] };
 }
 export interface WorkspaceQuestionOption { label: string; note?: string; recommended?: true; source?: "workspace_roster" }
 export const workspaceQuestionOptions = (question: WorkspaceUserQuestion): WorkspaceQuestionOption[] =>
@@ -74,7 +76,7 @@ export function workspacePlanReviewInteraction(): never {
 }
 
 export interface WorkspaceAsyncAnswer { id: string; question: string; answer: string }
-type Decision = { id: string; outcome: "answered" | WorkspaceInteractionDismissReason };
+type Decision = { id: string } & ({ outcome: "answered" | WorkspaceInteractionDismissReason } | ({ outcome: "withdrawn" } & WithdrawalEvidence));
 interface State {
   revision: number; resourceBinding: WorkspaceResourceBinding; runId: string; fuseNextAt: number;
   prepared: boolean; answeredQuestionIds: string[]; dismissed: boolean; referenceAcknowledged: boolean; misses: number; failures: number; budgetAcknowledged: boolean;
@@ -84,6 +86,11 @@ interface State {
 const LEGACY_KEYS = ["revision", "resourceBinding", "runId", "prepared", "answeredQuestionIds", "dismissed", "referenceAcknowledged", "misses", "failures", "budgetAcknowledged", "question"];
 const QUESTION_KEYS = ["id", "reason", "question", "options", "taskId", "runId"], QUESTION_OPTIONAL = ["header", "delivery", "intent", "messageKey"];
 const OUTCOMES = ["answered", "paused", "aborted", "run_ended", "superseded"];
+function validWithdrawalEvidence(value: Record<string, unknown>): boolean {
+  return typeof value.afterMessageId === "string" && UUID.test(value.afterMessageId) && value.afterMessageId !== value.id
+    && typeof value.afterMessageAt === "string" && Number.isFinite(Date.parse(value.afterMessageAt))
+    && new Date(value.afterMessageAt).toISOString() === value.afterMessageAt;
+}
 /** Unanswered async questions that may coexist in one run. */
 export const MAX_ASYNC_QUESTIONS = 3;
 // Batch admission treats roster enumeration as context work. Successful agent_list results do not
@@ -126,7 +133,9 @@ export class WorkspaceUserInteraction {
         || !Array.isArray(value.asyncAnswers) || value.asyncAnswers.length > MAX_ASYNC_QUESTIONS
         || !value.asyncAnswers.every(row => plain(row) && exact(row, ["id", "question", "answer"]) && typeof row.id === "string" && UUID.test(row.id) && text(row.question, 800) && text(row.answer, 2000))
         || !Array.isArray(value.decisions) || value.decisions.length > 64
-        || !value.decisions.every(row => plain(row) && exact(row, ["id", "outcome"]) && typeof row.id === "string" && UUID.test(row.id) && OUTCOMES.includes(String(row.outcome)))
+        || !value.decisions.every(row => plain(row) && typeof row.id === "string" && UUID.test(row.id)
+          && (row.outcome === "withdrawn" ? exact(row, ["id", "outcome", "afterMessageId", "afterMessageAt"]) && validWithdrawalEvidence(row)
+            : exact(row, ["id", "outcome"]) && OUTCOMES.includes(String(row.outcome))))
         || !Number.isSafeInteger(value.revision) || Number(value.revision) < 0 || value.runId !== binding.runId
         || !sameWorkspaceResourceBinding(value.resourceBinding as WorkspaceResourceBinding, this.state.binding())
         || !Array.isArray(value.answeredQuestionIds) || value.answeredQuestionIds.length > 64
@@ -149,7 +158,7 @@ export class WorkspaceUserInteraction {
     return [...(s.question && !s.dismissed ? [s.question] : []), ...s.asyncQuestions].map(workspaceAskInteraction);
   }
   /** The recorded resolution of a request, or null while it is still open/unknown. */
-  decision(requestId: string): { requestId: string; dismissed: false } | { requestId: string; dismissed: true; reason: WorkspaceInteractionDismissReason } | null {
+  decision(requestId: string): { requestId: string; dismissed: false } | { requestId: string; dismissed: true; reason: WorkspaceInteractionDismissReason | "withdrawn" } | null {
     const row = [...this.state.read().decisions].reverse().find(item => item.id === requestId);
     if (!row) return null;
     return row.outcome === "answered" ? { requestId, dismissed: false } : { requestId, dismissed: true, reason: row.outcome };
@@ -157,13 +166,32 @@ export class WorkspaceUserInteraction {
   closedQuestions(ended?: RunEnd): WorkspaceClosedQuestion[] {
     const s = this.state.read();
     const open = new Set([...(s.question ? [s.question.id] : []), ...s.asyncQuestions.map(q => q.id)]);
-    const latest = new Map(s.decisions.map(row => [row.id, row.outcome]));
+    const latest = new Map(s.decisions.map(row => [row.id, row]));
     for (const id of open) {
-      if (ended) latest.set(id, ended);
+      if (ended) latest.set(id, { id, outcome: ended });
       else latest.delete(id);
     }
-    return [...latest].flatMap(([requestId, outcome]) => outcome === "run_ended" || outcome === "aborted" || outcome === "superseded"
-      ? [{ requestId, kind: "ask_user_question" as const, runId: this.binding.runId, taskId: this.taskId, outcome }] : []).slice(-64);
+    return [...latest.values()].flatMap<WorkspaceClosedQuestion>(row => {
+      const identity = { requestId: row.id, kind: "ask_user_question" as const, runId: this.binding.runId, taskId: this.taskId };
+      if (row.outcome === "withdrawn") return [{ ...identity, outcome: row.outcome, afterMessageId: row.afterMessageId, afterMessageAt: row.afterMessageAt }];
+      return row.outcome === "run_ended" || row.outcome === "aborted" || row.outcome === "superseded" ? [{ ...identity, outcome: row.outcome }] : [];
+    }).slice(-64);
+  }
+  ordinaryQuestion(id: string): WorkspaceUserQuestion | undefined {
+    const state = this.state.read();
+    const question = state.question?.id === id && !state.dismissed ? state.question : state.asyncQuestions.find(row => row.id === id);
+    return question && isWorkspaceOrdinaryQuestion(question) ? question : undefined;
+  }
+  /** The Host owns the matching accepted follow-up and the conversation lease. */
+  withdrawOrdinaryQuestion(id: string, evidence: WithdrawalEvidence): void {
+    const state = this.state.read();
+    const sync = state.question?.id === id && !state.dismissed ? state.question : undefined;
+    const question = sync ?? state.asyncQuestions.find(row => row.id === id);
+    const row = { id, outcome: "withdrawn" as const, ...evidence };
+    if (!question || !isWorkspaceOrdinaryQuestion(question) || !validWithdrawalEvidence(row))
+      throw new Error("Workspace ordinary question or follow-up changed");
+    this.state.update(state.revision, value => ({ ...value, ...(sync ? { question: null, dismissed: false } : {}),
+      asyncQuestions: value.asyncQuestions.filter(item => item.id !== id), decisions: [...value.decisions, row].slice(-64) }));
   }
   hasAsyncQuestions(): boolean { return this.state.read().asyncQuestions.length > 0; }
   isDismissed(): boolean { return this.state.read().dismissed; }

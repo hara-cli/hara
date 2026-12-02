@@ -123,7 +123,7 @@ test("formal startServe local branch boots without provider/global config and en
   await assert.rejects(client.request("initialize",{token:"x".repeat(64)}),/unauthorized/);
   await assert.rejects(client.request("initialize",{token:"中".repeat(64)}),/unauthorized/);
   await assert.rejects(client.request("initialize",{token:handle.token,clientCapabilities:[1]}),/capabilities/);
-  const init=await client.request("initialize",{token:handle.token,clientCapabilities:["workspace.extensions.manager.v1"]});assert.deepEqual(init.capabilities,["workspace.local-dev.v2","workspace.question-decisions.v1","workspace.read-only-release.v1","workspace.extensions.v1","workspace.extensions.manager.v1","workspace.extensions.owner-review.v1","workspace.user-interaction.v1","workspace.interaction.v2","workspace.interaction-lifecycle.v1","workspace.rate-limit-wait.v1","workspace.chat-recovery.v1","workspace.local-channels.v1","workspace.local-channels.peer.v1","workspace.channel-pass.v1","workspace.channel-queue.v1","workspace.channel-autonomy.v1","workspace.colleague-schedules.v1","workspace.runtime-login-effort.v1","workspace.runtime-form.v1","workspace.default-runtime.v1","workspace.onboarding.v1","workspace.agents.create-batch.v1", "workspace.media.v1","workspace.media.states.v1", "workspace.media.import.v1", "workspace.i18n.v1","workspace.agents.archive.v1","workspace.agents.appearance.v1","workspace.runtime-proxy.v1","workspace.runtime-stage-events.v1","workspace.live-trace.v1","workspace.message-timing.v1","workspace.assistant-preview.v1","workspace.native-session.v1","workspace.runtime-permissions.v1","workspace.provider-outcome.v1"]);assert.equal(init.workspace.workspaces.length,0);
+  const init=await client.request("initialize",{token:handle.token,clientCapabilities:["workspace.extensions.manager.v1"]});assert.deepEqual(init.capabilities,["workspace.local-dev.v2","workspace.question-decisions.v1","workspace.read-only-release.v1","workspace.extensions.v1","workspace.extensions.manager.v1","workspace.extensions.owner-review.v1","workspace.user-interaction.v1","workspace.interaction.v2","workspace.interaction-lifecycle.v1","workspace.rate-limit-wait.v1","workspace.question-withdrawal.v1","workspace.chat-recovery.v1","workspace.local-channels.v1","workspace.local-channels.peer.v1","workspace.channel-pass.v1","workspace.channel-queue.v1","workspace.channel-autonomy.v1","workspace.colleague-schedules.v1","workspace.runtime-login-effort.v1","workspace.runtime-form.v1","workspace.default-runtime.v1","workspace.onboarding.v1","workspace.agents.create-batch.v1", "workspace.media.v1","workspace.media.states.v1", "workspace.media.import.v1", "workspace.i18n.v1","workspace.agents.archive.v1","workspace.agents.appearance.v1","workspace.runtime-proxy.v1","workspace.runtime-stage-events.v1","workspace.live-trace.v1","workspace.message-timing.v1","workspace.assistant-preview.v1","workspace.native-session.v1","workspace.runtime-permissions.v1","workspace.provider-outcome.v1"]);assert.equal(init.workspace.workspaces.length,0);
   await assert.rejects(client.request("session.create",{}),/Workspace must be explicit|legacy/);
   const created=await client.request("workspace.create",{label:"Personal",expectedRevision:init.workspace.revision});
   await client.request("workspace.connection.synthetic",{workspaceId:created.workspaceId,expectedGeneration:created.resourceGeneration,expectedRevision:0});
@@ -283,6 +283,73 @@ test("RPC stops a saved question only from the selected private conversation", a
     assert.deepEqual(stopped.closedInteractions, [{ kind: "ask_user_question", requestId: before.pendingQuestion.id,
       runId, taskId: before.taskId, outcome: "aborted" }]);
     assert.equal(modelCalls, 1);
+  } finally { await owner.close(); await other.close(); await handle.close(); }
+});
+
+test("question follow-up RPC verifies a later non-answer and publishes a durable withdrawal", async () => {
+  const root = dir(), originalMessage = randomUUID();
+  const observed = [];
+  const handle = await startLocalWorkspaceServe({ host: "127.0.0.1", port: 0, cwd: root }, {
+    root, version: "synthetic", providerFactory(_connection, binding) {
+      return { id: "openai", model: binding.model, async turn(args) {
+        const call = observed.push(args);
+        if (call === 1) return { text: "", stop: "tool_use", toolUses: [
+          { id: randomUUID(), name: "ask_user", input: { question: "Which format?", options: ["PDF", "Markdown"] } },
+        ] };
+        if (call > 4) return { text: "Now continuing explicitly.", stop: "end", toolUses: [] };
+        const { questionId, afterMessageId } = JSON.parse(args.history.at(-1).content);
+        const withdrawal = { id: randomUUID(), name: "withdraw_question",
+          input: { questionId, afterMessageId: call === 2 ? originalMessage : afterMessageId } };
+        return { text: "", stop: "tool_use", toolUses: call === 3
+          ? [withdrawal, { id: randomUUID(), name: "workspace_write", input: { path: "never.txt", content: "never" } }]
+          : [withdrawal] };
+      } };
+    },
+  });
+  const owner = await connect(handle), other = await connect(handle);
+  try {
+    const init = await owner.request("initialize", { token: handle.token });
+    assert(init.capabilities.includes("workspace.question-withdrawal.v1"));
+    await other.request("initialize", { token: handle.token });
+    const w = await owner.request("workspace.create", { label: "Follow-up", expectedRevision: init.workspace.revision });
+    await owner.request("workspace.select", { workspaceId: w.workspaceId, expectedRevision: (await owner.request("workspace.list")).revision });
+    const scope = { workspaceId: w.workspaceId, expectedGeneration: w.resourceGeneration, agentId: w.selectedAgentId };
+    await owner.request("workspace.connection.synthetic", { workspaceId: w.workspaceId, expectedGeneration: w.resourceGeneration, expectedRevision: 0 });
+    const main = w.agents.find(row => row.agentId === w.selectedAgentId);
+    await owner.request("workspace.agents.setPermissionTier", { ...scope, permissionTier: "controlled",
+      configRevision: main.configRevision, agentEpoch: main.agentEpoch });
+    const sent = await owner.request("workspace.session.send", { ...scope, message: "Prepare the fixture report", requestId: originalMessage, source: "ui" });
+    const read = async () => (await owner.request("workspace.snapshot", { workspaceId: w.workspaceId, agentId: w.selectedAgentId })).conversation;
+    const pending = await until(async () => { const view = await read(); return view.state === "awaiting_user" ? view : null; });
+    const questionId = pending.pendingQuestion.id;
+    assert.equal(pending.pendingInteractions[0].metadata.canFollowUp, true);
+    const params = { ...scope, questionId, message: "Change of plan: I no longer need a report." };
+    const followUp = (client, extra = {}) => client.request("workspace.session.follow-up-question", { ...params, requestId: randomUUID(), ...extra });
+    await assert.rejects(followUp(other), /view/);
+    await assert.rejects(followUp(owner, { requestId: originalMessage }), /request/);
+    await assert.rejects(followUp(owner, { questionId: randomUUID() }), /ordinary question/);
+    assert.equal(observed.length, 1);
+    for (let call = 2; call <= 3; call++) {
+      assert.equal((await followUp(owner)).runId, sent.runId);
+      const retained = await until(async () => { const view = await read(); return observed.length === call && view.state === "awaiting_user" ? view : null; });
+      assert.equal(retained.pendingQuestion.id, questionId);
+      assert.equal(retained.closedInteractions, undefined);
+      assert.deepEqual(observed[call - 1].tools.map(tool => tool.name), ["withdraw_question"]);
+    }
+    const requestId = randomUUID();
+    assert.equal((await followUp(owner, { requestId })).runId, sent.runId);
+    const closed = await until(async () => { const view = await read(); return view.state === "blocked" && view.closedInteractions?.length ? view : null; });
+    assert.equal(closed.pendingQuestion, null);
+    const [receipt] = closed.closedInteractions;
+    assert.deepEqual(receipt, { kind: "ask_user_question", requestId: questionId, runId: sent.runId, taskId: pending.taskId,
+      outcome: "withdrawn", afterMessageId: requestId, afterMessageAt: new Date(receipt.afterMessageAt).toISOString() });
+    assert.equal(closed.history.at(-1).content, params.message);
+    assert.equal(observed.length, 4);
+    assert.equal((await followUp(owner, { requestId })).duplicate, true);
+    await assert.rejects(owner.request("workspace.session.answer", { ...scope, questionId, message: "PDF", requestId: randomUUID() }), /changed|no answer/);
+    const resumed = await owner.request("workspace.session.resume", { ...scope, message: "/continue", requestId: randomUUID(), source: "ui" });
+    assert.equal(resumed.runId, sent.runId);
+    await until(async () => observed.length === 5 && (await read()).state !== "running");
   } finally { await owner.close(); await other.close(); await handle.close(); }
 });
 
