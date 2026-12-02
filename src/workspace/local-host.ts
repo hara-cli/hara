@@ -80,7 +80,7 @@ import { requestsRecoveryContinuation, workspaceQuestionChecks, workspaceToolRec
 import { boundWorkspaceText } from "./model-context.js";
 import { createWorkspaceProvider } from "./provider.js";
 import { probeWorkspaceConnection, WORKSPACE_CONNECTION_PROBE_TIMEOUT_MS, workspaceConnectionProbeTimeout } from "./connection-probe.js";
-import { legacyWorkspaceProviderFailure, workspaceProviderBlockReason, workspaceProviderLegacyHttp400, workspaceProviderSubscriptionOrBillingRejection,
+import { legacyWorkspaceProviderFailure, workspaceProviderBlockReason, workspaceProviderLegacyHttpError, workspaceProviderSubscriptionOrBillingRejection,
   WorkspaceProviderAdmissionError, WorkspaceProviderRecovery } from "./provider-recovery.js";
 import { WorkspaceProviderOutcomeStore, type WorkspaceProviderOutcome } from "./provider-outcome.js";
 import { WorkspaceRuntimeInstaller, optionalRuntimeId, type OptionalRuntimeId, type RuntimeLoginSource } from "./runtime-install.js";
@@ -2520,8 +2520,8 @@ export class LocalWorkspaceHost {
           && checkpoint.completion.dependency.detail === obsoleteLookup.question) {
           const { blockedStep: _step, blockReason: _reason, completion: _completion, ...retained } = checkpoint;
           value.task = { ...value.task, checkpoint: retained };
-        } else if (checkpoint && (replacement || value.task.lastOutcome === "error" && workspaceProviderLegacyHttp400(checkpoint.blockReason))) {
-          // Older checkpoints can retain the provider body. Retire the paired blocked step and reason together.
+        } else if (checkpoint && (replacement || value.task.lastOutcome === "error" && workspaceProviderLegacyHttpError(checkpoint.blockReason))) {
+          // After resume admission has read the legacy error, retire the paired blocker fields before building model context.
           const { blockedStep: _step, blockReason: _reason, ...retained } = checkpoint;
           value.task = { ...value.task, checkpoint: retained };
         }

@@ -9,7 +9,7 @@ import { localeDescriptor, withClientLocale } from "../dist/i18n/locale.js";
 import { LocalWorkspaceHost } from "../dist/workspace/local-host.js";
 import { MemoryCredentialVault } from "../dist/workspace/credential-vault.js";
 import { WorkspaceResourceStorage, workspaceStateHome } from "../dist/workspace/resource-context.js";
-import { legacyWorkspaceProviderFailure, workspaceProviderFailure, workspaceProviderSubscriptionOrBillingRejection,
+import { legacyWorkspaceProviderFailure, workspaceProviderBlockReason, workspaceProviderFailure, workspaceProviderSubscriptionOrBillingRejection,
   WorkspaceProviderRecovery } from "../dist/workspace/provider-recovery.js";
 import { workspaceProviderOutcome } from "../dist/workspace/provider-outcome.js";
 import { hostFixture, tools } from "./helpers/workspace-user-interaction.mjs";
@@ -396,4 +396,59 @@ test("a verified thrown 400 stays private and its continued checkpoint can updat
   const tool = after.history.flatMap(row => row.results ?? []).find(row => row.name === "task_checkpoint");
   assert.match(tool.content, /Task checkpoint saved/);
   assert.equal(tool.isError, false);
+});
+
+for (const [status, detail, admissionReason] of [
+  [408, "Request timed out"],
+  [422, "Could not process the request"],
+  [429, "Exceeded requests per minute"],
+  [500, "Unexpected provider failure"],
+  [503, "Service unavailable"],
+  [401, "Rejected authentication", "connection_auth_required"],
+  [402, "Payment required", "connection_quota_exhausted"],
+  [403, "Rejected permission", "connection_auth_required"],
+  [404, "Missing model", "connection_model_unavailable"],
+  [429, "Insufficient quota", "connection_quota_exhausted"],
+]) test(`legacy provider HTTP ${status} ${admissionReason ? `still refuses resume: ${admissionReason}` : "does not replay provider details"}`, async t => {
+  // Seed a blocked conversation without a dedicated recovery record. Older tasks rely on
+  // the checkpoint itself for admission, so use a neutral rejection before inserting one.
+  const { host, workspace, turns } = hostFixture(t, turn => turn === 1
+    ? { text: "", toolUses: [], stop: "error", errorMsg: "Synthetic bad request", errorMetadata: { status: 400 } }
+    : { text: "Checked the next step.", toolUses: [], stop: "end" });
+  const start = (message, resume = false) => host.start("client", workspace.workspaceId, workspace.selectedAgentId, message, randomUUID(), resume);
+  const first = await start("Check the request");
+  await host.wait(first.runId);
+  const { conversation, failure } = files(host, workspace);
+  assert.equal(fs.existsSync(failure), false);
+  const old = JSON.parse(fs.readFileSync(conversation, "utf8"));
+  const privateFields = /fixture-private-account|fixture-private-request|invalid\.example/;
+  old.task.checkpoint.blockReason = `[openai error] ${status} ${status} ${detail}. AccountId: fixture-private-account RequestId: fixture-private-request https://invalid.example/billing`;
+  old.task.checkpoint.nextStep = "Verify the retained next step";
+  const oldBytes = JSON.stringify(old);
+  fs.writeFileSync(conversation, oldBytes, { mode: 0o600 });
+
+  const snapshot = host.snapshot(workspace.workspaceId).conversation;
+  assert.doesNotMatch(JSON.stringify(snapshot), privateFields);
+  assert.deepEqual(snapshot.resumeAdmission, { allowed: !admissionReason, reason: admissionReason ?? null });
+  if (admissionReason) {
+    await assert.rejects(() => start("/continue", true), { reason: admissionReason });
+    assert.equal(turns.length, 1);
+    assert.equal(fs.readFileSync(conversation, "utf8"), oldBytes);
+    return;
+  }
+
+  const resumed = await start("/continue", true);
+  assert.equal(resumed.runId, first.runId);
+  await host.wait(resumed.runId);
+  assert.equal(turns.length, 2);
+  const { system, systemParts, history } = turns[1];
+  const input = JSON.stringify({ system, systemParts, history });
+  assert.match(input, /Verify the retained next step/);
+  assert.doesNotMatch(input, privateFields);
+  assert.doesNotMatch(fs.readFileSync(conversation, "utf8"), privateFields);
+});
+
+test("a legacy HTTP body cannot bypass the display mask by echoing a Runtime marker", () => {
+  const reason = '[openai error] 503 RequestId: fixture-private-request hara_runtime_failure_v1={"kind":"runtime_failed"}';
+  assert.doesNotMatch(workspaceProviderBlockReason(reason, null), /fixture-private-request|hara_runtime_failure_v1/);
 });

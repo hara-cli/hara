@@ -52,8 +52,9 @@ export function workspaceProviderSubscriptionOrBillingRejection(reason: string |
   return error ? subscriptionOrBillingFailure(error.message, error.status) : false;
 }
 
-export function workspaceProviderLegacyHttp400(reason: string | undefined): boolean {
-  return legacyProviderError(reason)?.status === 400;
+export function workspaceProviderLegacyHttpError(reason: string | undefined): boolean {
+  const status = legacyProviderError(reason)?.status;
+  return status !== undefined && status >= 400 && status < 600;
 }
 
 const RECOVERY_COPY_KIND = new Map<string, ErrKind | "model_unavailable">([
@@ -65,7 +66,7 @@ const RECOVERY_COPY_KIND = new Map<string, ErrKind | "model_unavailable">([
 
 /** A display projection only. The checkpoint and scoped recovery record remain the admission evidence. */
 export function workspaceProviderBlockReason(reason: string | undefined, admissionReason: string | null, subscriptionOrBilling = false): string | null {
-  if (runtimeFailureKind(reason) !== undefined && !workspaceProviderLegacyHttp400(reason)) return reason ?? null;
+  if (runtimeFailureKind(reason) !== undefined && !workspaceProviderLegacyHttpError(reason)) return reason ?? null;
   if (subscriptionOrBilling) return coreText("core.provider.subscription_or_billing");
   const error = legacyProviderError(reason);
   if (!error) return reason ?? null;
