@@ -217,6 +217,75 @@ test("two answer connections compete for one durable question; stale/cross-scope
  } finally {await a.close();await b.close();await handle.close();}
 });
 
+test("RPC stops a saved question only from the selected private conversation", async () => {
+  const root = dir();
+  let modelCalls = 0;
+  const handle = await startLocalWorkspaceServe({ host: "127.0.0.1", port: 0, cwd: root }, {
+    root, version: "synthetic", providerFactory(_connection, binding) {
+      return { id: "openai", model: binding.model, async turn() {
+        modelCalls++;
+        return { text: "", stop: "tool_use", usage: { input: 1, output: 1 }, toolUses: [
+          { id: randomUUID(), name: "ask_user", input: { question: "Which format?", options: ["PDF", "Markdown"] } },
+        ] };
+      } };
+    },
+  });
+  const owner = await connect(handle), other = await connect(handle);
+  try {
+    const init = await owner.request("initialize", { token: handle.token });
+    await other.request("initialize", { token: handle.token });
+    const workspace = await owner.request("workspace.create", { label: "Question", expectedRevision: init.workspace.revision });
+    const scope = { workspaceId: workspace.workspaceId, expectedGeneration: workspace.resourceGeneration };
+    const select = async (client, workspaceId) => client.request("workspace.select", {
+      workspaceId, expectedRevision: (await client.request("workspace.list")).revision,
+    });
+    await select(owner, scope.workspaceId);
+    await owner.request("workspace.connection.synthetic", { ...scope, expectedRevision: 0 });
+    const main = workspace.agents.find(row => row.agentId === workspace.selectedAgentId);
+    const target = { ...scope, agentId: main.agentId };
+    const read = async () => (await owner.request("workspace.snapshot", { workspaceId: scope.workspaceId, agentId: main.agentId })).conversation;
+    await owner.request("workspace.agents.setPermissionTier", { ...target, permissionTier: "controlled",
+      configRevision: main.configRevision, agentEpoch: main.agentEpoch });
+    const roster = await owner.request("workspace.snapshot", { workspaceId: scope.workspaceId, agentId: main.agentId });
+    await owner.request("workspace.agents.createBatch", { ...scope, expectedCatalogRevision: roster.agentRevision,
+      runId: randomUUID(), rows: [{ draftKey: "other", username: "other", profile: { displayName: "Other colleague" },
+        instructions: "Synthetic fixture", runtimeId: "pi", permissionTier: "controlled" }] });
+    const colleague = (await owner.request("workspace.snapshot", { workspaceId: scope.workspaceId, agentId: main.agentId }))
+      .agents.find(row => row.kind === "colleague");
+    const { runId } = await owner.request("workspace.session.send", { ...target, message: "Prepare a report", requestId: randomUUID() });
+    const before = await until(async () => {
+      const view = await read();
+      return view.state === "awaiting_user" ? view : null;
+    });
+    const stop = { ...target, runId };
+    const expectRejected = async () => {
+      await assert.rejects(other.request("workspace.session.cancel", stop), /another view/);
+      assert.equal((await read()).revision, before.revision);
+    };
+    await expectRejected();
+    const elsewhere = await other.request("workspace.create", { label: "Other Workspace",
+      expectedRevision: (await other.request("workspace.list")).revision });
+    await select(other, elsewhere.workspaceId);
+    await expectRejected();
+    await select(other, scope.workspaceId);
+    await other.request("workspace.agent.select", { ...scope, agentId: colleague.agentId });
+    await expectRejected();
+    const kept = await read();
+    assert.equal(kept.pendingQuestion.id, before.pendingQuestion.id);
+    assert.equal(kept.closedInteractions, undefined);
+    assert.equal(modelCalls, 1);
+
+    await other.request("workspace.agent.select", target);
+    await other.request("workspace.session.cancel", stop);
+    const stopped = await read();
+    assert.equal(stopped.state, "cancelled");
+    assert.equal(stopped.pendingQuestion, null);
+    assert.deepEqual(stopped.closedInteractions, [{ kind: "ask_user_question", requestId: before.pendingQuestion.id,
+      runId, taskId: before.taskId, outcome: "aborted" }]);
+    assert.equal(modelCalls, 1);
+  } finally { await owner.close(); await other.close(); await handle.close(); }
+});
+
 test("chat recovery RPC sends a fresh task with explicit intent even when text says continue", async () => {
  const root=dir();let calls=0;
  const handle=await startLocalWorkspaceServe({host:"127.0.0.1",port:0,cwd:root},{root,version:"synthetic",providerFactory(_connection,binding){return{

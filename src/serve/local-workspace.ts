@@ -636,7 +636,12 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
         || !Number.isSafeInteger(params.expectedNativeRevision) || Number(params.expectedNativeRevision) < 0) throw new Error("Explicit native session reset approval and current revisions required");
       return host.newNativeSession(client.id, workspaceId, params.agentId, Number(params.expectedRevision), Number(params.expectedNativeRevision), params.requestId);
     }
-    if (method === "workspace.session.cancel") { fields(["workspaceId", "expectedGeneration", "agentId", "runId"]); if (!text(params.agentId) || !text(params.runId)) throw new Error("invalid cancel"); host.cancel(workspaceId, params.agentId, params.runId); return { state: "draining" }; }
+    if (method === "workspace.session.cancel") {
+      fields(["workspaceId", "expectedGeneration", "agentId", "runId"]);
+      if (!text(params.agentId) || !text(params.runId)) throw new Error("invalid cancel");
+      host.cancel(workspaceId, params.agentId, params.runId, client.id);
+      return { state: "draining" };
+    }
     throw new Error("unsupported Workspace method; no legacy route or authority fallback");
   };
   wss.on("connection", ws => {

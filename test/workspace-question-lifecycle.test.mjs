@@ -92,7 +92,7 @@ for (const stop of [true, false]) test(`an unanswered question leaves a closed r
   await f.host.wait(run.runId);
   const pending = f.host.snapshot(workspaceId).conversation.pendingQuestion;
   if (stop) {
-    f.host.cancel(workspaceId, agentId, run.runId);
+    f.host.cancel(workspaceId, agentId, run.runId, "client");
     assert.equal(f.turns.length, 1);
     assert.equal(f.host.snapshot(workspaceId).conversation.resumeAdmission.allowed, false);
   } else {

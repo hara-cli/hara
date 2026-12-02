@@ -3119,7 +3119,7 @@ export class LocalWorkspaceHost {
     this.closeRunInteractions(job);
     if (job.value.attempt?.state !== "draining") { job.value.attempt = { ...job.value.attempt!, state: "draining" }; this.commit(job); }
   }
-  cancel(workspaceId: string, agentId: string, runId: string): void {
+  cancel(workspaceId: string, agentId: string, runId: string, clientId?: string): void {
     if (this.options.boundaryCommandControl || this.agentCommandProtectionActive(workspaceId)) throw new AgentBoundaryContractError("AUTHORITY_UNVERIFIED", "control.commandRequired");
     const job = this.jobs.get(runId);
     if (job && !job.closed) {
@@ -3127,6 +3127,11 @@ export class LocalWorkspaceHost {
       this.cancelOwnedJob(job);
       return;
     }
+    // Internal callers can stop the live jobs they manage. Closing a saved task requires a private client view.
+    if (clientId === undefined) throw new Error("active Workspace run unavailable");
+    const view = this.clients.get(clientId);
+    if (view?.workspaceId !== workspaceId || view.agentId !== agentId || view.channelId)
+      throw new Error("Workspace run belongs to another view");
     const context = this.context(workspaceId), store = new WorkspaceConversationStore(context.storage, agentId);
     const lease = WorkspaceSessionLease.acquire(context.storage, store.sessionId);
     try {
