@@ -121,6 +121,8 @@ import { WorkspaceRuntimeUsageCache, planColleagueUsageDispatch, type WorkspaceU
 import { executeLegacyPrint } from "./legacy-print.js";
 import { RuntimeStageRecorder, WorkspaceRuntimeStageStore, projectRuntimeStageReports, type WorkspaceLiveTrace,
   MAX_RUNTIME_STAGE_REPORTS, type RuntimeStageReport } from "./runtime-stage-events.js";
+import { waitForWorkspaceRateLimit, workspaceRateLimitResetTime, workspaceRateLimitRetryFresh, WorkspaceRateLimitWaitStore,
+  WORKSPACE_RATE_LIMIT_WAIT_MS } from "./rate-limit-wait.js";
 import { runtimeStageErrorKind } from "../agent-runtime/stage-observer.js";
 import { RECENT_CONVERSATION, recentConversation, WorkspaceContextCompactions } from "./context-compaction.js";
 import { CODEX_SESSION_ORIGIN_MISMATCH, codexSessionPool } from "../agent-runtime/codex-session.js";
@@ -210,6 +212,7 @@ interface LocalJob {
   liveTraceTimer?: ReturnType<typeof setInterval>;
   liveTraceKey?: string;
   stopRequested?: true;
+  rateLimitWait?: { store: WorkspaceRateLimitWaitStore; cancel: AbortController };
   folderUserMessage?: { id: string; text: string };
 }
 export type LocalWorkspaceProviderFactory = (connection: ScopedConnection, binding: ScopedRunConnection,
@@ -690,8 +693,10 @@ export class LocalWorkspaceHost {
   private runtimeUsageAccounts(workspaceId: string, context: WorkspaceHostContext): WorkspaceUsageAccount[] {
     const list = this.connectionSnapshot(context);
     const connectionId = list.activeConnectionId ?? list.defaultConnectionId ?? null;
+    const connection = list.connections.find(row => row.id === connectionId);
     return context.resources.agents.list().agents.filter(agent => agent.state === "active")
-      .map(agent => ({ workspaceId, agentId: agent.agentId, runtimeId: agent.runtime.id, connectionId }));
+      .map(agent => ({ workspaceId, agentId: agent.agentId, runtimeId: agent.runtime.id, connectionId,
+        connectionRevision: connection?.revision, credentialGeneration: connection && "credentialGeneration" in connection ? connection.credentialGeneration : undefined }));
   }
   private async refreshRuntimeUsage(workspaceId: string, context: WorkspaceHostContext): Promise<void> {
     try {
@@ -1583,6 +1588,7 @@ export class LocalWorkspaceHost {
     const runtimeStages = this.runtimeStageReports(context, selected, value.sessionId);
     const nativeSessionFailure = !live && selectedNative?.threadId ? this.nativeSessionFailure(value, runtimeStages) : undefined;
     const providerFailure = live ? {} : this.providerFailureSnapshot(context, value, runtimeStages);
+    const rateLimit = this.rateLimitProjection(context, value, Boolean(live?.rateLimitWait));
     const connectionRecovery = !live && this.options.mode === "workspace" && !this.agentCommandProtectionActive(workspaceId)
       ? this.connectionRecovery(context, value, providerFailure.providerOutcome) : undefined;
     return { workspaceId, resourceGeneration: context.storage.run(() => currentWorkspaceResourceBinding()!.generation),
@@ -1615,6 +1621,7 @@ export class LocalWorkspaceHost {
           ? { folderAccessRequest: live.folderAccess?.card() ?? null } : {}),
         // Unified interaction view (permission + sync/async ask). pendingQuestion stays the legacy sync shape.
         pendingInteractions: this.pendingInteractions(context, value, approvals),
+        ...(rateLimit ? { rateLimit } : {}),
         ...(closedInteractions.length ? { closedInteractions } : {}),
         usage: value.usage, runUsage: value.runUsage, pastTaskCount: value.pastTasks.length,
         contextCompactions: new WorkspaceContextCompactions(context.storage, selected, value.sessionId).views(),
@@ -1658,7 +1665,7 @@ export class LocalWorkspaceHost {
     try {
       const waitingFor = job.folderAccess?.card() ? "folder_access"
         : [...this.pending.values()].some(pending => pending.job === job) ? "permission"
-          : job.interaction?.question() ? "question" : null;
+          : job.interaction?.question() ? "question" : job.rateLimitWait ? "rate_limit" : null;
       return job.runtimeStages?.live(waitingFor);
     } catch { return undefined; }
   }
@@ -1779,6 +1786,56 @@ export class LocalWorkspaceHost {
     try { return new WorkspaceProviderRecovery(context.storage, value.agentId, channelId, binding).reason(binding.runId)
       ?? legacyWorkspaceProviderFailure(value.task?.checkpoint?.blockReason); }
     catch { return "connection_recovery_unavailable" as const; }
+  }
+  private rateLimitProjection(context: WorkspaceHostContext, value: WorkspaceConversation, liveWaiting = false) {
+    if (!value.attempt || endedWorkspaceTask(value) || value.recoveryRestriction?.kind === "unknown_outcome") return;
+    try { return new WorkspaceRateLimitWaitStore(context.storage, value.attempt.runId).view(value.attempt.attemptId, liveWaiting); }
+    catch { return undefined; }
+  }
+  private rateLimitAttached(job: LocalJob): boolean {
+    const view = this.clients.get(job.clientId);
+    return !job.closed && !this.closing && !this.updateLease && !job.signal.aborted
+      && view?.workspaceId === job.workspaceId && view.agentId === job.agentId && view.epoch === job.selectionEpoch && !view.channelId;
+  }
+  private async waitForRateLimit(job: LocalJob, outcome: WorkspaceProviderOutcome, observedAt: number, replaySafe: boolean) {
+    const { connection, agent } = job.binding;
+    const usage = this.usageCache.read({ workspaceId: job.workspaceId, agentId: job.agentId, runtimeId: agent.runtimeId, connectionId: connection.connectionId,
+      connectionRevision: connection.connectionRevision, credentialGeneration: connection.credentialGeneration }, observedAt).view;
+    const resetAt = workspaceRateLimitResetTime(observedAt, outcome.retryAfterMs, usage.fresh && usage.availability === "exhausted" ? usage.resetAt : null);
+    const store = new WorkspaceRateLimitWaitStore(job.context.storage, job.id), attemptId = job.lease.attemptId;
+    const canWait = replaySafe && this.rateLimitAttached(job) && resetAt !== null && resetAt - observedAt <= WORKSPACE_RATE_LIMIT_WAIT_MS;
+    const receipt = store.record(attemptId, resetAt, canWait);
+    job.runtimeStages?.markRetry("runtime_rate_limit", { resetAt: receipt.resetAt, waitedOnce: receipt.waitedOnce });
+    if (receipt.phase !== "waiting" || resetAt === null) return;
+    const cancel = new AbortController(), signal = AbortSignal.any([job.signal, cancel.signal]);
+    const attached = () => this.rateLimitAttached(job);
+    job.rateLimitWait = { store, cancel };
+    this.changed(job.workspaceId, job.agentId);
+    try {
+      const reached = await waitForWorkspaceRateLimit(resetAt, signal, attached);
+      if (!reached || !workspaceRateLimitRetryFresh(resetAt) || !store.finish(attemptId, "released")) {
+        store.finish(attemptId, "interrupted");
+        return;
+      }
+      return () => {
+        if (signal.aborted || !attached() || !workspaceRateLimitRetryFresh(resetAt)) {
+          store.finish(attemptId, "interrupted");
+          throw new Error("Workspace rate-limit retry lost its live window");
+        }
+      };
+    } finally {
+      job.rateLimitWait = undefined;
+      this.changed(job.workspaceId, job.agentId);
+    }
+  }
+  pauseRateLimit(clientId: string, workspaceId: string, agentId: string, runId: string) {
+    const job = this.jobs.get(runId);
+    if (!job?.rateLimitWait || job.clientId !== clientId || job.workspaceId !== workspaceId || job.agentId !== agentId || !this.rateLimitAttached(job))
+      throw new Error("Workspace rate-limit wait is unavailable for this view");
+    job.lease.assertCurrent();
+    if (!job.rateLimitWait.store.finish(job.lease.attemptId, "paused")) throw new Error("Workspace rate-limit wait already ended");
+    job.rateLimitWait.cancel.abort();
+    return { state: "paused" as const };
   }
   private connectionRecovery(context: WorkspaceHostContext, value: WorkspaceConversation, outcome: WorkspaceProviderOutcome | undefined) {
     const task = value.task, binding = task?.workspaceRunBinding;
@@ -2592,6 +2649,8 @@ export class LocalWorkspaceHost {
         && !answerQuestion.options.some(option => option.trim() === message.trim())) recoveryRestriction = undefined;
 
       if (resume && value.task?.workspaceRunBinding) {
+        const rateLimit = !channel && !replacement ? this.rateLimitProjection(context, value) : undefined;
+        if (rateLimit?.resetAt && Date.parse(rateLimit.resetAt) > Date.now()) throw new Error("Workspace is waiting for the provider rate limit to reset");
         const failure = this.resumeProviderFailure(context, value, channel?.id);
         if (failure && !replacement) throw new WorkspaceProviderAdmissionError(failure);
         const binding = value.task.workspaceRunBinding;
@@ -2855,6 +2914,8 @@ export class LocalWorkspaceHost {
               .record({ runId: binding.runId, attemptId: owned.lease.attemptId, modelCall, outcome });
           } catch { /* Optional display evidence cannot change the run's terminal state. */ }
         },
+        onRateLimit: !parent && !channel && !scheduledConnection && !commandExecution && !this.realKey && binding.budget.mode === "interactive"
+          && origin.source === "ui" && origin.channel === "rpc" ? (outcome, observedAt, replaySafe) => this.waitForRateLimit(owned, outcome, observedAt, replaySafe) : undefined,
         runtimeStages: owned.runtimeStages, messageTiming: owned.messageTiming,
         onNativeRisks: events => {
           owned.lease.assertCurrent();
@@ -3007,13 +3068,17 @@ export class LocalWorkspaceHost {
       job.outcome = await withWorkspaceAgentMemory(job.context.storage, job.agentId, job.context.project, () => runConfiguredAgent(job.value.history, job.options!,
         new AgentRuntimeRegistry(undefined, job.context.runtimes, job.context.runtimeModels, this.options.jsonCliPolicyFactory)));
       this.closeRunInteractions(job);
+      const waitState = job.signal.aborted && !job.stopRequested ? this.rateLimitProjection(job.context, job.value)?.state : undefined;
+      const waitInterrupted = waitState === "interrupted" || waitState === "missed";
+      if (waitInterrupted) job.outcome = { status: "error", error: "[workspace provider error] 429 workspace_provider_rate_limited" };
       if (!job.signal.aborted && job.interaction?.question()) {
         job.value.task = this.questionCheckpoint(job.value.task!, job.interaction.question()!);
         job.outcome = { status: "completed" };
       }
       if (job.outcome.status === "error") this.noteCredentialFailure(job, job.outcome.error);
-      job.value.task = finishTaskExecution(job.value.task!, job.outcome, [], job.signal.aborted)!;
-      job.value.attempt = { ...job.value.attempt!, state: job.signal.aborted ? "cancelled" : job.outcome.status === "completed" ? "completed" : "blocked", endedAt: new Date().toISOString() };
+      const cancelled = job.signal.aborted && !waitInterrupted;
+      job.value.task = finishTaskExecution(job.value.task!, job.outcome, [], cancelled)!;
+      job.value.attempt = { ...job.value.attempt!, state: cancelled ? "cancelled" : job.outcome.status === "completed" ? "completed" : "blocked", endedAt: new Date().toISOString() };
       this.commit(job);
     } catch (error) {
       try { this.closeRunInteractions(job); } catch { /* retained state is validated again on the next read */ }
@@ -3140,7 +3205,7 @@ export class LocalWorkspaceHost {
         throw new Error("active Workspace run unavailable");
       interaction.reconcile(task.decisions);
       const question = interaction.retainedQuestion();
-      if (!(question && canContinueWithAssumption(question)) && !interaction.hasAsyncQuestions())
+      if (!(question && canContinueWithAssumption(question)) && !interaction.hasAsyncQuestions() && !this.rateLimitProjection(context, value))
         throw new Error("active Workspace run unavailable");
       const now = new Date().toISOString();
       value.task = { ...task, status: "blocked", lastOutcome: "halted", endedAt: now, updatedAt: now };

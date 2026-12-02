@@ -60,8 +60,10 @@ export interface RuntimeStageEvent {
   outcome: RuntimeStageOutcome | null;
   source: RuntimeStageSource;
   errorKind: RuntimeStageErrorKind | null;
+  resetAt?: string | null;
+  waitedOnce?: boolean;
 }
-export type RuntimeStageWaitingFor = "question" | "folder_access" | "permission" | null;
+export type RuntimeStageWaitingFor = "question" | "folder_access" | "permission" | "rate_limit" | null;
 type ActiveStage = { event: RuntimeStageEvent; lastActivityMs: number; quietAfterMs: number | null };
 export interface WorkspaceLiveTrace {
   report: RuntimeStageReport;
@@ -149,12 +151,17 @@ function validRuntime(value: unknown): value is RuntimeStageRuntime {
     && (!Object.hasOwn(value, "effortSource") || ["auto", "user", "default"].includes(String(value.effortSource)));
 }
 function validEvent(value: unknown): value is RuntimeStageEvent {
-  if (!plain(value) || !exact(value, [...eventKeys, ...(Object.hasOwn(value, "targetLabel") ? ["targetLabel"] : [])]) || !integer(value.seq) || value.seq === 0
+  if (!plain(value)) return false;
+  const rateLimit = Object.hasOwn(value, "resetAt") || Object.hasOwn(value, "waitedOnce");
+  if (!exact(value, [...eventKeys, ...(Object.hasOwn(value, "targetLabel") ? ["targetLabel"] : []), ...(rateLimit ? ["resetAt", "waitedOnce"] : [])]) || !integer(value.seq) || value.seq === 0
     || !stages.includes(String(value.kind)) || !["start", "end", "mark"].includes(String(value.phase))
     || !duration(value.offsetMs) || !(value.durationMs === null || duration(value.durationMs))
     || !(value.call === null || integer(value.call) && value.call > 0)
     || !(value.toolName === null || toolName(value.toolName))
     || !(value.outcome === null || outcomes.includes(String(value.outcome))) || !source(value.source) || !nullableError(value.errorKind)) return false;
+  if (rateLimit && (value.kind !== "retry" || value.errorKind !== "runtime_rate_limit" || typeof value.waitedOnce !== "boolean"
+    || value.resetAt !== null && (typeof value.resetAt !== "string" || !Number.isFinite(Date.parse(value.resetAt))
+      || new Date(value.resetAt).toISOString() !== value.resetAt))) return false;
   if (Object.hasOwn(value, "targetLabel") && (value.kind !== "tool_call" || !isSafeRuntimeTargetLabel(value.targetLabel))) return false;
   if (value.kind === "queued" && (value.call !== null || value.toolName !== null || value.source !== "host")) return false;
   if (value.durationMs !== null && value.durationMs > value.offsetMs) return false;
@@ -245,11 +252,11 @@ export class RuntimeStageRecorder {
     if (!integer(tokens, 1_000_000_000)) return invalid();
     this.report.contextTokens = tokens;
   }
-  markRetry(error: RuntimeStageErrorKind): void {
+  markRetry(error: RuntimeStageErrorKind, rateLimit?: { resetAt: string | null; waitedOnce: boolean }): void {
     if (this.closed) return;
     if (!errorKind(error)) return invalid();
     this.noteModelActivity();
-    this.append({ kind: "retry", phase: "mark", offsetMs: this.offset(), durationMs: null, call: null, toolName: null, outcome: null, source: "host", errorKind: error });
+    this.append({ kind: "retry", phase: "mark", offsetMs: this.offset(), durationMs: null, call: null, toolName: null, outcome: null, source: "host", errorKind: error, ...rateLimit });
   }
   beginEvent(kind: SpanKind, input: { call?: number; toolName?: string; source?: RuntimeStageSource; targetLabel?: string; command?: boolean } = {}):
     (outcome?: RuntimeStageOutcome, error?: RuntimeStageErrorKind | null) => void {

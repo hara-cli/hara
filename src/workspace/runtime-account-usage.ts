@@ -6,6 +6,8 @@ export interface WorkspaceUsageAccount {
   agentId: string;
   runtimeId: AgentRuntimeId;
   connectionId: string | null;
+  connectionRevision?: number;
+  credentialGeneration?: string;
 }
 export interface WorkspaceUsageAttention {
   state: "ok" | "limit_reached" | "parse_unavailable";
@@ -20,7 +22,7 @@ export class WorkspaceRuntimeUsageCache {
   constructor(private readonly collector?: WorkspaceUsageCollector) {}
 
   private key(account: WorkspaceUsageAccount): string {
-    return JSON.stringify([account.workspaceId, account.runtimeId, account.connectionId]);
+    return JSON.stringify([account.workspaceId, account.runtimeId, account.connectionId, account.connectionRevision, account.credentialGeneration]);
   }
   read(account: WorkspaceUsageAccount, nowMs = Date.now()): WorkspaceUsageAttention {
     const window = this.rows.get(this.key(account));

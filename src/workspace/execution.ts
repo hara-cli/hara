@@ -84,8 +84,10 @@ interface PermitState {
   contextStats?: WorkspaceContextStats;
   wakeChars: number;
   audit: WorkspaceExecutionAudit;
-  providerFailure?: { modelCall: number; outcome: WorkspaceProviderOutcome };
+  providerFailure?: { modelCall: number; outcome: WorkspaceProviderOutcome; observedAt: number };
   onProviderFailure?: (modelCall: number, outcome: WorkspaceProviderOutcome) => void;
+  onRateLimit?: (outcome: WorkspaceProviderOutcome, observedAt: number, replaySafe: boolean) => Promise<(() => void) | undefined>;
+  rateLimitRetryCheck?: () => void;
   runtimeStages?: RuntimeStageRecorder;
   messageTiming?: MessageTimingRecorder;
   firstStageToken: boolean;
@@ -167,6 +169,7 @@ export function createWorkspaceRunPermit(input: {
   modelHistory?: { history: NeutralMsg[]; start: number; retain?: (result: ToolResult) => string; usedTokens?: () => number; recentConversation?: boolean };
   observeContext?(value: WorkspaceContextObservation): void;
   onProviderFailure?(modelCall: number, outcome: WorkspaceProviderOutcome): void;
+  onRateLimit?: PermitState["onRateLimit"];
   /** Host-created diagnostic recorder, never accepted from model/RPC data. */
   runtimeStages?: RuntimeStageRecorder;
   messageTiming?: MessageTimingRecorder;
@@ -251,6 +254,7 @@ export function createWorkspaceRunPermit(input: {
       if (args.signal?.aborted || (binding.budget.mode !== "interactive" && (state.usage.modelCalls >= binding.budget.maxRounds
         || state.usage.inputTokens + state.usage.outputTokens >= binding.budget.maxTokens))) throw new Error("Workspace model budget exhausted or cancelled");
       if (state.interaction?.check(state.interactionUsage?.() ?? state.usage, Date.now() - started)) throw new Error("Workspace is waiting for user input; model not dispatched");
+      state.rateLimitRetryCheck?.();
       state.resetRoundClock?.();
       state.boundaryExecution?.beforeModel(state.usage.modelCalls);
       publishUsage(state, { modelCalls: 1 });
@@ -298,6 +302,8 @@ export function createWorkspaceRunPermit(input: {
       const operation = Promise.resolve().then(async () => {
         assertLive();
         if (guardedArgs.signal.aborted) throw new Error("Workspace model cancelled");
+        state.rateLimitRetryCheck?.();
+        state.rateLimitRetryCheck = undefined;
         if (state.runtimeModel) return state.runtimeModel(guardedArgs);
         try { return await input.provider.turn(guardedArgs); }
         catch (error) {
@@ -336,14 +342,14 @@ export function createWorkspaceRunPermit(input: {
         if (input.signal.aborted || args.signal?.aborted || revoked.signal.aborted) { outcome = "cancelled"; errorKind = "cancelled"; }
         runtimeStageObserve(state, () => endStage?.(outcome, outcome === "error" ? stageError : undefined));
         state.audit.finish(auditIndex, performance.now() - callStarted, outcome, errorKind, status);
-        if (outcome === "error" && errorKind === "provider_error" && providerFailure) state.providerFailure = { modelCall, outcome: providerFailure };
+        if (outcome === "error" && errorKind === "provider_error" && providerFailure) state.providerFailure = { modelCall, outcome: providerFailure, observedAt: Date.now() };
       }
     },
   };
   state = { completionEvidence: createWorkspaceCompletionEvidence(input.storage, binding, input.completionRecovery), nativeConversationSafe: true, compactionSource: input.compactionSource, onNativeRisks: input.onNativeRisks, storage: input.storage, assertLive, provider, cwd, managedProject, ...(managedProject ? { managedLegacyRoot: legacyRoot, legacyManagedProject } : {}), hasLegacyToolPolicy: Boolean(input.resources.agents.resolveTask(binding.agent).toolPolicy), stateHome, signal: input.signal, tools: new Set(input.toolNames), usage: { ...input.usage },
     updateUsage: input.updateUsage, pending: new Set(), lease: input.lease, retired: false, started: false, wakeChars: 0,
     interaction: input.interaction, retryActionKey: input.retryActionKey, onQuestion: input.onQuestion, onInteractionChanged: input.onInteractionChanged, interactionUsage: input.interactionUsage, startedAt: started, toolTail: Promise.resolve(),
-    audit: new WorkspaceExecutionAudit(input.storage, binding.runId, binding.agent.agentId), onProviderFailure: input.onProviderFailure,
+    audit: new WorkspaceExecutionAudit(input.storage, binding.runId, binding.agent.agentId), onProviderFailure: input.onProviderFailure, onRateLimit: input.onRateLimit,
     runtimeStages: input.runtimeStages, messageTiming: input.messageTiming, firstStageToken: false, onRuntimeStageChanged: input.onRuntimeStageChanged,
     ...(input.modelHistory ? { modelHistory: { ...input.modelHistory,
       prefixDigest: createHash("sha256").update(canonical(input.modelHistory.history.slice(0, input.modelHistory.start))).digest("hex") } } : {}) };
@@ -554,6 +560,24 @@ export function workspaceRunFinishProviderFailure(permit: WorkspaceRunPermit): W
   if (!failure || state.signal.aborted) return undefined;
   state.onProviderFailure?.(failure.modelCall, failure.outcome);
   return failure.outcome;
+}
+export async function workspaceRunWaitForRateLimit(permit: WorkspaceRunPermit, replaySafe: boolean): Promise<"retry" | "question" | "blocked"> {
+  const state = stateOf(permit), failure = state.providerFailure;
+  if (!state.onRateLimit || failure?.outcome.kind !== "rate_limited" || state.signal.aborted) return "blocked";
+  try {
+    state.assertLive();
+    const operations = state.audit.read().operations;
+    const restriction = state.compactionSource?.().recoveryRestriction;
+    const unknown = restriction?.kind === "unknown_outcome" || state.completionEvidence.effectReceipts().some(row => row.state !== "completed")
+      || operations.some(row => row.kind === "tool" && (row.outcome === "running" || row.toolFailure?.outcome === "unknown"));
+    if (unknown && state.interaction && !state.interaction.question()) {
+      state.onQuestion?.(state.interaction.request("tool_problem"));
+      return "question";
+    }
+    state.rateLimitRetryCheck = await state.onRateLimit(failure.outcome, failure.observedAt,
+      replaySafe && !restriction && !unknown && !state.interaction?.pendingInteractions().length);
+    return state.rateLimitRetryCheck ? "retry" : "blocked";
+  } catch { return "blocked"; }
 }
 export function executeWorkspaceTool<T>(permit: WorkspaceRunPermit, name: string, execute: (input?: unknown) => Promise<T>, toolFailed?: (result: T) => boolean, toolInput?: unknown, toolCallId?: string, selectedTool?: Tool): Promise<T> {
   const state = stateOf(permit); state.assertLive();

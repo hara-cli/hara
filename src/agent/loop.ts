@@ -9,7 +9,7 @@ import type { Provider, NeutralMsg, ProviderRetryEvent, ToolResult, ImageAttachm
 import { isTaskRuntimeBinding } from "../agent-runtime/bindings.js";
 import { WORKSPACE_AGENT_EXECUTION_PENDING } from "../workspace/agent-binding.js";
 import { beginWorkspaceGovernedRun, executeWorkspaceTool, prepareWorkspaceRunHistory, prepareWorkspaceRunWakeBrief, workspaceRunToolAllowed, workspaceRunQuestion, workspaceRunIsInteractive, bindWorkspaceRoundClock, workspaceRunHasPendingInteraction, workspaceRunBeginToolBatch, workspaceRunAsk, workspaceRunAsyncAnswers, workspaceRunNativeEvidence, workspaceRunCanCompleteConversation, workspaceRunCompletionEvidence, type WorkspaceRunPermit } from "../workspace/execution.js";
-import { workspaceRunBeginProviderTurn, workspaceRunFinishProviderFailure } from "../workspace/execution.js";
+import { workspaceRunBeginProviderTurn, workspaceRunFinishProviderFailure, workspaceRunWaitForRateLimit } from "../workspace/execution.js";
 import { workspaceProviderCheckpointDetail } from "../workspace/provider-outcome.js";
 import { createToolImageStore, redactOwnedToolImageText } from "../tools/tool-images.js";
 import { redactOwnedToolImageValue } from "../security/tool-media-redaction.js";
@@ -2567,6 +2567,17 @@ async function runAgentInner(
         continue;
       }
       const workspaceFailure = opts.workspaceRun && kind !== "interrupted" ? workspaceRunFinishProviderFailure(opts.workspaceRun) : undefined;
+      if (workspaceFailure?.kind === "rate_limited" && opts.workspaceRun) {
+        const paused = pauseRunBudget(life);
+        if (paused) {
+          let recovery: Awaited<ReturnType<typeof workspaceRunWaitForRateLimit>>;
+          try { recovery = await workspaceRunWaitForRateLimit(opts.workspaceRun, replaySafe && !r.continuation); }
+          finally { resumeRunBudget(opts, life, paused); }
+          if (runSignal.aborted) return stoppedOutcome();
+          if (recovery === "retry") { history.pop(); continue; }
+          if (recovery === "question") return { status: "completed" };
+        }
+      }
       // Workspace checkpoints and retained tool results can enter the next model context.
       // Use only closed transport facts after the original retry/failover decisions have run.
       const failureDetail = workspaceFailure ? workspaceProviderCheckpointDetail(workspaceFailure) : undefined;
