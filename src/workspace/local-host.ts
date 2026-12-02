@@ -76,6 +76,7 @@ import { prepareWorkspaceStartContext, workspaceReferenceQuestionOptions, WORKSP
 import { prepareWorkspaceProjectLocations } from "./project-locations.js";
 import { WorkspaceColleagueReferences } from "./colleague-references.js";
 import { WorkspaceUserInteraction, workspacePermissionInteraction, workspaceQuestionOptions, type WorkspaceInteractionRequest, type WorkspaceUserQuestion } from "./user-interaction.js";
+import { WORKSPACE_APPROVAL_DEADLINE_MS, WorkspaceApprovalReceipts, type WorkspaceClosedApproval } from "./approval-receipts.js";
 import { requestsRecoveryContinuation, workspaceQuestionChecks, workspaceToolRecoveryChoices, type WorkspaceQuestionDecision } from "./question-decisions.js";
 import { boundWorkspaceText } from "./model-context.js";
 import { createWorkspaceProvider } from "./provider.js";
@@ -165,7 +166,7 @@ export interface WorkspaceConnectionResumeInput {
   expectedConnectionRevision: number; expectedCredentialGeneration: string; approved: true;
 }
 export interface LocalWorkspaceApproval {
-  id: string; workspaceId: string; agentId: string; runId: string; expiresAt: string;
+  id: string; workspaceId: string; agentId: string; runId: string; requestedAt: string; expiresAt: string;
   resourceGeneration: string;
   channelId?: string;
   kind: "agent_create" | "group_create" | "schedule_create" | "extension_call" | "instruction_update" | "memory_promote"; draft: { sourceName: string; toolName: string; target: string; action: "read" | "exec" } | InstructionDraft | { content: string; scope: "project" | "global" } | ColleagueCreateDraft | GroupCreateDraft | { title: string; task: string; timing: string; tz: string };
@@ -178,7 +179,7 @@ export interface ColleagueCreateDraft { username: string; displayName: string; t
 type ApprovalSettleState = "declined" | "expired" | "aborted";
 type ApprovalDecision = { approved: true; draft: ColleagueCreateDraft | LocalWorkspaceApproval["draft"]; catalogRevision?: number; channelRevision?: number } | { approved: false; state: ApprovalSettleState };
 interface PendingApproval { card: LocalWorkspaceApproval; clientId: string; selectionEpoch: number; job: LocalJob;
-  finish(decision: ApprovalDecision): void; timer: ReturnType<typeof setTimeout> }
+  finish(decision: ApprovalDecision): ApprovalDecision | undefined }
 interface MessageTimingEntry { selectionEpoch?: number; recorder: MessageTimingRecorder; identity: MessageTimingIdentity; clientId: string; storage: WorkspaceResourceStorage; store: WorkspaceMessageTimingStore; endedAt?: number }
 export type WorkspaceArchiveFailureReason = "archive_confirmation_required" | "archive_drain_timeout" | "archive_cleanup_failed" | "archive_schedule_rollback_failed";
 export class WorkspaceArchiveError extends Error {
@@ -833,10 +834,13 @@ export class LocalWorkspaceHost {
   }
   channelSnapshot(workspaceId: string, channelId: string, clientId: string) {
     const context = this.context(workspaceId), channel = this.localChannels(workspaceId).get(channelId), snapshot = this.localChannels(workspaceId).snapshot(channelId);
+    const approvals = this.visibleApprovals(row => row.clientId === clientId && row.card.workspaceId === workspaceId && row.card.channelId === channelId);
+    const closedInteractions: (WorkspaceClosedApproval & { agentId: string })[] = [];
     const participants = new Set(snapshot.turns.flatMap(turn => turn.replies
       .filter(reply => reply.started).map(reply => reply.agentId)));
     const questions = channel.memberIds.filter(agentId => participants.has(agentId)).flatMap(agentId => {
       const value = new WorkspaceConversationStore(context.storage, agentId, channelId).read(), pendingQuestion = this.pendingUserQuestion(context, value, false);
+      closedInteractions.push(...this.closedApprovals(context, value.sessionId).map(row => ({ ...row, agentId })));
       const pendingInteractions = this.pendingInteractions(context, value, [], false);
       if (!pendingQuestion && !pendingInteractions.length) return [];
       const live = value.task?.workspaceRunBinding ? this.jobs.get(value.task.workspaceRunBinding.runId) : undefined;
@@ -845,8 +849,8 @@ export class LocalWorkspaceHost {
         conversation: { pendingQuestion, pendingInteractions, taskState: value.task?.status ?? null, state: !pendingQuestion ? "running" : live ? "draining" : "awaiting_user",
           blockReason: workspaceProviderBlockReason(value.task?.checkpoint?.blockReason, resumeAdmission.reason), resumeAdmission } }];
     });
-    return { workspaceId, resourceGeneration: this.snapshotGeneration(workspaceId), ...snapshot, questions,
-      approvals: [...this.pending.values()].filter(row => row.clientId === clientId && row.card.workspaceId === workspaceId && row.card.channelId === channelId).map(row => row.card) };
+    return { workspaceId, resourceGeneration: this.snapshotGeneration(workspaceId), ...snapshot, questions, approvals,
+      ...(closedInteractions.length ? { closedInteractions } : {}) };
   }
   /** Reserved engine boundary. No RPC, environment, persisted metadata or prompt can enable dispatch. */
   startChannelAutonomy(): never { return assertChannelAutonomyProductionDispatch(); }
@@ -1565,6 +1569,9 @@ export class LocalWorkspaceHost {
     const selected = agentId ?? catalog.mainAgentId;
     if (!selected || !catalog.agents.some(agent => agent.agentId === selected)) throw new Error("Workspace Agent unavailable; no legacy roster was selected");
     const value = new WorkspaceConversationStore(context.storage, selected).read();
+    const approvals = this.visibleApprovals(pending => pending.card.workspaceId === workspaceId
+      && pending.card.agentId === selected && !pending.card.channelId && pending.clientId === clientId);
+    const closedInteractions = this.closedApprovals(context, value.sessionId);
     const live = [...this.jobs.values()].find(job => !job.closed && job.workspaceId === workspaceId && job.agentId === selected && !job.channelId);
     const trace = live && clientId === live.clientId ? this.liveTrace(live) : undefined;
     const connections = this.connectionSnapshot(context), selectedAgent = catalog.agents.find(agent => agent.agentId === selected)!;
@@ -1604,8 +1611,8 @@ export class LocalWorkspaceHost {
         ...(clientId && this.folderAccessClients.has(clientId) && live?.clientId === clientId
           ? { folderAccessRequest: live.folderAccess?.card() ?? null } : {}),
         // Unified interaction view (permission + sync/async ask). pendingQuestion stays the legacy sync shape.
-        pendingInteractions: this.pendingInteractions(context, value, [...this.pending.values()].filter(pending => pending.card.workspaceId === workspaceId
-          && pending.card.agentId === selected && !pending.card.channelId && pending.clientId === clientId).map(pending => pending.card)),
+        pendingInteractions: this.pendingInteractions(context, value, approvals),
+        ...(closedInteractions.length ? { closedInteractions } : {}),
         usage: value.usage, runUsage: value.runUsage, pastTaskCount: value.pastTasks.length,
         contextCompactions: new WorkspaceContextCompactions(context.storage, selected, value.sessionId).views(),
         runtimeStages,
@@ -1619,7 +1626,7 @@ export class LocalWorkspaceHost {
         history: value.history.map(message => message.role === "assistant" ? { role: message.role, text: message.text, tools: message.toolUses.map(tool => tool.name) }
           : message.role === "tool" ? { role: message.role, results: message.results.map(result => ({ id: result.id, name: result.name, content: result.content, isError: result.isError ?? false })) }
           : { role: message.role, content: message.content }) },
-      approvals: [...this.pending.values()].filter(pending => pending.card.workspaceId === workspaceId && pending.card.agentId === selected && !pending.card.channelId && pending.clientId === clientId).map(pending => pending.card),
+      approvals,
       ...this.modelMode() };
   }
   private messageTimingReports(context: WorkspaceHostContext, agentId: string, sessionId: string): MessageTimingReport[] {
@@ -1832,13 +1839,34 @@ export class LocalWorkspaceHost {
       return { state: "released" as const, requestId, runId, duplicate: false };
     } finally { lease.release(); }
   }
+  private visibleApprovals(matches: (pending: PendingApproval) => boolean): LocalWorkspaceApproval[] {
+    const now = Date.now();
+    return [...this.pending.values()].filter(matches).flatMap(pending => {
+      if (Date.parse(pending.card.expiresAt) > now) return [pending.card];
+      pending.finish({ approved: false, state: "expired" });
+      return [];
+    });
+  }
+  private closedApprovals(context: WorkspaceHostContext, sessionId: string): WorkspaceClosedApproval[] {
+    try { return new WorkspaceApprovalReceipts(context.storage, sessionId).closed(); }
+    catch { return []; } // Unavailable receipts cannot grant approval or block unrelated reads.
+  }
   answerApproval(clientId: string, workspaceId: string, id: string, approved: boolean, editedDraft?: unknown): void {
     const pending = this.pending.get(id), selection = this.clients.get(clientId);
     if (!pending || pending.card.workspaceId !== workspaceId || pending.clientId !== clientId || !selection || selection.workspaceId !== pending.card.workspaceId
       || (pending.card.channelId ? selection.channelId !== pending.card.channelId : selection.channelId || selection.agentId !== pending.card.agentId)
-      || selection.epoch !== pending.selectionEpoch || pending.job.signal.aborted || Date.parse(pending.card.expiresAt) <= Date.now()) throw new Error("approval expired or belongs to another view");
+      || selection.epoch !== pending.selectionEpoch || pending.job.signal.aborted) throw new Error("approval expired or belongs to another view");
+    if (Date.parse(pending.card.expiresAt) <= Date.now()) {
+      pending.finish({ approved: false, state: "expired" });
+      throw new Error("approval expired; no action was approved");
+    }
+    const settle = (decision: ApprovalDecision) => {
+      const result = pending.finish(decision);
+      if (!result || result.approved !== decision.approved || !result.approved && result.state !== "declined")
+        throw new Error("approval expired or is no longer available");
+    };
     assertWorkspaceRunAdmission(pending.job.permit, pending.job.options!, pending.job.binding.agent.runtimeId);
-    if (!approved) { pending.finish({ approved: false, state: "declined" }); return; }
+    if (!approved) { settle({ approved: false, state: "declined" }); return; }
     if (pending.card.kind === "group_create") {
       if (editedDraft !== undefined) throw new Error("Group approval cannot edit its frozen draft");
       const context = this.context(workspaceId), draft = pending.card.draft as GroupCreateDraft;
@@ -1846,11 +1874,11 @@ export class LocalWorkspaceHost {
         || pending.card.channelRevision !== this.localChannels(workspaceId).list().revision)
         throw new Error("Group or colleague roster changed; review a fresh group card");
       this.assertGroupMembers(context, draft.memberIds);
-      pending.finish({ approved: true, draft, catalogRevision: pending.card.catalogRevision, channelRevision: pending.card.channelRevision }); return;
+      settle({ approved: true, draft, catalogRevision: pending.card.catalogRevision, channelRevision: pending.card.channelRevision }); return;
     }
     if (pending.card.kind !== "agent_create") {
       if (editedDraft !== undefined) throw new Error("This approval cannot edit its frozen draft");
-      pending.finish({ approved: true, draft: pending.card.draft }); return;
+      settle({ approved: true, draft: pending.card.draft }); return;
     }
     const draft = editedDraft ?? pending.card.draft;
     const context = this.context(workspaceId);
@@ -1865,7 +1893,7 @@ export class LocalWorkspaceHost {
       history: pending.job.value.history, objective: pending.job.value.task?.objective ?? "" });
     if (pending.card.projectOptions?.includes(draft.project as string) && !currentProjects.options.includes(draft.project as string))
       throw new Error("Project candidate changed; review the current Workspace catalog");
-    pending.finish({ approved: true, draft: draft as unknown as ColleagueCreateDraft, catalogRevision: pending.card.catalogRevision });
+    settle({ approved: true, draft: draft as unknown as ColleagueCreateDraft, catalogRevision: pending.card.catalogRevision });
   }
   private assertGroupMembers(context: WorkspaceHostContext, members: unknown): void {
     if (!Array.isArray(members) || members.length < 2 || members.length > 64 || new Set(members).size !== members.length
@@ -1878,26 +1906,45 @@ export class LocalWorkspaceHost {
       || (job.channelId ? selection.channelId !== job.channelId : selection.channelId || selection.agentId !== job.agentId) || job.signal.aborted) {
       job.controller.abort(); return Promise.resolve({ approved: false, state: "aborted" });
     }
+    const issued = Date.now(), configuredTimeout = this.options.approvalTimeoutMs;
+    const duration = typeof configuredTimeout === "number" && Number.isFinite(configuredTimeout) && configuredTimeout > 0
+      ? Math.min(WORKSPACE_APPROVAL_DEADLINE_MS, Math.max(1, Math.floor(configuredTimeout))) : WORKSPACE_APPROVAL_DEADLINE_MS;
+    const deadline = issued + duration;
     const card: LocalWorkspaceApproval = { id: randomUUID(), workspaceId: job.workspaceId, agentId: job.agentId,
       resourceGeneration: job.binding.agent.resourceBinding.generation, ...(job.channelId ? { channelId: job.channelId } : {}),
-      runId: job.binding.runId, kind, expiresAt: new Date((job.binding.budget.mode === "interactive" ? Date.now() : Date.parse(job.value.attempt!.startedAt)) + (typeof this.options.approvalTimeoutMs === "number" && this.options.approvalTimeoutMs > 0 ? this.options.approvalTimeoutMs : job.binding.budget.timeoutMs)).toISOString(), draft: Object.freeze({ ...draft }),
+      runId: job.binding.runId, kind, requestedAt: new Date(issued).toISOString(), expiresAt: new Date(deadline).toISOString(), draft: Object.freeze({ ...draft }),
       ...(kind === "agent_create" ? { projectOptions: job.startContext?.projectLocations?.options ?? [],
         catalogRevision: job.context.resources.agents.list().revision } : {}),
       ...(kind === "group_create" ? { catalogRevision: job.context.resources.agents.list().revision,
         channelRevision: this.localChannels(job.workspaceId).list().revision } : {}) };
+    const receipts = new WorkspaceApprovalReceipts(job.context.storage, job.store.sessionId);
+    receipts.begin({ requestId: card.id, runId: card.runId, requestedAt: card.requestedAt, expiresAt: card.expiresAt });
     return new Promise(resolve => {
+      let timer: ReturnType<typeof setTimeout>;
       const onAbort = () => finish({ approved: false, state: "aborted" });
-      const finish = (decision: ApprovalDecision) => {
+      const finish = (decision: ApprovalDecision): ApprovalDecision | undefined => {
         if (!this.pending.delete(card.id)) return;
         clearTimeout(timer); job.signal.removeEventListener("abort", onAbort);
+        try {
+          const outcome = receipts.settle(card.id, decision.approved ? "allowed" : decision.state);
+          if (outcome !== "allowed") decision = { approved: false, state: outcome };
+        } catch { decision = { approved: false, state: "aborted" }; }
         // declined/expired soft-return like turn_limit — keep the job alive so the model can tell the human.
         // aborted (disconnect/close/signal) still cancels the run.
         if (!decision.approved && decision.state === "aborted") job.controller.abort();
         resolve(decision); this.changed(job.workspaceId, job.agentId);
+        return decision;
       };
-      const timer = setTimeout(() => finish({ approved: false, state: "expired" }), Math.max(1, Date.parse(card.expiresAt) - Date.now())); timer.unref();
-      this.pending.set(card.id, { card, clientId: job.clientId, selectionEpoch: selection.epoch, job, finish, timer });
-      job.signal.addEventListener("abort", onAbort, { once: true }); this.changed(job.workspaceId, job.agentId);
+      const checkDeadline = () => {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) { finish({ approved: false, state: "expired" }); return; }
+        timer = setTimeout(checkDeadline, Math.min(remaining, WORKSPACE_APPROVAL_DEADLINE_MS));
+        timer.unref();
+      };
+      this.pending.set(card.id, { card, clientId: job.clientId, selectionEpoch: selection.epoch, job, finish });
+      job.signal.addEventListener("abort", onAbort, { once: true });
+      checkDeadline();
+      this.changed(job.workspaceId, job.agentId);
     });
   }
   private interactionFor(context: WorkspaceHostContext, value: WorkspaceConversation): WorkspaceUserInteraction | undefined {
@@ -2013,7 +2060,7 @@ export class LocalWorkspaceHost {
   private pendingInteractions(context: WorkspaceHostContext, value: WorkspaceConversation, cards: readonly LocalWorkspaceApproval[], interactive = true): WorkspaceInteractionRequest[] {
     const pending = this.pendingUserQuestion(context, value, interactive);
     const asks = this.interactionFor(context, value)?.pendingInteractions().filter(row => row.metadata.reason !== "lookup_missing") ?? [];
-    return [...cards.map(card => workspacePermissionInteraction({ id: card.id, kind: card.kind, runId: card.runId, expiresAt: card.expiresAt, draft: { displayName: card.kind === "schedule_create" ? (card.draft as { title: string }).title : card.kind === "group_create" ? (card.draft as GroupCreateDraft).name : card.kind === "instruction_update" ? (card.draft as InstructionDraft).file : card.kind === "memory_promote" ? "Shared memory" : (card.draft as { displayName: string }).displayName } })), ...asks.map(ask => {
+    return [...cards.map(card => workspacePermissionInteraction({ id: card.id, kind: card.kind, runId: card.runId, requestedAt: card.requestedAt, expiresAt: card.expiresAt, draft: { displayName: card.kind === "schedule_create" ? (card.draft as { title: string }).title : card.kind === "group_create" ? (card.draft as GroupCreateDraft).name : card.kind === "instruction_update" ? (card.draft as InstructionDraft).file : card.kind === "memory_promote" ? "Shared memory" : (card.draft as { displayName: string }).displayName } })), ...asks.map(ask => {
       if (pending?.id !== ask.requestId) return ask;
       const { failures, choices, headingTarget, canContinueWithAssumption, why, missing, checked, optionDetails, displayId } = pending;
       return { ...ask, ...(optionDetails ? { questions: ask.questions.map(question => ({ ...question, optionDetails })) } : {}),

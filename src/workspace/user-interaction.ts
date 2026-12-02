@@ -35,7 +35,7 @@ export interface WorkspaceQuestionOption { label: string; note?: string; recomme
 export const workspaceQuestionOptions = (question: WorkspaceUserQuestion): WorkspaceQuestionOption[] =>
   question.options.map(label => ({ label }));
 export interface WorkspacePermissionRequest {
-  requestId: string; kind: "permission"; delivery: "sync"; action: string; summary: string; expiresAt?: string; metadata: { runId: string };
+  requestId: string; kind: "permission"; delivery: "sync"; action: string; summary: string; requestedAt?: string; expiresAt?: string; metadata: { runId: string };
 }
 export interface WorkspacePlanReviewRequest {
   requestId: string; kind: "plan_review"; delivery: "sync"; plan: string; metadata: { taskId: string; runId: string };
@@ -57,11 +57,11 @@ export function workspaceAskInteraction(q: WorkspaceUserQuestion): WorkspaceAskU
       ...(q.options.length ? { optionDetails: workspaceQuestionOptions(q) } : {}) }],
     metadata: { reason: q.reason, ...(q.intent ? { intent: q.intent } : {}), taskId: q.taskId, runId: q.runId } };
 }
-export function workspacePermissionInteraction(card: { id: string; kind: string; runId: string; expiresAt?: string; draft?: { displayName?: unknown } }): WorkspacePermissionRequest {
+export function workspacePermissionInteraction(card: { id: string; kind: string; runId: string; requestedAt?: string; expiresAt?: string; draft?: { displayName?: unknown } }): WorkspacePermissionRequest {
   assertWorkspaceInteractionDelivery("permission", "sync");
   const name = typeof card.draft?.displayName === "string" ? card.draft.displayName : "";
   return { requestId: card.id, kind: "permission", delivery: "sync", action: card.kind, summary: name ? `${card.kind}: ${name}` : card.kind,
-    ...(card.expiresAt ? { expiresAt: card.expiresAt } : {}), metadata: { runId: card.runId } };
+    ...(card.requestedAt ? { requestedAt: card.requestedAt } : {}), ...(card.expiresAt ? { expiresAt: card.expiresAt } : {}), metadata: { runId: card.runId } };
 }
 /** plan_review has a reserved slot only; no Workspace producer or resolver exists yet. */
 export function workspacePlanReviewInteraction(): never {
