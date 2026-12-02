@@ -125,10 +125,11 @@ test("rename option notes come from the current roster and recommend only the so
   assert.equal(question.intent, "rename_target");
   assert.deepEqual(question.options, ["Former Mori (former)", "Mori (current)"]);
   assert.deepEqual(question.optionDetails, [
-    { label: "Mori (current)", note: "Active colleague", recommended: true },
-    { label: "Former Mori (former)", note: "Archived colleague" },
+    { label: "Mori (current)", source: "workspace_roster", note: "Active colleague", recommended: true },
+    { label: "Former Mori (former)", source: "workspace_roster", note: "Archived colleague" },
   ]);
   assert.deepEqual(before.pendingInteractions[0].questions[0].optionDetails, question.optionDetails);
+  assert.deepEqual(before.pendingInteractions[0].questions[0].options, question.options);
   assert.equal(a.turns.length, 0);
   for (const ordinary of [{ ...question, reason: "explicit" }, { ...question, intent: undefined }]) {
     assert.equal(workspaceReferenceQuestionOptions(ordinary, agents.references(), agents.list().mainAgentId, "en")
@@ -141,6 +142,36 @@ test("rename option notes come from the current roster and recommend only the so
   assert(changed.optionDetails.every(option => option.note === "Archived colleague" && !option.recommended));
 });
 
+test("option details never recommend a duplicated, unverified or ineligible roster choice", () => {
+  const mainAgentId = "main";
+  const current = { agentId: "one", name: "Mori", aliases: ["current"], state: "active" };
+  const former = { agentId: "two", name: "Mori", aliases: ["former"], state: "archived" };
+  const options = ["Mori (former)", "Mori (current)"];
+  const question = { reason: "lookup_ambiguous", intent: "rename_target", options };
+  const describe = (rows, labels = options, locale = "en") =>
+    workspaceReferenceQuestionOptions({ ...question, options: labels }, rows, mainAgentId, locale);
+
+  assert.deepEqual(describe([current, former], options, "zh-Hant").map(option => option.note),
+    ["仍在使用的同事", "已封存的同事"]);
+  assert.deepEqual(describe([current, former], options, "zh-Hans").map(option => option.note),
+    ["仍在使用的同事", "已归档的同事"]);
+  for (const rows of [
+    [current],
+    [current, former, { ...current, agentId: "duplicate" }],
+    [{ ...current, agentId: mainAgentId }, former],
+    [{ ...current, mergedInto: "replacement" }, former],
+  ]) {
+    const details = describe(rows);
+    assert.deepEqual(details.map(option => option.label), options);
+    assert.equal(details.some(option => option.recommended), false);
+    assert(details.some(option => !option.source && !option.note));
+  }
+  for (const details of [
+    describe([current, { ...former, state: "active" }]),
+    describe([current, former], [...options, options[1]]),
+  ]) assert.equal(details.some(option => option.recommended), false);
+});
+
 test("Host: a sync ask_user enters the unified channel with its header and stops dispatch", async t => {
   const a = hostFixture(t, () => tools(["ask_user", { question: "Which format?", header: "Format", options: ["PDF", "Markdown"] }],
     ["workspace_write", { path: "never.txt", content: "must not run" }]));
@@ -150,6 +181,7 @@ test("Host: a sync ask_user enters the unified channel with its header and stops
   assert.equal(view.pendingQuestion.reason, "explicit"); assert.equal(view.pendingQuestion.header, "Format");
   assert.deepEqual(view.pendingInteractions.map(row => [row.kind, row.delivery, row.requestId]), [["ask_user_question", "sync", view.pendingQuestion.id]]);
   assert.deepEqual(view.pendingInteractions[0].questions[0].options, ["PDF", "Markdown"]);
+  assert.deepEqual(view.pendingInteractions[0].questions[0].optionDetails, [{ label: "PDF" }, { label: "Markdown" }]);
 });
 
 test("Host: an async ask lets a sibling read run, and a mid-run answer reaches the next model turn", async t => {

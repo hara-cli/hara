@@ -21,6 +21,7 @@ export interface WorkspaceUserQuestion {
 
 // Unified Workspace interaction contract (Hara-owned; modelled on a request/decision pair). Every
 // user-facing pause is one request kind on one channel. permission and plan_review are always sync.
+export const WORKSPACE_INTERACTION_LIFECYCLE_CAPABILITY = "workspace.interaction-lifecycle.v1";
 export type WorkspaceInteractionKind = "permission" | "ask_user_question" | "plan_review";
 export type WorkspaceInteractionDelivery = "sync" | "async";
 export type WorkspaceInteractionDismissReason = "paused" | "aborted" | "run_ended" | "superseded";
@@ -35,7 +36,7 @@ export interface WorkspaceAskUserQuestionRequest {
     failures?: ReturnType<WorkspaceExecutionAudit["recentToolFailures"]>; choices?: { action: WorkspaceToolRecoveryAction; recommended: boolean }[];
     headingTarget?: string; displayId?: string; canContinueWithAssumption?: true; why?: string; missing?: string; checked?: WorkspaceQuestionCheck[] };
 }
-export interface WorkspaceQuestionOption { label: string; note?: string; recommended?: true }
+export interface WorkspaceQuestionOption { label: string; note?: string; recommended?: true; source?: "workspace_roster" }
 export const workspaceQuestionOptions = (question: WorkspaceUserQuestion): WorkspaceQuestionOption[] =>
   question.options.map(label => ({ label }));
 export interface WorkspacePermissionRequest {

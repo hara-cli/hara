@@ -7,7 +7,7 @@ import { redactSensitiveText } from "../security/secrets.js";
 import { readWorkspaceResourceText, type WorkspaceResourceStorage } from "./resource-context.js";
 import type { Tool } from "../tools/registry.js";
 import { exact, plain, text } from "./local-state.js";
-import { workspaceQuestionOptions, workspaceRenameTargetQuestion, type WorkspaceUserQuestion } from "./user-interaction.js";
+import { workspaceQuestionOptions, workspaceRenameTargetQuestion, type WorkspaceQuestionOption, type WorkspaceUserQuestion } from "./user-interaction.js";
 import { coreText } from "../i18n/messages.js";
 import type { Locale } from "../i18n/locale.js";
 import type { WorkspaceProjectLocations } from "./project-locations.js";
@@ -62,10 +62,12 @@ export function workspaceReferenceQuestionOptions(question: WorkspaceUserQuestio
   const recommended = question.intent === "rename_target" && active.length === 1 && options.length >= 2
     && new Set(options.map(option => option.label)).size === options.length
     && options.every(option => roster.get(option.label)) ? active[0] : undefined;
-  const details = options.map(option => {
+  const details = options.map<WorkspaceQuestionOption>(option => {
     const state = roster.get(option.label)?.state;
-    return { ...option, ...(state ? { note: coreText(state === "active" ? "core.question.option.active_colleague" : "core.question.option.archived_colleague", locale) } : {}),
-      ...(option === recommended ? { recommended: true as const } : {}) };
+    if (!state) return option;
+    return { ...option, source: "workspace_roster",
+      note: coreText(state === "active" ? "core.question.option.active_colleague" : "core.question.option.archived_colleague", locale),
+      ...(option === recommended ? { recommended: true } : {}) };
   });
   const first = details.find(option => option.recommended);
   return first ? [first, ...details.filter(option => option !== first)] : details;
