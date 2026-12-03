@@ -10,10 +10,15 @@ const openCodeNames = new Map([
   ["read", "read_file"], ["write", "write_file"], ["edit", "edit_file"], ["list", "ls"],
   ["glob", "workspace_search"], ["grep", "workspace_search"], ["bash", "bash"],
 ]);
+const copilotNames = new Map([
+  ["view", "read_file"], ["read_file", "read_file"], ["create", "write_file"], ["write_file", "write_file"],
+  ["edit", "edit_file"], ["grep", "workspace_search"], ["glob", "workspace_search"], ["bash", "bash"], ["powershell", "shell"],
+]);
+const haraTool = (name: string) => /^(?:mcp__)?hara(?:_|[./:])/i.test(name);
 
 /** Display metadata only. The adapter's tool policy and completion checks remain authoritative. */
 export function createNativeToolStages(recorder: RuntimeStageRecorder | undefined, runtime: string) {
-  if (!recorder || runtime !== "opencode") return;
+  if (!recorder || runtime !== "opencode" && runtime !== "copilot") return;
   let sessionId: string | undefined;
   const calls = new Map<string, EndTool | null>();
   const start = (id: unknown, name: string | undefined, path: unknown) => {
@@ -32,12 +37,24 @@ export function createNativeToolStages(recorder: RuntimeStageRecorder | undefine
   };
   return {
     frame(value: Record<string, unknown>) {
+      if (runtime === "copilot") {
+        // Copilot's non-interactive session can include checkpoint replays and child-agent events.
+        if (value.checkpoint === true || value.agentId !== undefined) return;
+        const data = record(value.data);
+        if (!data || data.parentToolCallId != null) return;
+        if (value.type === "tool.execution_start" && wireId(data.toolName) && !haraTool(data.toolName)
+          && data.mcpServerName == null && data.mcpToolName == null) {
+          start(data.toolCallId, copilotNames.get(data.toolName), record(data.arguments)?.path);
+        }
+        if (value.type === "tool.execution_complete" && typeof data.success === "boolean") settle(data.toolCallId, data.success);
+        return;
+      }
       const part = record(value.part);
       if (value.type === "step_start" && part?.type === "step-start"
         && wireId(value.sessionID) && value.sessionID === part.sessionID) sessionId ??= value.sessionID;
       if (value.type !== "tool_use" || part?.type !== "tool" || !sessionId
         || value.sessionID !== sessionId || part.sessionID !== sessionId
-        || typeof part.tool !== "string" || !wireId(part.tool) || part.tool.startsWith("hara_")) return;
+        || !wireId(part.tool) || haraTool(part.tool)) return;
       const state = record(part.state);
       if (state?.status !== "completed" && state?.status !== "error") return;
       // OpenCode's JSON CLI emits the tool part at settlement. The span measures observation,

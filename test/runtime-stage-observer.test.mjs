@@ -44,6 +44,36 @@ test("OpenCode surfaces settled native tool parts in the active stream with only
  f.observer.finish(true);
  assert.equal(toolEvents(f).length, 4);
 });
+
+test("Copilot correlates native start and completion, hiding replay, subagent, MCP and raw output", () => {
+ const f = fixture("copilot");
+ f.observer.onSpawn();
+ const begin = (toolCallId, args = {}, extra = {}) => ({ type: "tool.execution_start",
+   data: { toolCallId, toolName: "view", arguments: args, ...extra } });
+ const end = (toolCallId, success) => ({ type: "tool.execution_complete", data: { toolCallId, success, result: "RAW_RESULT" } });
+ frame(f, end("orphan", true));
+ frame(f, { ...begin("replay"), checkpoint: true });
+ frame(f, { ...begin("child"), agentId: "other-agent" });
+ frame(f, begin("nested", {}, { parentToolCallId: "parent" }));
+ frame(f, begin("mcp", { path: "/private/MCP_SHADOW.md" }, { mcpServerName: "hara" }));
+ assert.equal(f.recorder.live(null).delivery, "buffered");
+ frame(f, begin("private-id", { path: "somewhere/README.md", command: "RAW_COMMAND" }));
+ frame(f, begin("private-id", { path: "changed.md" }));
+ assert.deepEqual(f.recorder.live(null).active.map(row => row.targetLabel), ["README.md"]);
+ f.advance(32);
+ frame(f, end("private-id", "true"));
+ assert.equal(f.recorder.live(null).active.length, 1);
+ frame(f, end("private-id", false)); frame(f, end("private-id", true));
+ assert.equal(toolEvents(f).at(-1).outcome, "error");
+ assert.equal(toolEvents(f).at(-1).durationMs, 32);
+ frame(f, begin("no-result", { path: "a/.env" }));
+ f.observer.finish(true);
+ assert.equal(f.recorder.live(null).delivery, "live");
+ assert.deepEqual(f.recorder.live(null).active, []);
+ assert.equal(f.recorder.live(null).steps, 2);
+ assert.equal(toolEvents(f).length, 3, "missing completion never creates an end event");
+ assert.doesNotMatch(JSON.stringify(toolEvents(f)), /RAW_|private-id|changed\.md|MCP_SHADOW|\.env/);
+});
 test("native lifecycle and completed messages never masquerade as a first token, including split JSON",()=>{
  const f=fixture();f.advance(5);f.observer.onSpawn();
  f.observer.onStdout('{"type":"thread.st');f.advance(8);f.observer.onStdout('arted","thread_id":"native-private-id","token":"PRIVATE_SECRET"}\n');
