@@ -25,6 +25,7 @@ const TEXT_ONLY_IMAGE_NOTE = "[Image attachment omitted: this Responses endpoint
 export function toResponsesInput(
   history: NeutralMsg[],
   supportsImages = true,
+  includePublicSummaries = true,
 ): any[] {
   const input: any[] = [];
   for (const message of history) {
@@ -72,7 +73,7 @@ export function toResponsesInput(
 
     if (message.role === "assistant") {
       if (message.continuation?.type === "responses_reasoning") {
-        input.push(...message.continuation.items);
+        input.push(...message.continuation.items.map(item => includePublicSummaries ? item : { ...item, summary: [] }));
       }
       if (message.text.trim()) input.push({ role: "assistant", content: message.text });
       for (const toolUse of message.toolUses) {
@@ -216,7 +217,7 @@ export function createResponsesProvider(opts: {
     model: opts.model,
     supportsToolImages: supportsImages,
     trailingTurnContext: true,
-    async turn({ system, history, tools, onText, onReasoning, onActivity, signal }: TurnArgs): Promise<TurnResult> {
+    async turn({ system, history, tools, onText, onReasoning, onPublicReasoningSummary, onActivity, signal }: TurnArgs): Promise<TurnResult> {
       const responseTools = tools.map((tool) => ({
         type: "function" as const,
         name: tool.name,
@@ -226,7 +227,7 @@ export function createResponsesProvider(opts: {
       const params: any = {
         model: opts.model,
         instructions: system,
-        input: toResponsesInput(history, supportsImages),
+        input: toResponsesInput(history, supportsImages, !opts.workspaceScoped),
         max_output_tokens: opts.maxOutputTokens ?? 32000,
         stream: true,
       };
@@ -363,6 +364,9 @@ export function createResponsesProvider(opts: {
             case "response.reasoning_summary_text.delta":
               if (opts.reasoningEffort !== "off" && typeof event.delta === "string") {
                 onReasoning?.(event.delta);
+                if (onPublicReasoningSummary && !signal?.aborted) {
+                  try { onPublicReasoningSummary(event.delta, [opts.apiKey]); } catch { /* Optional display. */ }
+                }
               }
               break;
             case "response.output_item.added":
@@ -487,7 +491,8 @@ export function createResponsesProvider(opts: {
       const continuationItems = [...reasoningItems.values()]
         .sort((left, right) => left.index - right.index)
         .map(({ item }) => item)
-        .filter((item) => item.content?.length || item.summary.length || item.encrypted_content !== undefined);
+        .filter((item) => item.content?.length || item.summary.length || item.encrypted_content !== undefined)
+        .map(item => opts.workspaceScoped ? { ...item, summary: [] } : item);
       return {
         text,
         toolUses: assembled.toolUses as ToolUse[],

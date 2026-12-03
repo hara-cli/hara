@@ -16,7 +16,7 @@ import { workspaceRunRuntimeStages } from "../workspace/execution.js";
 // A loaded handle is not an authority grant; current policy preparation and Host fences remain mandatory.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { JsonlRpcClient, ExternalJsonlRpcRequestError, ExternalJsonlRpcTransportError, type ExternalCommandCaptureResult } from "../external-sessions/process.js";
-import { redactToolSubprocessOutput } from "../security/subprocess-env.js";
+import { isSecretEnvironmentName, redactToolSubprocessOutput } from "../security/subprocess-env.js";
 import { canonical, plain } from "../workspace/local-state.js";
 import type { WorkspaceResourceStorage } from "../workspace/resource-context.js";
 import { codexThreadState, recordCodexEmptyThreadReset, codexConversationKey, codexCompactionThreshold, nativeContextFull, nativeCodexId as nativeId, nativeTokenCount as count, type CodexThreadState } from "../workspace/codex-thread.js";
@@ -69,6 +69,7 @@ interface ActiveTurn {
   text: string; settled: boolean;
   rawTokenObserved?: boolean; visibleItems: Map<string, boolean>; previewItem?: string; preview?: ReturnType<typeof createAssistantPreview>;
   previewOutput?: TurnArgs["onAssistantPreview"]; previewEnv: NodeJS.ProcessEnv;
+  publicReasoning?: { output: NonNullable<TurnArgs["onPublicReasoningSummary"]>; secrets: readonly string[] };
   seedRecord?: string;
   standingHash: string | null; compacted: boolean; partDigests: Map<string, string>;
 }
@@ -339,6 +340,14 @@ export class GovernedCodexSession {
       if (!expected || expected !== turnId || this.client !== client || this.active !== active || active.settled) return;
       try {
         active.activity();
+        if (method === "item/reasoning/summaryTextDelta") {
+          if (active.publicReasoning && nativeId(params.itemId) && Number.isSafeInteger(params.summaryIndex) && Number(params.summaryIndex) >= 0
+            && typeof params.delta === "string" && params.delta) {
+            try { active.assertCurrent(); active.publicReasoning.output(params.delta, active.publicReasoning.secrets); }
+            catch { /* Optional summary lost its scope. */ }
+          }
+          return;
+        }
         if (!businessEvent) return; // Payload-free watchdog only; no raw reasoning/tool output leaves this adapter.
         if (method === "item/agentMessage/delta") {
           if (!active.rawTokenObserved && typeof params.delta === "string" && params.delta.length) {
@@ -627,6 +636,10 @@ export class GovernedCodexSession {
       ].join("\n\n");
       if (Buffer.byteLength(currentPrompt) > 400_000) throw new Error("Codex native prompt context is too large");
       input.assertCurrent(); if (input.signal.aborted) throw new Error("interrupted");
+      if (args.onPublicReasoningSummary) {
+        active.publicReasoning = { output: args.onPublicReasoningSummary,
+          secrets: Object.entries(visibleEnv).flatMap(([name, value]) => value && isSecretEnvironmentName(name) ? [value] : []) };
+      }
       observeWorkspaceMessageTiming(this.permit, "T3");
       const started = await client.call<Record<string, unknown>>("turn/start", { threadId,
         input: [{ type: "text", text: currentPrompt, text_elements: [] }], cwd: input.cwd, approvalPolicy: "never", approvalsReviewer: "user",

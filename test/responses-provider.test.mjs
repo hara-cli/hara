@@ -43,6 +43,47 @@ function completed(output = [], usage = { input_tokens: 17, output_tokens: 9 }, 
   };
 }
 
+test("Workspace Responses dispatches only public summary deltas and never carries their text into a continuation", async t => {
+  const canary = "PUBLIC_SUMMARY_FIXTURE", publicChunks = ["PUBLIC_SUMMARY_", "FIXTURE"];
+  const opaque = "fixture-private-continuation";
+  const item = { type: "reasoning", id: "rs_fixture", summary: [{ type: "summary_text", text: canary }], encrypted_content: opaque };
+  const call = { type: "function_call", id: "fc_fixture", call_id: "call_fixture", name: "inspect_fixture", arguments: "{}" };
+  const mock = await listen([
+    { type: "response.reasoning_text.delta", sequence_number: 1, item_id: item.id, output_index: 0, delta: "RAW_REASONING_FIXTURE" },
+    ...publicChunks.map((delta, index) => ({ type: "response.reasoning_summary_text.delta",
+      sequence_number: index + 2, item_id: item.id, summary_index: 0, output_index: 0, delta })),
+    { type: "response.reasoning_summary_text.done", sequence_number: 4, item_id: item.id,
+      summary_index: 0, output_index: 0, text: "DUPLICATE_SUMMARY_FIXTURE" },
+    completed([item, { type: "message", id: "msg_fixture", role: "assistant", content: [{ type: "output_text", text: "Ready." }] }, call]),
+  ]);
+  t.after(() => new Promise(resolve => mock.server.close(resolve)));
+  const key = "fixture-opaque-value", publicDeltas = [];
+  const opts = { apiKey: key, baseURL: mock.baseURL, model: "fixture-model", label: "openai", workspaceScoped: true, store: false };
+  const onPublicReasoningSummary = (delta, knownSecrets) => publicDeltas.push({ delta, knownSecrets });
+  const provider = createResponsesProvider(opts);
+  const args = { system: "Synthetic fixture.", tools: [{ name: call.name, description: "Inspect fixture",
+    input_schema: { type: "object" } }], onText() {}, onPublicReasoningSummary };
+  const first = await provider.turn({ ...args, history: [{ role: "user", content: "First turn" }] });
+  assert.equal(first.text, "Ready.");
+  assert.equal(first.stop, "tool_use");
+  assert.equal(first.toolUses[0].id, call.call_id);
+  assert.deepEqual(publicDeltas, publicChunks.map(delta => ({ delta, knownSecrets: [key] })));
+  assert.deepEqual(first.continuation.items[0].summary, []);
+  assert.equal(first.continuation.items[0].encrypted_content, opaque);
+  assert.equal(JSON.stringify(first).includes(canary), false);
+  publicDeltas.length = 0;
+  const next = await createResponsesProvider({ ...opts, reasoningEffort: "off" }).turn({ ...args, history: [
+    { role: "assistant", text: first.text, toolUses: [], continuation: { type: "responses_reasoning",
+      items: [{ ...item, summary: [{ type: "summary_text", text: "LEGACY_SUMMARY_FIXTURE" }] }] } },
+    { role: "user", content: "Next turn" },
+  ] });
+  assert.equal(next.text, "Ready.");
+  assert.deepEqual(publicDeltas, []);
+  assert.equal(mock.requests.length, 2);
+  assert.deepEqual(mock.requests[1].body.input[0], { ...item, summary: [] });
+  assert.doesNotMatch(JSON.stringify(mock.requests[1].body), /PUBLIC_SUMMARY_FIXTURE|LEGACY_SUMMARY_FIXTURE/);
+});
+
 test("toResponsesInput replays durable tool history and never reads images on a text-only endpoint", () => {
   const input = toResponsesInput([
     {

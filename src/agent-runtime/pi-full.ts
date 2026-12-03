@@ -117,6 +117,7 @@ export async function runFullProtectedPi(history: NeutralMsg[], options: RunOpts
             const current = activeArgs!;
             if (maintenance) maintenance.requests++;
             const result = await withWorkspaceModelProxy(context.proxyUrl, () => options.provider.turn({ ...args, system: current.system + "\n\n" + args.system,
+              onPublicReasoningSummary: maintenance ? undefined : current.onPublicReasoningSummary,
               onActivity: () => { activity(); }, onText: () => {}, onReasoning: () => {} }));
             if (maintenance) {
               if (result.usage) { maintenance.input += result.usage.input; maintenance.output += result.usage.output;

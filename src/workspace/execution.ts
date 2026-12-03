@@ -298,6 +298,7 @@ export function createWorkspaceRunPermit(input: {
         args.onText?.(chunk);
       }),
         onAssistantPreview: forward(args.onAssistantPreview),
+        onPublicReasoningSummary: args.onPublicReasoningSummary && forward(args.onPublicReasoningSummary),
         onReasoning: forward(args.onReasoning), onActivity: () => {
           const now = performance.now();
           // Drop redundant payload-free watchdog ticks. Every delivered tick still runs the

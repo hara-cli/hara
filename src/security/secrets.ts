@@ -103,6 +103,12 @@ type Pattern = {
 
 const CREDENTIAL_NAME = String.raw`(?:[A-Za-z][A-Za-z0-9_.-]*(?:api[_-]?key|apikey|secret|token|password|passwd|webhook)[A-Za-z0-9_.-]*|(?:api[_-]?key|apikey|secret|token|password|passwd|webhook)[A-Za-z0-9_.-]*)`;
 const CREDENTIAL_FLAG = String.raw`--?(?:api[-_]?key|token|secret|password|passwd)`;
+const STREAM_CREDENTIAL_TAIL = new RegExp(String.raw`-----BEGIN\b|\bBearer(?=\s)|\b(?:${CREDENTIAL_NAME}|api\s+key|authorization|cookie|[A-Z][A-Z0-9_]*_KEY)(?:\\*["'])?\s*[:=]|(?<![\w-])${CREDENTIAL_FLAG}(?=\s|=)`, "iu");
+
+/** A live excerpt cannot know where a credential assignment, header or multiline key ends yet. */
+export function streamingCredentialTail(text: string): number | undefined {
+  return STREAM_CREDENTIAL_TAIL.exec(text)?.index;
+}
 
 const PATTERNS: Pattern[] = [
   {

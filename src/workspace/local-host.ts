@@ -125,6 +125,7 @@ import { WorkspaceRuntimeUsageCache, planColleagueUsageDispatch, type WorkspaceU
 import { executeLegacyPrint } from "./legacy-print.js";
 import { RuntimeStageRecorder, WorkspaceRuntimeStageStore, projectRuntimeStageReports, type WorkspaceLiveTrace,
   MAX_RUNTIME_STAGE_REPORTS, type RuntimeStageReport } from "./runtime-stage-events.js";
+import { LiveReasoningSummary } from "./live-reasoning-summary.js";
 import { waitForWorkspaceRateLimit, workspaceRateLimitResetTime, workspaceRateLimitRetryFresh, WorkspaceRateLimitWaitStore,
   WORKSPACE_RATE_LIMIT_WAIT_MS } from "./rate-limit-wait.js";
 import { WorkspacePausedCloseoutStore } from "./paused-closeout.js";
@@ -215,6 +216,7 @@ interface LocalJob {
   folderAccess?: WorkspaceFolderAccess;
   liveTraceTimer?: ReturnType<typeof setInterval>;
   liveTraceKey?: string;
+  reasoningSummary?: LiveReasoningSummary;
   stopRequested?: true;
   rateLimitWait?: { store: WorkspaceRateLimitWaitStore; cancel: AbortController };
   questionFollowUp?: { questionId: string; afterMessageId: string; assertTransport: () => void };
@@ -243,6 +245,7 @@ export class LocalWorkspaceHost {
   private readonly extensionClients = new Set<string>();
   private readonly folderAccessClients = new Set<string>();
   private readonly liveTraceClients = new Set<string>();
+  private readonly reasoningSummaryClients = new Map<string, symbol>();
   private readonly pausedCloseoutClients = new Set<string>();
   private readonly previewClients = new Set<string>();
   private readonly ownerReviewClients = new Set<string>();
@@ -890,6 +893,7 @@ export class LocalWorkspaceHost {
     else this.catalog.select(workspaceId, expectedRevision);
     const previous = this.clients.get(clientId);
     this.invalidateFileLinkView(clientId);
+    this.clearReasoningSummaries(clientId);
     this.clients.set(clientId, { workspaceId, agentId: this.context(workspaceId).resources.agents.list().mainAgentId, epoch: (previous?.epoch ?? 0) + 1 });
     this.dismissApprovals(clientId); // selection never cancels/retargets a background run
   }
@@ -897,11 +901,27 @@ export class LocalWorkspaceHost {
     const selection = this.clients.get(clientId);
     if (!selection || selection.workspaceId !== workspaceId || !this.context(workspaceId).resources.agents.get(agentId)) throw new Error("Agent selection belongs to another Workspace view");
     this.invalidateFileLinkView(clientId);
+    this.clearReasoningSummaries(clientId);
     this.clients.set(clientId, { workspaceId, agentId, epoch: selection.epoch + 1 }); this.dismissApprovals(clientId);
   }
   setLiveTraceCapability(clientId: string, enabled: boolean) {
     if (enabled) this.liveTraceClients.add(clientId);
-    else this.liveTraceClients.delete(clientId);
+    else {
+      this.liveTraceClients.delete(clientId);
+      this.setReasoningSummaryEnabled(clientId, false);
+    }
+  }
+  setReasoningSummaryEnabled(clientId: string, enabled: boolean): boolean {
+    const active = enabled && this.liveTraceClients.has(clientId);
+    if (active) this.reasoningSummaryClients.set(clientId, this.reasoningSummaryClients.get(clientId) ?? Symbol());
+    else {
+      this.reasoningSummaryClients.delete(clientId);
+      this.clearReasoningSummaries(clientId);
+    }
+    return active;
+  }
+  private clearReasoningSummaries(clientId: string): void {
+    for (const job of this.jobs.values()) if (job.clientId === clientId) job.reasoningSummary = undefined;
   }
   setPausedCloseoutCapability(clientId: string, enabled: boolean) {
     if (enabled) this.pausedCloseoutClients.add(clientId);
@@ -961,6 +981,7 @@ export class LocalWorkspaceHost {
   selectChannel(clientId: string, workspaceId: string, channelId: string) {
     const previous = this.channelView(clientId, workspaceId); this.localChannels(workspaceId).get(channelId);
     this.invalidateFileLinkView(clientId);
+    this.clearReasoningSummaries(clientId);
     this.clients.set(clientId, { workspaceId, agentId: null, channelId, epoch: previous.epoch + 1 }); this.dismissApprovals(clientId);
     return this.channelSnapshot(workspaceId, channelId, clientId);
   }
@@ -1789,22 +1810,31 @@ export class LocalWorkspaceHost {
       return { recorded };
     }); } catch { return { recorded: false }; }
   }
-  private liveTrace(job: LocalJob): WorkspaceLiveTrace | undefined {
+  private liveTraceViewCurrent(job: LocalJob): boolean {
     const selection = this.clients.get(job.clientId);
-    if (!this.liveTraceClients.has(job.clientId) || !selection || selection.workspaceId !== job.workspaceId
-      || selection.epoch !== job.selectionEpoch || (job.channelId ? selection.channelId !== job.channelId : selection.channelId || selection.agentId !== job.agentId)) return;
+    return this.liveTraceClients.has(job.clientId) && selection?.workspaceId === job.workspaceId && selection.epoch === job.selectionEpoch
+      && (job.channelId ? selection.channelId === job.channelId : !selection.channelId && selection.agentId === job.agentId);
+  }
+
+  private liveTrace(job: LocalJob): WorkspaceLiveTrace | undefined {
+    if (!this.liveTraceViewCurrent(job)) return;
     try {
       const waitingFor = job.folderAccess?.card() ? "folder_access"
         : [...this.pending.values()].some(pending => pending.job === job) ? "permission"
           : job.interaction?.question() ? "question" : job.rateLimitWait ? "rate_limit" : null;
-      return job.runtimeStages?.live(waitingFor);
+      const trace = job.runtimeStages?.live(waitingFor);
+      const reasoningSummary = trace && this.reasoningSummaryClients.has(job.clientId) && !job.signal.aborted && !this.closing && !this.updateLease
+        ? job.reasoningSummary?.snapshot() : undefined;
+      return trace && reasoningSummary ? { ...trace, reasoningSummary } : trace;
     } catch { return undefined; }
   }
 
   private publishLiveTrace(job: LocalJob) {
     const trace = this.liveTrace(job);
     if (!trace) return;
-    const key = JSON.stringify([trace.report.state, trace.phase, trace.waitingFor, trace.steps,
+    const summaryKey = trace.reasoningSummary && createHash("sha256").update(trace.reasoningSummary.text)
+      .update(trace.reasoningSummary.truncated ? "1" : "0").digest("hex");
+    const key = JSON.stringify([trace.report.state, trace.phase, trace.waitingFor, trace.steps, summaryKey,
       trace.report.events.at(-1)?.seq, trace.report.droppedEvents, trace.active.map(stage => [stage.seq, stage.lastActivityMs, stage.quiet])]);
     if (key === job.liveTraceKey) return;
     try { if (this.options.onLiveTrace?.(job.clientId, trace)) job.liveTraceKey = key; }
@@ -2679,6 +2709,7 @@ export class LocalWorkspaceHost {
     if (this.closing || this.updateLease || !messageBody(message) || !UUID.test(requestId)) throw new Error("invalid Workspace message or closing/updating Host");
     // The request keeps its original view while credentials are resolved and the run is admitted.
     const originalSelection = this.clients.get(clientId), selectionEpoch = originalSelection?.epoch;
+    const reasoningSummaryPreference = this.reasoningSummaryClients.get(clientId);
     if (followUpQuestionId) {
       assertTransport?.();
       if (!UUID.test(followUpQuestionId) || requestId === followUpQuestionId || !assertTransport || !resume || questionId || decision || connectionReplacement || startFresh
@@ -3074,6 +3105,10 @@ export class LocalWorkspaceHost {
         signal: parent ? AbortSignal.any([controller.signal, parent.signal, ...(parentSignal ? [parentSignal] : [])]) : controller.signal, binding, promise: Promise.resolve(), closed: false };
       if (followUpQuestion) job.questionFollowUp = { questionId: followUpQuestion.id, afterMessageId: requestId, assertTransport: assertTransport! };
       const owned = job, tree = new WorkspaceTreeBudget(context.storage, binding.lineage.rootRunId ?? binding.runId, binding.budget, binding.lineage.depth === 1);
+      if (!parent && !parentSignal && !scheduledConnection && !commandExecution && !this.realKey && origin.source === "ui" && origin.channel === "rpc"
+        && (binding.agent.runtimeId === "codex" || binding.agent.runtimeId === "pi")
+        && reasoningSummaryPreference && this.reasoningSummaryClients.get(clientId) === reasoningSummaryPreference
+        && this.liveTraceViewCurrent(owned)) owned.reasoningSummary = new LiveReasoningSummary();
       const needsLegacyProject = !binding.project.volumeId || binding.agent.runtimeId === "codex";
       const observedProject = needsLegacyProject ? captureWorkspaceProjectIdentity(binding.project.root) : binding.project;
       const legacyProjectDev = needsLegacyProject && observedProject.volumeId ? context.homes.legacyDeviceForProject(agentId, observedProject) : undefined;
@@ -3197,6 +3232,11 @@ export class LocalWorkspaceHost {
             owned.previewSeq = frame.seq; owned.previewText = frame.text; owned.messageTiming?.mark("T6");
           } } catch { /* An optional disconnected view cannot change the run. */ }
         },
+        ...(owned.reasoningSummary ? { onPublicReasoningSummary: (delta: string, knownSecrets: readonly string[]) => {
+          if (owned.closed || owned.signal.aborted || this.closing || this.updateLease || !this.reasoningSummaryClients.has(clientId)
+            || !this.liveTraceViewCurrent(owned)) return;
+          owned.reasoningSummary?.push(delta, knownSecrets);
+        } } : {}),
         finishOnConfirmedColleagueCreate: createColleagueRequest,
         finishOnConfirmedGroupCreate: !createColleagueRequest && singleGroupCreationRequest(owned.value.history),
         systemOverrideParts: [{ id: "core", stability: "static", source: "core",
@@ -3375,6 +3415,7 @@ export class LocalWorkspaceHost {
       try {
         const state = job.signal.aborted ? "cancelled" : job.outcome?.status === "error" ? "error"
           : job.value.task?.status === "completed" ? "completed" : "blocked";
+        if (state === "completed") job.reasoningSummary?.finish();
         job.runtimeStages?.finish(state, state === "error" ? runtimeStageErrorKind(job.outcome?.status === "error" ? job.outcome.error : job.error) : undefined);
         this.saveRuntimeStages(job, true, drained);
       } catch { /* A diagnostic failure never rewrites the task outcome. */ }
@@ -3382,6 +3423,7 @@ export class LocalWorkspaceHost {
         clearInterval(job.liveTraceTimer);
         this.publishLiveTrace(job);
       }
+      job.reasoningSummary = undefined;
       job.folderAccess?.close();
       job.closed = true; for (const pending of [...this.pending.values()]) if (pending.job === job) pending.finish({ approved: false, state: "aborted" });
       if (this.jobs.get(job.id) === job) this.jobs.delete(job.id);

@@ -1,4 +1,5 @@
 import { WORKSPACE_LIVE_TRACE_CAPABILITY } from "../workspace/runtime-stage-events.js";
+import { WORKSPACE_PUBLIC_REASONING_CAPABILITY } from "../workspace/live-reasoning-summary.js";
 import { WORKSPACE_PROVIDER_OUTCOME_CAPABILITY } from "../workspace/provider-outcome.js";
 import { WORKSPACE_CONNECTION_PROBE_CAPABILITY } from "../workspace/connection-probe.js";
 import { WORKSPACE_CONNECTION_RESPONSES_CAPABILITY } from "../workspace/provider.js";
@@ -69,7 +70,8 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
   // in the generic transport discovery receipt or returned ServeHandle. CLI defaults stay closed.
   if (input.agentBoundaries?.ownerCredential === token) throw new AgentBoundaryContractError("AUTHORITY_UNVERIFIED", "authority.bootstrap");
   const boundaryTransports = input.agentBoundaries ? new AgentBoundaryTransports(input.agentBoundaries.ownerCredential) : undefined;
-  type Client = { id: string; initialized: boolean; credentialEpoch: number; conversationDiagnostics?: boolean; fileLinks?: boolean; boundaryTransport?: AgentBoundaryTransport };
+  type Client = { id: string; initialized: boolean; credentialEpoch: number; conversationDiagnostics?: boolean; fileLinks?: boolean;
+    reasoningSummary?: boolean; boundaryTransport?: AgentBoundaryTransport };
   const origins = new Set(["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost", ...(input.allowedOrigins ?? [])]);
   const dispatch: typeof dispatchMethod = (client, method, params, rpcId, receivedAt) => {
     if (!plain(params)) return Promise.reject(new Error("invalid Workspace RPC parameters"));
@@ -166,6 +168,7 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
       boundaryTransports?.disconnect(client.boundaryTransport); client.boundaryTransport = undefined; client.initialized = false; client.credentialEpoch++;
       client.conversationDiagnostics = false;
       client.fileLinks = false;
+      client.reasoningSummary = false;
       fileLinks.disconnect(client.id);
       host.invalidateFileLinkView(client.id);
       host.setFolderAccessCapability(client.id, false);
@@ -174,9 +177,16 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
       if (!tokenMatches(params.token, token)) throw new Error("unauthorized");
       if (params.clientCapabilities !== undefined && (!Array.isArray(params.clientCapabilities) || params.clientCapabilities.length > 32
         || !params.clientCapabilities.every(value => typeof value === "string" && value.length <= 100))) throw new Error("invalid client capabilities");
+      if (params.liveTraceReasoningSummary !== undefined && typeof params.liveTraceReasoningSummary !== "boolean")
+        throw new Error("invalid Workspace reasoning summary preference");
       client.boundaryTransport = boundaryTransports?.connect(client.id, params.boundaryCredential);
       if (input.agentBoundaries?.commandControl || host.hasProtectedAgentCommands()) host.assertBoundaryTransport(client.boundaryTransport);
-      host.setLiveTraceCapability(client.id, Array.isArray(params.clientCapabilities) && params.clientCapabilities.includes(WORKSPACE_LIVE_TRACE_CAPABILITY));
+      const liveTrace = Array.isArray(params.clientCapabilities) && params.clientCapabilities.includes(WORKSPACE_LIVE_TRACE_CAPABILITY);
+      const supportsReasoningSummary = input.mode === "workspace" && !input.agentBoundaries && !host.hasProtectedAgentCommands();
+      host.setLiveTraceCapability(client.id, liveTrace);
+      client.reasoningSummary = supportsReasoningSummary && liveTrace && Array.isArray(params.clientCapabilities)
+        && params.clientCapabilities.includes(WORKSPACE_PUBLIC_REASONING_CAPABILITY);
+      host.setReasoningSummaryEnabled(client.id, client.reasoningSummary && params.liveTraceReasoningSummary === true);
       host.setPausedCloseoutCapability(client.id, Array.isArray(params.clientCapabilities) && params.clientCapabilities.includes(WORKSPACE_PAUSED_CLOSEOUT_CAPABILITY));
       host.setFolderAccessCapability(client.id, Array.isArray(params.clientCapabilities) && params.clientCapabilities.includes(FOLDER_ACCESS_CAPABILITY));
       host.setAssistantPreviewCapability(client.id, Array.isArray(params.clientCapabilities) && params.clientCapabilities.includes("workspace.assistant-preview.v1"));
@@ -195,6 +205,7 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
         ...(input.mode === "workspace" ? { credentialStorage: host.credentialStorageSnapshot() } : {}),
         runtimePlatform: { writeProtection: runtimeWriteProtection(), permissionTiers: availableRuntimePermissionTiers() }, capabilities: [capability, ...(boundaryTransports ? ["workspace.agent-boundaries.authority.v1"] : []), ...(input.agentBoundaries?.commandControl ? ["workspace.agent-command-control.v1", "workspace.agent-command-receipt-lookup.v1"] : [WORKSPACE_QUESTION_DECISIONS_CAPABILITY, WORKSPACE_READ_ONLY_RELEASE_CAPABILITY]), ...(input.agentBoundaries?.lifecycleControl ? ["workspace.agent-lifecycle.v1"] : []), ...(input.agentBoundaries?.routing ? ["workspace.agent-routing.v1"] : []), "workspace.extensions.v1", "workspace.extensions.manager.v1", "workspace.extensions.owner-review.v1", "workspace.user-interaction.v1", "workspace.interaction.v2", WORKSPACE_INTERACTION_LIFECYCLE_CAPABILITY, WORKSPACE_RATE_LIMIT_WAIT_CAPABILITY, WORKSPACE_QUESTION_WITHDRAWAL_CAPABILITY, WORKSPACE_PAUSED_CLOSEOUT_CAPABILITY, "workspace.chat-recovery.v1", "workspace.local-channels.v1", "workspace.local-channels.peer.v1", "workspace.channel-pass.v1", "workspace.channel-queue.v1", "workspace.channel-autonomy.v1", "workspace.colleague-schedules.v1", "workspace.runtime-login-effort.v1", "workspace.runtime-form.v1", "workspace.default-runtime.v1", "workspace.onboarding.v1", "workspace.agents.create-batch.v1", "workspace.media.v1", "workspace.media.states.v1", "workspace.media.import.v1", "workspace.i18n.v1", "workspace.agents.archive.v1", "workspace.agents.appearance.v1", "workspace.runtime-proxy.v1", "workspace.runtime-stage-events.v1", WORKSPACE_LIVE_TRACE_CAPABILITY, "workspace.message-timing.v1", "workspace.assistant-preview.v1","workspace.native-session.v1","workspace.runtime-permissions.v1", WORKSPACE_PROVIDER_OUTCOME_CAPABILITY, ...(input.mode === "workspace" ? ["workspace.connection-models.v1", "workspace.connection-catalog.v1", WORKSPACE_CONNECTION_PROBE_CAPABILITY, WORKSPACE_CONNECTION_RESPONSES_CAPABILITY, ...(!input.agentBoundaries?.commandControl ? [WORKSPACE_CONNECTION_RESUME_CAPABILITY] : []), CREDENTIAL_STORAGE_CAPABILITY, ...(process.platform === "darwin" && !input.agentBoundaries?.commandControl ? [FOLDER_GRANTS_CAPABILITY, FOLDER_ACCESS_CAPABILITY] : [])] : []), ...(input.realKeyFile ? ["workspace.real-key-slice.v1"] : [])], workspace: host.list(), ...mode };
       if (supportsDiagnostics) initialized.capabilities.push(CONVERSATION_DIAGNOSTICS_CAPABILITY);
+      if (supportsReasoningSummary) initialized.capabilities.push(WORKSPACE_PUBLIC_REASONING_CAPABILITY);
       if (client.fileLinks) initialized.capabilities.push(WORKSPACE_FILE_LINKS_CAPABILITY);
       return initialized;
     }
@@ -204,6 +215,11 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
       if (method.startsWith("workspace.update.")) throw new AgentBoundaryContractError("RUNTIME_UNSUPPORTED", "control.maintenance");
     }
     const fields = (allowed: readonly string[]) => { if (!exact(params, allowed)) throw new Error("unsupported Workspace RPC fields"); };
+    if (method === "workspace.live-trace.reasoning-summary.set") {
+      fields(["enabled"]);
+      if (!client.reasoningSummary || typeof params.enabled !== "boolean") throw new Error("Workspace reasoning summary unavailable");
+      return { enabled: host.setReasoningSummaryEnabled(client.id, params.enabled) };
+    }
     if (method === "workspace.file-links.references") {
       const requested = client.fileLinks && nativeFileLinks?.isCurrent() && workspaceFileLinkReferenceRequest(params);
       if (requested) {

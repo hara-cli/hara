@@ -31,6 +31,26 @@ export async function fakeCodexMain() {
     meta.boundaryReads = boundary(mode().boundaryReadProbes, false);
     save();
     const rpc = (method, data) => note(method, { threadId: thread, turnId: currentTurn, ...data });
+    const summary = mode().publicReasoning;
+    if (summary) {
+      const summaryFields = { itemId: "public-reasoning", summaryIndex: 0 };
+      const method = "item/reasoning/summaryTextDelta";
+      rpc("item/reasoning/textDelta", { ...summaryFields, delta: "UNPUBLISHED_REASONING " });
+      rpc("item/commandExecution/outputDelta", { ...summaryFields, delta: "UNPUBLISHED_OUTPUT " });
+      rpc(method, { ...summaryFields, threadId: "foreign", delta: "UNPUBLISHED_FOREIGN_THREAD " });
+      rpc(method, { ...summaryFields, turnId: "old-turn", delta: "UNPUBLISHED_OLD_TURN " });
+      rpc(method, { ...summaryFields, summaryIndex: -1, delta: "UNPUBLISHED_MALFORMED " });
+      const marker = params.input?.[0]?.text?.match(/"__hara_attempt": "([a-f0-9]{48})"/)?.[1] ?? "";
+      const chunks = summary.chunks.concat(marker ? [marker.slice(0, 18), marker.slice(18) + " "] : []);
+      for (const [index, delta] of chunks.entries()) {
+        if (stopped || turnId !== currentTurn) return;
+        rpc(method, { ...summaryFields, delta });
+        const path = command + ".summary-release-" + index, deadline = Date.now() + 8_000;
+        while (!fs.existsSync(path) && !stopped && turnId === currentTurn && Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+      }
+    }
     if (mode().preview) {
       const preview = mode().preview, item = { id: "preview-item", type: "agentMessage", phase: preview.phase ?? null, ...(preview.malformedStart ? {} : { text: "" }) };
       rpc("item/started", { item });

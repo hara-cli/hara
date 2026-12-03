@@ -480,7 +480,7 @@ test("frozen Workspace proxy is request-local, survives async work and keeps loo
   release(); assert.equal(await routed, "model-fixture"); assert.equal(tunnels, 1); assert.equal(outside, 2);
 });
 
-async function fullWorkspaceFixture(t, providerTurn) {
+async function fullWorkspaceFixture(t, providerTurn, onPublicReasoningSummary) {
   await import("../dist/tools/all.js");
   const { LocalWorkspaceCatalog } = await import("../dist/workspace/local-catalog.js");
   const { WorkspaceResources } = await import("../dist/workspace/resources.js");
@@ -515,6 +515,7 @@ async function fullWorkspaceFixture(t, providerTurn) {
     toolNames:["task_intake","task_checkpoint",nativeProof.name],usage,updateUsage(value){usage={...value};}});
   const options = bindWorkspaceRunOptions(permit,{ctx:{cwd:project,sessionId,todoScope:"native-"+sessionId,sandbox:"off"},signal:controller.signal,
     approval:"auto-edit",approvalChannel:true,confirm:async()=>false,hooks:false,quiet:true,extraTools:[nativeProof],systemOverride:"Use only the frozen native fixture task and Hara tools.",
+    onPublicReasoningSummary,
     taskIntake:{task,current:()=>task,onUpdate(next){task=next;},onCheckpoint(next){task=next;},onRoundUsage(next){task=next;}}});
   const installer = new WorkspaceRuntimeInstaller(storage,{accountHome:()=>account}), registry = new AgentRuntimeRegistry(undefined,installer);
   t.after(async()=>{try { await closeWorkspaceRunPermit(permit);await installer.close(); } finally { rmSync(root,{recursive:true,force:true}); }});
@@ -527,9 +528,15 @@ async function fullWorkspaceFixture(t, providerTurn) {
 for (const writeEffect of [true,false]) test("actual full Pi Workspace dispatch " + (writeEffect ? "verifies native N1 after drain with one charge per model call" : "rejects a completion proposal without a native write effect"), async t => {
   if(process.platform!=="darwin")return t.skip("macOS protected runtime required");
   const mcp=(id,name,input)=>({text:"",toolUses:[{id,name:piWorkspaceToolName(name),input}],stop:"tool_use",usage:{input:7,output:3}});
+  const publicDeltas = [], summaryCanary = "PI_PUBLIC_SUMMARY_FIXTURE";
   const f = await fullWorkspaceFixture(t,async(args,n)=>{
     assert.ok(n<=5,"no native prompt or paid request replay");
-    if(n===1)return mcp("intake","task_intake",{intent:"change",goal:"Create result.txt",constraints:["only the frozen project"],acceptance:["result.txt contains verified bytes"],steps:["write","verify"]});
+    assert.equal(JSON.stringify(args.history).includes(summaryCanary), false);
+    if(n===1){
+      args.onPublicReasoningSummary?.(summaryCanary, []);
+      args.onReasoning?.("PI_RAW_REASONING_FIXTURE");
+      return mcp("intake","task_intake",{intent:"change",goal:"Create result.txt",constraints:["only the frozen project"],acceptance:["result.txt contains verified bytes"],steps:["write","verify"]});
+    }
     if(n===2)return {text:"",toolUses:[{id:"native-effect",name:writeEffect?"write":"read",input:writeEffect?{path:"result.txt",content:"verified native bytes"}:{path:"fixture.txt"}}],stop:"tool_use",usage:{input:7,output:3}};
     if(n===3)return mcp("proof","workspace_native_evidence",{});
     if(n===4){
@@ -540,10 +547,12 @@ for (const writeEffect of [true,false]) test("actual full Pi Workspace dispatch 
     }
     assert.ok(args.history.some(message=>message.role==="tool"&&message.results.some(result=>result.content.includes('"committed":false'))));
     return reply("The native file is verified.");
-  });
+  }, delta => publicDeltas.push(delta));
   writeFileSync(join(f.project,"fixture.txt"),"read-only fixture");
   const outcome = await f.run();
   assert.equal(f.calls,5,JSON.stringify(outcome));assert.equal(f.usage.modelCalls,5);assert.equal(f.usage.toolCalls,4);assert.equal(f.binding.agent.permissionTier,"full-protected");
+  assert.deepEqual(publicDeltas, [summaryCanary]);
+  assert.equal(JSON.stringify(outcome).includes(summaryCanary), false);
   if(writeEffect){assert.equal(outcome.status,"completed",JSON.stringify(outcome));assert.equal(readFileSync(join(f.project,"result.txt"),"utf8"),"verified native bytes");assert.equal(f.task.checkpoint.completion.state,"verified");}
   else {assert.notEqual(outcome.status,"completed");assert.notEqual(f.task.checkpoint?.completion?.state,"verified");}
 });
