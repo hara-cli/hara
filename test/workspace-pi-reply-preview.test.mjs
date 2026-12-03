@@ -49,6 +49,27 @@ test("Pi preview does not emit credential solicitations or a queued draft after 
   assert.deepEqual(frames, []);
 });
 
+test("Pi preview drops split private reasoning blocks and a truncated tag at completion", async () => {
+  const frames = [];
+  const preview = createPiReplyPreview({ knownSecrets: [], isCurrent: () => true, emit: text => frames.push(text) });
+  const args = { system: "Fixture", tools: [], history: [], onText() {} };
+  const provider = { id: "fixture", model: "fixture", async turn(turn) {
+    for (const delta of ["\u200b<thi", "nk>PRIVATE_OUTER。\n<think", "ing>PRIVATE_INNER。</think",
+      "ing></thi", "nk>正文。\n<thi"]) turn.onText(delta);
+    return reply;
+  } };
+  assert.equal(await withPiReplyPreview(provider, args, () => preview), reply);
+  assert.deepEqual(frames, ["正文。"]);
+});
+
+test("Pi preview withholds a credential clipped by the raw stream limit", () => {
+  const frames = [];
+  const preview = createPiReplyPreview({ knownSecrets: [], isCurrent: () => true, emit: text => frames.push(text) });
+  preview.push(" ".repeat(8_170) + "Ready. github_pat_" + "A".repeat(40));
+  preview.finish();
+  assert.deepEqual(frames, ["Ready."]);
+});
+
 for (const tier of ["controlled", "full-protected"]) test(`Workspace Pi ${tier} emits a private draft during streaming and commits only the final answer`,
   { skip: tier === "full-protected" && process.platform !== "darwin" }, async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "hara-pi-reply-preview-")));
@@ -62,8 +83,11 @@ for (const tier of ["controlled", "full-protected"]) test(`Workspace Pi ${tier} 
         requests.push(JSON.stringify(args.history));
         args.onReasoning?.("UNPUBLISHED_PI_REASONING");
         if (requests.length === 1) {
-          args.onText(draft + " [" + "literal](fixture) fixture-opa");
+          args.onText(draft + " [literal](fixture)\n<th");
+          args.onText("ink>PI_TAGGED_REASONING。 ");
           await first.promise;
+          args.onText("</thi");
+          args.onText("nk>fixture-opa");
           args.onText("que-provider-value。第二段。");
           await second.promise;
           args.onText("STALE_PI_DRAFT。");
@@ -120,7 +144,7 @@ for (const tier of ["controlled", "full-protected"]) test(`Workspace Pi ${tier} 
   assert.equal(JSON.stringify(running).includes("PI_TRANSIENT_REPLY"), false);
   first.resolve();
   await until(async () => owner.frames, frames => frames.some(frame => frame.text.endsWith("第二段。")));
-  assert.equal(owner.frames.at(-1).text, draft + " [literal](fixture) ***。第二段。");
+  assert.equal(owner.frames.at(-1).text, draft + " [literal](fixture)\n***。第二段。");
   await owner.request("workspace.agent.select", { ...scope, agentId });
   const beforeSwitch = owner.frames.length;
   second.resolve();
@@ -129,7 +153,7 @@ for (const tier of ["controlled", "full-protected"]) test(`Workspace Pi ${tier} 
   assert.equal(owner.frames.length, beforeSwitch);
   assert.equal(observer.frames.length, 0);
   assert.ok(owner.frames.every((frame, index) => frame.seq === index + 1 && frame.attemptId === firstFrame.attemptId));
-  assert.doesNotMatch(JSON.stringify(owner.frames), /fixture-opaque|UNPUBLISHED_PI_REASONING|STALE_PI_DRAFT/);
+  assert.doesNotMatch(JSON.stringify(owner.frames), /fixture-opaque|UNPUBLISHED_PI_REASONING|PI_TAGGED_REASONING|STALE_PI_DRAFT/);
   assert.deepEqual(settled.history.filter(message => message.role === "assistant").map(message => message.text), [reply.text]);
 
   await observer.request("initialize", { token: handle.token, clientCapabilities: [] });

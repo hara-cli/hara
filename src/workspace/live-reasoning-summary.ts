@@ -2,9 +2,9 @@ import { redactKnownSecrets, streamingCredentialTail } from "../security/secrets
 
 export const WORKSPACE_PUBLIC_REASONING_CAPABILITY = "workspace.live-trace.reasoning-summary.v1";
 const MAX_TEXT = 2_000;
-const MAX_INPUT = 8_192;
+export const MAX_LIVE_TEXT_INPUT = 8_192;
 const MAX_KNOWN_SECRET_CHARS = 16_384;
-const stripControls = (value: string) => value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\p{Cf}]/gu, "");
+export const stripLiveTextControls = (value: string) => value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\p{Cf}]/gu, "");
 
 export interface WorkspacePublicReasoningSummary { text: string; truncated: boolean }
 
@@ -26,16 +26,16 @@ export class LiveReasoningSummary {
     if (this.muted || this.overflow || !delta) return;
     for (const secret of secrets) {
       if (secret.length > MAX_KNOWN_SECRET_CHARS) { this.mute(); return; }
-      for (const value of [stripControls(secret), JSON.stringify(secret).slice(1, -1)]) {
+      for (const value of [stripLiveTextControls(secret), JSON.stringify(secret).slice(1, -1)]) {
         if (!value || this.known.has(value)) continue;
         this.secretChars += value.length;
         if (this.secretChars > MAX_KNOWN_SECRET_CHARS) { this.mute(); return; }
         this.known.add(value);
       }
     }
-    const remaining = MAX_INPUT - this.inputChars;
+    const remaining = MAX_LIVE_TEXT_INPUT - this.inputChars;
     this.overflow = delta.length > remaining;
-    this.raw += stripControls(delta.slice(0, remaining));
+    this.raw += stripLiveTextControls(delta.slice(0, remaining));
     this.inputChars += Math.min(remaining, delta.length);
     this.dirty = true;
   }

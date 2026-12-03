@@ -1,6 +1,7 @@
 import { isSecretEnvironmentName, redactToolSubprocessOutput } from "../security/subprocess-env.js";
 import { requestsCredentialDisclosure } from "../security/secrets.js";
-import { LiveReasoningSummary } from "../workspace/live-reasoning-summary.js";
+import { AssistantTextSanitizer } from "../agent/assistant-text.js";
+import { LiveReasoningSummary, MAX_LIVE_TEXT_INPUT, stripLiveTextControls } from "../workspace/live-reasoning-summary.js";
 import type { Provider, TurnArgs, TurnResult } from "../providers/types.js";
 /** Ephemeral prose only. Hold incomplete words/known secrets; never expose raw RPC or reasoning. */
 export function createAssistantPreview(input: {
@@ -52,11 +53,14 @@ export function createAssistantPreview(input: {
 /** Pi taps only the bound provider's prose callback. A draft never becomes a model result. */
 export function createPiReplyPreview(input: { knownSecrets: readonly string[]; isCurrent(): boolean; emit(text: string): void }) {
   let summary: LiveReasoningSummary | undefined = new LiveReasoningSummary(text => !requestsCredentialDisclosure(text));
+  let sanitizer: AssistantTextSanitizer | undefined = new AssistantTextSanitizer();
+  let remainingInput = MAX_LIVE_TEXT_INPUT;
   let timer: ReturnType<typeof setTimeout> | undefined, sent = "";
   const stop = () => {
     if (timer !== undefined) clearTimeout(timer);
     timer = undefined;
     summary = undefined;
+    sanitizer = undefined;
     sent = "";
   };
   const flush = () => {
@@ -75,12 +79,27 @@ export function createPiReplyPreview(input: { knownSecrets: readonly string[]; i
   };
   return {
     push(delta: string) {
-      if (!summary || !delta) return;
+      if (!summary || !sanitizer || !delta) return;
       if (!input.isCurrent()) { stop(); return; }
-      summary.push(delta, input.knownSecrets);
-      timer ??= setTimeout(flush, 16);
+      const prefix = delta.slice(0, remainingInput);
+      remainingInput -= prefix.length;
+      // Use the preview's control normalization before parsing so a format character cannot
+      // hide a tag from the sanitizer and then disappear when the draft is projected.
+      const visible = sanitizer.push(stripLiveTextControls(prefix));
+      summary.push(visible, input.knownSecrets);
+      if (prefix.length < delta.length) {
+        // A clipped stream has no reliable terminal word/tag boundary.
+        flush(); stop(); return;
+      }
+      if (visible) timer ??= setTimeout(flush, 16);
     },
-    finish() { summary?.finish(); flush(); },
+    finish() {
+      if (summary && sanitizer) {
+        summary.push(sanitizer.finish(), input.knownSecrets);
+        summary.finish();
+      }
+      flush();
+    },
     stop,
   };
 }
