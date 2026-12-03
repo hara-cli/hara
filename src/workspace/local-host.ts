@@ -22,7 +22,7 @@ import { MessageTimingRecorder, type MessageTimingIdentity, type MessageTimingIn
 import { WorkspaceMessageTimingStore } from "./message-timing-store.js";
 import { WindowsConversationDiagnostics, WorkspaceConversationDiagnostics, type ConversationDiagnosticScope } from "./conversation-diagnostics.js";
 import { isConversationWorkV1, observeWorkRead, workProjectKey, WorkspaceChatWorkCollector, type ConversationWorkV1, type WorkToolDetail } from "./chat-work.js";
-import { WorkspaceChatWorkStore } from "./chat-work-store.js";
+import { chatWorkChangeSetForGrants, WorkspaceChatWorkStore } from "./chat-work-store.js";
 import { connectionForObjective } from "./connection-effort.js";
 import { queryConnectionCatalog, type ConnectionCatalogQuery } from "./connection-catalog.js";
 import { WorkspaceMcpOwnerReview, type McpOwnerContext } from "./extension-owner-review.js";
@@ -213,7 +213,7 @@ interface LocalJob {
   receipts?: WorkspaceContextReceipts;
   messageTiming?: MessageTimingRecorder;
   runtimeStages?: RuntimeStageRecorder; stageStore?: WorkspaceRuntimeStageStore; stageSavedAt?: number;
-  chatWork?: { collector: WorkspaceChatWorkCollector; historyStart: number };
+  chatWork?: { collector: WorkspaceChatWorkCollector; historyStart: number; grantRevision?: number };
   stageSavePending?: { report: RuntimeStageReport; handle: ReturnType<typeof setImmediate> };
   interaction?: WorkspaceUserInteraction;
   startContext?: ReturnType<typeof prepareWorkspaceStartContext>;
@@ -937,9 +937,12 @@ export class LocalWorkspaceHost {
           const ref = target && canonical(target.proof) === canonical(proof) ? proof?.ref : undefined;
           if (ref || tool.query) tools.push({ endSeq: tool.endSeq, ...(ref ? { ref } : {}), ...(tool.query ? { query: tool.query } : {}) });
         }
-        const workRoot = card.changeSet ? workProjectKey(captureWorkspaceProjectIdentity(this.runProject(context, agent, conversation, false))) : undefined;
-        const changeSet = card.changeSet?.files.every(file => file.root === workRoot) ? card.changeSet : undefined;
+        const grantScope = card.changeSet ? context.folderGrants?.workGrantScope(agent.agentId) : undefined;
+        const scopedChanges = card.changeSet && chatWorkChangeSetForGrants(card, new Set(grantScope?.grantIds));
+        const workRoot = scopedChanges ? workProjectKey(captureWorkspaceProjectIdentity(this.runProject(context, agent, conversation, false))) : undefined;
+        const changeSet = scopedChanges?.files.every(file => file.root === workRoot) ? scopedChanges : undefined;
         this.selectedFileLinkView(clientId, view, view.viewEpoch);
+        if (grantScope && context.folderGrants?.workGrantScope(agent.agentId).revision !== grantScope.revision) return null;
         const result: ConversationWorkV1 = { version: 1, attemptId: scope.attemptId, tools, ...(changeSet ? { changeSet } : {}) };
         return (tools.length || changeSet) && isConversationWorkV1(result) ? result : null;
       });
@@ -1229,8 +1232,8 @@ export class LocalWorkspaceHost {
     const context = this.context(workspaceId), store = context.folderGrants, agent = context.resources.agents.get(agentId);
     if (!store || this.closing || this.updateLease || this.clients.get(clientId)?.workspaceId !== workspaceId
       || !agent || agent.kind !== "colleague" || agent.agentEpoch !== agentEpoch) throw new Error("Workspace folder settings view unavailable");
-    const access = [...this.jobs.values()].find(job => !job.closed && job.workspaceId === workspaceId && job.agentId === agentId
-      && !job.channelId && job.folderAccess)?.folderAccess;
+    const activeJob = [...this.jobs.values()].find(job => !job.closed && job.workspaceId === workspaceId && job.agentId === agentId && !job.channelId);
+    const access = activeJob?.folderAccess;
     if (change?.kind === "register") {
       if (agent.state !== "active" || agent.runtime.id !== "pi") throw new Error("Workspace folder grants require an active Pi colleague");
       store.register(agentId, change.path, change.expectedRevision);
@@ -1240,9 +1243,10 @@ export class LocalWorkspaceHost {
         access.removeTaskGrant(change.grantId);
       } else {
         store.remove(agentId, change.grantId, change.expectedRevision);
-        try { new WorkspaceConversationStore(context.storage, agentId).removeChatWorkGrant(change.grantId); }
-        catch { /* Grant revocation is authoritative; stale proofs will still never pass read-back. */ }
+        try { new WorkspaceConversationStore(context.storage, agentId).pruneRevokedChatWork(() => store.workGrantScope(agentId).grantIds); }
+        catch { /* Read-time grant checks deny stale contents. The next archive write also prunes them. */ }
       }
+      activeJob?.chatWork?.collector.discard();
     }
     if (change) this.changed(workspaceId, agentId);
     const kept = store.list(agentId);
@@ -2584,7 +2588,11 @@ export class LocalWorkspaceHost {
       read: (id: string, path: string) => {
         const fence = (file: string) => { assertCurrent(); assertAgentBoundaryFileAccess(file, "read"); };
         const grant = access?.taskGrant(id);
-        if (grant) return store.readConfirmed(grant, path, fence);
+        if (grant) {
+          const snapshot = store.readConfirmed(grant, path, fence);
+          if (snapshot) job.chatWork?.collector.discard();
+          return snapshot;
+        }
         const before = job.chatWork && store.workFileLinkTarget(agent.agentId, id, path)?.proof;
         const snapshot = store.read(agent.agentId, id, path, fence);
         if (before && snapshot) observeWorkRead(() => {
@@ -2609,6 +2617,7 @@ export class LocalWorkspaceHost {
         const fence = (file: string) => { assertCurrent(); assertAgentBoundaryFileAccess(file, "read"); };
         const result = grant ? store.projectMemoryConfirmed(grant, fence) : store.projectMemory(agent.agentId, input.grantId, fence);
         assertCurrent();
+        if (grant) job.chatWork?.collector.discard();
         const engineMemory = !result.memoryOnly && access
           ? { claude: "owner_selected_project_memory_only", codex: "owner_selected_project_memory_only" } : undefined;
         return JSON.stringify({ entries: result.entries, untrustedContextOnly: true, ...(engineMemory ? { engineMemory } : {}) });
@@ -3242,7 +3251,10 @@ export class LocalWorkspaceHost {
         && origin.source === "ui" && origin.channel === "rpc" && this.chatWorkClients.has(clientId)
         && context.storage.scope.authority.kind === "local" && selected?.workspaceId === workspaceId && selected.agentId === agentId
         && !selected.channelId && selected.epoch === selectionEpoch && this.supportsChatWork()) {
-        owned.chatWork = { collector: new WorkspaceChatWorkCollector(binding.project, connection.apiKey), historyStart: value.history.length };
+        try {
+          owned.chatWork = { collector: new WorkspaceChatWorkCollector(binding.project, connection.apiKey), historyStart: value.history.length,
+            grantRevision: context.folderGrants?.workGrantScope(agentId).revision };
+        } catch { /* The work card is optional. A damaged grant store never installs a content collector. */ }
       }
       if (liveContentView && (binding.agent.runtimeId === "codex" || binding.agent.runtimeId === "pi")
         && reasoningSummaryPreference && this.reasoningSummaryClients.get(clientId) === reasoningSummaryPreference) owned.reasoningSummary = new LiveReasoningSummary();
@@ -3607,13 +3619,15 @@ export class LocalWorkspaceHost {
       job.store.retainChatWork(job.id, job.lease.attemptId, work.historyStart, () => {
         const capture = work.collector.finish();
         const grants = job.context.folderGrants;
+        const grantScope = grants?.workGrantScope(job.agentId), currentGrantIds = grantScope?.grantIds ?? [];
+        const changeSet = work.grantRevision === grantScope?.revision ? capture.changeSet : undefined;
         const tools = capture.tools.flatMap(tool => {
           if (!tool.file) return [tool];
           const { ref } = tool.file;
           const target = grants?.workFileLinkTarget(job.agentId, ref.root, ref.rel);
           return target && canonical(target.proof) === canonical(tool.file) ? [tool] : [];
         });
-        return { ...capture, tools, agentEpoch: job.binding.agent.agentEpoch };
+        return { tools, ...(changeSet ? { changeSet, contentGrantIds: currentGrantIds } : {}), currentGrantIds, agentEpoch: job.binding.agent.agentEpoch };
       });
     } catch { /* Optional metadata; do not expose contents or change the outcome. */ }
     finally { work.collector.discard(); job.chatWork = undefined; }

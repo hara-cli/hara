@@ -34,7 +34,7 @@ async function fixture(t, script, { colleague = false } = {}) {
       return scriptedWorkspaceProvider({ id: saved.provider, model: binding.model, async turn(args) {
         providerRequests.push(JSON.stringify([args.system, args.history]));
         const step = script[turn++];
-        return typeof step === "function" ? step() : step ?? assistant();
+        return typeof step === "function" ? step(args) : step ?? assistant();
       } });
     } };
   let host = new LocalWorkspaceHost(root, options);
@@ -233,6 +233,99 @@ test("real kept grants bind ref to the selected view, exact root, and read inode
   assert.equal(f.read(scope, true), null);
   assert.equal(f.host.chatWorkReference(client, scope.attemptId, endSeq), null);
   assert.doesNotMatch(fs.readFileSync(f.archive(), "utf8"), new RegExp(id));
+});
+
+for (const interruptCleanup of [false, true]) {
+  test(`kept grant revocation ${interruptCleanup ? "hides stale copies and the next save prunes them" : "erases saved content before returning"}`,
+    { skip: process.platform !== "darwin" }, async t => {
+      const sentinel = "REVOKED_CARD_HUNK_64e1";
+      const steps = [], f = await fixture(t, steps, { colleague: true });
+      const folder = join(f.home, "approved");
+      fs.mkdirSync(folder, { mode: 0o700 });
+      fs.writeFileSync(join(folder, "source.txt"), "This fixture stands in for approved source material.");
+      fs.writeFileSync(join(f.project, "notes.txt"), `working copy ${sentinel}\n`);
+      const changeGrant = change => f.host.folderGrants(client, f.workspaceId, f.agentId, f.agentEpoch, change);
+      const first = changeGrant({ kind: "register", path: folder, expectedRevision: 1 });
+      const id = first.grants[0].id;
+      steps.push(tool("workspace_read", { grantId: id, path: "source.txt" }),
+        tool("workspace_write", { path: "notes.txt", content: "revised note\n" }),
+        tool("workspace_memory_search", { query: "revision" }), assistant());
+      const scope = await f.send();
+      assert.match(JSON.stringify(f.read(scope, true)?.changeSet), new RegExp(sentinel));
+      assert.match(fs.readFileSync(f.archive(), "utf8"), new RegExp(sentinel));
+      const prune = WorkspaceConversationStore.prototype.pruneRevokedChatWork;
+      if (interruptCleanup) WorkspaceConversationStore.prototype.pruneRevokedChatWork = () => { throw new Error("Synthetic archive CAS failure"); };
+      try {
+        const removed = changeGrant({ kind: "remove", grantId: id, expectedRevision: first.revision });
+        assert.equal(removed.grants.length, 0);
+        assert.equal(f.read(scope, true)?.changeSet, undefined);
+        assert.ok(f.read(scope, true)?.tools.some(row => row.query === "revision"));
+        assert.ok(!f.read(scope, true)?.tools.some(row => row.ref));
+        assert.equal(fs.readFileSync(f.archive(), "utf8").includes(sentinel), interruptCleanup);
+        const regranted = changeGrant({ kind: "register", path: folder, expectedRevision: removed.revision });
+        assert.notEqual(regranted.grants[0].id, id);
+        assert.equal(f.read(scope, true)?.changeSet, undefined);
+      } finally { WorkspaceConversationStore.prototype.pruneRevokedChatWork = prune; }
+      if (interruptCleanup) {
+        steps.splice(0, steps.length, tool("workspace_memory_search", { query: "after revocation" }), assistant());
+        const later = await f.send("Please check the remembered note.");
+        assert.ok(f.read(later)?.tools.some(row => row.query === "after revocation"));
+      }
+      assert.doesNotMatch(fs.readFileSync(f.archive(), "utf8"), new RegExp(`${sentinel}|${id}`));
+      await f.restart();
+      assert.equal(f.read(scope, true)?.changeSet, undefined);
+    });
+}
+
+test("a run suspended after its write cannot publish its hunk after a kept grant is revoked", { skip: process.platform !== "darwin" }, async t => {
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  const f = await fixture(t, [tool("workspace_write", { path: "notes.txt", content: "after edit\n" }), async () => {
+    entered.resolve();
+    await resume.promise;
+    return assistant();
+  }], { colleague: true });
+  const folder = join(f.home, "approved");
+  fs.mkdirSync(folder, { mode: 0o700 });
+  fs.writeFileSync(join(f.project, "notes.txt"), "INFLIGHT_CARD_HUNK_3578\n");
+  const changeGrant = change => f.host.folderGrants(client, f.workspaceId, f.agentId, f.agentEpoch, change);
+  const first = changeGrant({ kind: "register", path: folder, expectedRevision: 1 });
+  const pending = f.send();
+  try {
+    await Promise.race([entered.promise, pending.then(() => { throw new Error("Fixture must pause after the write"); })]);
+    changeGrant({ kind: "remove", grantId: first.grants[0].id, expectedRevision: first.revision });
+  } finally { resume.resolve(); }
+  const scope = await pending;
+  assert.equal(f.read(scope), null);
+  assert.equal(fs.existsSync(f.archive()), false);
+  assert.equal(fs.readFileSync(join(f.project, "notes.txt"), "utf8"), "after edit\n");
+});
+
+test("a one-run folder read never persists work-card copies beyond the task grant", { skip: process.platform !== "darwin" }, async t => {
+  let folder;
+  const f = await fixture(t, [() => tool("workspace_folder_request", { path: folder }), args => {
+    const result = args.history.findLast(row => row.role === "tool").results.find(row => row.name === "workspace_folder_request");
+    const decision = JSON.parse(result.content);
+    assert.equal(decision.state, "granted");
+    return tool("workspace_read", { grantId: decision.grantId, path: "source.txt" });
+  }, tool("workspace_write", { path: "notes.txt", content: "new note\n" }), assistant()], { colleague: true });
+  folder = join(f.home, "approved");
+  fs.mkdirSync(folder, { mode: 0o700 });
+  fs.writeFileSync(join(folder, "source.txt"), "Safe task-only source");
+  fs.writeFileSync(join(f.project, "notes.txt"), "TASK_GRANT_CARD_HUNK_f583\n");
+  f.host.setFolderAccessCapability(client, true);
+  const pending = f.send(`Read the folder "${folder}" and update notes.txt.`);
+  let requested;
+  const deadline = Date.now() + 15_000;
+  while (!requested && Date.now() < deadline) {
+    requested = f.host.snapshot(f.workspaceId, f.agentId, client).conversation.folderAccessRequest;
+    if (!requested) await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.ok(requested);
+  f.host.respondFolderAccess(client, f.workspaceId, f.agentId, f.state().read().attempt.runId, requested.id, "allow_task");
+  const scope = await pending;
+  assert.equal(fs.readFileSync(join(f.project, "notes.txt"), "utf8"), "new note\n");
+  assert.equal(f.read(scope), null);
+  assert.equal(fs.existsSync(f.archive()), false);
 });
 
 test("closed DTO parses only bounded commands with exact terminal fields and boolean show", () => {

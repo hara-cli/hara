@@ -164,6 +164,12 @@ export class WorkspaceFolderGrants {
     return { revision: state.revision, grants: state.grants.filter(grant => grant.agentId === agentId).map(grant => this.view(grant)) };
   }
 
+  /** One authority snapshot for reply contents. A work file may contain material from any of these grants. */
+  workGrantScope(agentId: string) {
+    const { revision, grants } = this.state.read();
+    return { revision, grantIds: grants.filter(grant => grant.agentId === agentId).map(grant => grant.id) };
+  }
+
   view(grant: WorkspaceFolderGrant) {
     let status: "ready" | "unavailable" = "ready";
     try { this.assertRoot(grant); } catch { status = "unavailable"; }

@@ -125,20 +125,21 @@ export class WorkspaceConversationStore {
   }
   read(): WorkspaceConversation { return this.state.read(); }
   retainChatWork(runId: string, attemptId: string, historyStart: number,
-    capture: () => Pick<SavedConversationWork, "agentEpoch" | "tools" | "changeSet">): void {
+    capture: () => Pick<SavedConversationWork, "agentEpoch" | "tools" | "changeSet" | "contentGrantIds"> & { currentGrantIds: string[] }): void {
     if (this.sessionId !== this.agentId.slice(3)) return;
     // Share the conversation lock with save/clear so a late completion cannot recreate a cleared card.
     this.state.withReadLock(() => {
       const value = this.read(), attempt = value.attempt;
       if (attempt?.attemptId !== attemptId || attempt.runId !== runId || !attempt.endedAt || value.history.length <= historyStart) return;
       const reply = workspaceFileLinkMessageRef(value.history, value.history.length - 1);
-      if (reply) new WorkspaceChatWorkStore(this.storage, this.agentId, this.sessionId).save(
-        { ...capture(), attemptId, runId, reply }, value.history);
+      if (!reply) return;
+      const { currentGrantIds, ...work } = capture();
+      new WorkspaceChatWorkStore(this.storage, this.agentId, this.sessionId).save({ ...work, attemptId, runId, reply }, value.history, currentGrantIds);
     });
   }
-  removeChatWorkGrant(grantId: string): void {
+  pruneRevokedChatWork(currentGrantIds: () => readonly string[]): void {
     if (this.sessionId !== this.agentId.slice(3)) return;
-    this.state.withReadLock(() => new WorkspaceChatWorkStore(this.storage, this.agentId, this.sessionId).removeGrant(grantId));
+    this.state.withReadLock(() => new WorkspaceChatWorkStore(this.storage, this.agentId, this.sessionId).pruneRevokedGrants(currentGrantIds()));
   }
   private prepare(value: WorkspaceConversation): WorkspaceConversation {
     if (value.sessionId !== this.sessionId || value.agentId !== this.agentId) throw new Error("conversation ownership cannot change");
