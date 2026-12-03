@@ -1,5 +1,6 @@
 import type { RuntimeStageErrorKind, RuntimeStageRecorder } from "../workspace/runtime-stage-events.js";
 import { RUNTIME_FAILURE_KINDS, runtimeFailureKind } from "./failure-envelope.js";
+import { createNativeToolStages } from "./native-tool-stages.js";
 
 const KINDS: ReadonlySet<string> = new Set(RUNTIME_FAILURE_KINDS);
 export function runtimeStageErrorKind(value: unknown): RuntimeStageErrorKind {
@@ -22,6 +23,7 @@ export function createRuntimeStageProcessObserver(recorder: RuntimeStageRecorder
   runtime: "codex" | "claude" | "opencode" | "gemini" | "kimi" | "copilot" | "cursor" | "grok", signal: AbortSignal) {
   let closed = false, spawned = false, ready = false, sawOutput = false, sawToken = false;
   let line = "", dropping = false;
+  const tools = createNativeToolStages(recorder, runtime);
   const endSpawn = observe(() => recorder?.beginEvent("spawn"));
   const endCold = runtime === "codex" ? observe(() => recorder?.beginEvent("cold_start", { source: "native_event" })) : undefined;
   const mark = (kind: "first_token" | "first_output", source: "host" | "native_event") => {
@@ -33,6 +35,7 @@ export function createRuntimeStageProcessObserver(recorder: RuntimeStageRecorder
     if (closed || signal.aborted || !recorder) return;
     let value: any; try { value = JSON.parse(text); } catch { return; }
     if (!value || typeof value !== "object" || Array.isArray(value)) return;
+    observe(() => tools?.frame(value));
     if (runtime === "codex") {
       if (value.type === "thread.started" && typeof value.thread_id === "string" && !ready) {
         ready = true; observe(() => endCold?.("completed"));
@@ -71,6 +74,7 @@ export function createRuntimeStageProcessObserver(recorder: RuntimeStageRecorder
       if (closed) return;
       if (!signal.aborted && !dropping && line) frame(line);
       if (runtime === "claude" && ok && hasBufferedOutput) mark("first_output", "host");
+      observe(() => tools?.close());
       const outcome = signal.aborted ? "cancelled" : "error";
       if (!ok || signal.aborted) {
         const kind = outcome === "error" ? runtimeStageErrorKind(errorCode) : undefined;

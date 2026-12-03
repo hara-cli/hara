@@ -222,6 +222,7 @@ export class RuntimeStageRecorder {
   private readonly active = new Map<number, ActiveStage>();
   private steps = 0;
   private waitingFor: RuntimeStageWaitingFor = null;
+  private hasNativeToolStages = false;
   private readonly firstMarks = new Set<"first_token" | "first_output">();
   constructor(identity: RuntimeStageIdentity, runtime: RuntimeStageRuntime, private readonly options: { now?: () => number; provenance?: RuntimeStageProvenance } = {}) {
     if (!plain(identity) || !exact(identity as unknown as Record<string, unknown>, identityKeys) || !validIdentity(identity as unknown as Record<string, unknown>)) invalid();
@@ -265,7 +266,7 @@ export class RuntimeStageRecorder {
     this.append({ kind: "retry", phase: "mark", offsetMs: this.offset(), durationMs: null, call: null, toolName: null, outcome: null, source: "host", errorKind: error, ...rateLimit });
   }
   beginEvent(kind: SpanKind, input: { call?: number; toolName?: string; source?: RuntimeStageSource; targetLabel?: string; command?: boolean } = {}):
-    (outcome?: RuntimeStageOutcome, error?: RuntimeStageErrorKind | null) => void {
+    (outcome?: RuntimeStageOutcome | null, error?: RuntimeStageErrorKind | null) => void {
     if (this.closed) return () => {};
     if (!spanKinds.includes(kind) || !plain(input) || Object.keys(input).some(key => !["call", "toolName", "source", "targetLabel", "command"].includes(key))
       || input.call !== undefined && (!integer(input.call) || input.call === 0)
@@ -275,6 +276,7 @@ export class RuntimeStageRecorder {
       || input.command !== undefined && (typeof input.command !== "boolean" || kind !== "tool_call")
       || kind === "queued" && (input.call !== undefined || input.toolName !== undefined || input.source !== undefined && input.source !== "host")) return invalid();
     const started = this.offset(), call = input.call ?? null, name = input.toolName ?? null, origin = input.source ?? "host";
+    if (kind === "tool_call" && origin === "native_event") this.hasNativeToolStages = true;
     const target = input.targetLabel === undefined ? {} : { targetLabel: input.targetLabel };
     const event = this.append({ kind, phase: "start", offsetMs: started, durationMs: null, call, toolName: name, ...target,
       outcome: null, source: origin, errorKind: null });
@@ -287,10 +289,12 @@ export class RuntimeStageRecorder {
     let ended = false;
     return (outcome = "completed", error = null): void => {
       if (ended || this.closed) return;
-      if (!outcomes.includes(outcome)) return invalid();
+      if (outcome !== null && !outcomes.includes(outcome)) return invalid();
       ended = true;
       const offsetMs = this.offset();
       if (event) this.active.delete(event.seq);
+      // The transport closed without an observed tool result. Retain the start and clear its live state.
+      if (outcome === null) return;
       this.append({ kind, phase: "end", offsetMs, durationMs: offsetMs - started, call, toolName: name, ...target,
         outcome, source: origin, errorKind: error === null ? null : errorKind(error) ? error : "runtime_failed" });
     };
@@ -301,7 +305,8 @@ export class RuntimeStageRecorder {
     for (const span of this.active.values()) if (span.event.kind === "model_roundtrip") span.lastActivityMs = offset;
   }
   live(waitingFor: RuntimeStageWaitingFor): WorkspaceLiveTrace {
-    const elapsedMs = this.report.durationMs ?? this.offset(), delivery = BUFFERED_RUNTIMES.has(this.report.runtime.id) ? "buffered" : "live";
+    const elapsedMs = this.report.durationMs ?? this.offset();
+    const delivery = BUFFERED_RUNTIMES.has(this.report.runtime.id) && !this.hasNativeToolStages ? "buffered" : "live";
     if (this.waitingFor && !waitingFor) for (const span of this.active.values()) span.lastActivityMs = elapsedMs;
     this.waitingFor = waitingFor;
     const active = delivery === "buffered" ? [] : [...this.active.values()].map(({ event, lastActivityMs, quietAfterMs }) => ({

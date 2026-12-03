@@ -12,6 +12,38 @@ function fixture(runtime = "codex") {
   const controller=new AbortController();
   return {recorder,controller,advance:ms=>{clock+=ms;},observer:createRuntimeStageProcessObserver(recorder,runtime,controller.signal)};
 }
+const frame = (fixture, value) => fixture.observer.onStdout(JSON.stringify(value) + "\n");
+const toolEvents = fixture => fixture.recorder.live(null).report.events.filter(event => event.kind === "tool_call");
+
+test("OpenCode surfaces settled native tool parts in the active stream with only safe basename metadata", () => {
+ const f = fixture("opencode");
+ f.observer.onSpawn();
+ const step = { type: "step_start", sessionID: "ses_private", part: { type: "step-start", sessionID: "ses_private" } };
+ const tool = (id, status, path, name = "read", sessionID = "ses_private") => ({ type: "tool_use", sessionID,
+   part: { id, sessionID, type: "tool", tool: name, state: { status, input: { filePath: path }, output: "RAW_OUTPUT", error: "RAW_ERROR", title: "RAW_TITLE" } } });
+ frame(f, tool("part_early", "completed", "ignored.md"));
+ frame(f, step);
+ frame(f, tool("part_other", "completed", "foreign.md", "read", "ses_foreign"));
+ frame(f, tool("part_pending", "running", "/private/root/pending.md"));
+ frame(f, tool("part_hara", "completed", "tool.md", "hara_workspace_read"));
+ assert.equal(f.recorder.live(null).delivery, "buffered");
+ const done = JSON.stringify(tool("part_read", "completed", "/private/root/README.md")) + "\n";
+ f.observer.onStdout(done.slice(0, 25)); assert.equal(toolEvents(f).length, 0);
+ f.observer.onStdout(done.slice(25));
+ f.observer.onStdout(done);
+ frame(f, tool("part_failed", "error", "/private/root/.hara/private.md"));
+ const live = f.recorder.live(null);
+ assert.equal(live.delivery, "live");
+ assert.equal(live.steps, 2);
+ assert.deepEqual(live.active, []);
+ assert.deepEqual(toolEvents(f).map(event => [event.phase, event.toolName, event.targetLabel, event.outcome, event.errorKind]), [
+  ["start", "read_file", "README.md", null, null], ["end", "read_file", "README.md", "completed", null],
+  ["start", "read_file", undefined, null, null], ["end", "read_file", undefined, "error", "runtime_failed"],
+ ]);
+ assert.doesNotMatch(JSON.stringify(live), /RAW_|private\/root|ses_private|part_read/);
+ f.observer.finish(true);
+ assert.equal(toolEvents(f).length, 4);
+});
 test("native lifecycle and completed messages never masquerade as a first token, including split JSON",()=>{
  const f=fixture();f.advance(5);f.observer.onSpawn();
  f.observer.onStdout('{"type":"thread.st');f.advance(8);f.observer.onStdout('arted","thread_id":"native-private-id","token":"PRIVATE_SECRET"}\n');
