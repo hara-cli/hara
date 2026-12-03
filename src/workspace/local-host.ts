@@ -17,6 +17,7 @@ import { WorkspaceMediaRegistry, sweepImportLeftovers } from "./media.js";
 import { colleagueProposal } from "./colleague-proposal.js";
 import { CodexHistoryBoundaries } from "./codex-history-boundary.js";
 import { parseWorkspaceAssistantPreview, type WorkspaceAssistantPreview } from "./assistant-preview.js";
+import { createPiReplyPreview } from "../agent-runtime/assistant-preview.js";
 import { MessageTimingRecorder, type MessageTimingIdentity, type MessageTimingInput, type MessageTimingReport } from "./message-timing.js";
 import { WorkspaceMessageTimingStore } from "./message-timing-store.js";
 import { WorkspaceConversationDiagnostics, type ConversationDiagnosticScope } from "./conversation-diagnostics.js";
@@ -250,7 +251,7 @@ export class LocalWorkspaceHost {
   private readonly reasoningSummaryClients = new Map<string, symbol>();
   private readonly livePlanClients = new Map<string, symbol>();
   private readonly pausedCloseoutClients = new Set<string>();
-  private readonly previewClients = new Set<string>();
+  private readonly previewClients = new Map<string, symbol>();
   private readonly ownerReviewClients = new Set<string>();
   private readonly mcpOwnerReview: WorkspaceMcpOwnerReview;
   private readonly clients = new Map<string, { workspaceId: string | null; agentId: string | null; channelId?: string; epoch: number }>();
@@ -950,7 +951,10 @@ export class LocalWorkspaceHost {
       throw new Error("Workspace folder request belongs to another view");
     return job.folderAccess.respond(id, decision, path);
   }
-  setAssistantPreviewCapability(clientId: string, supported: boolean): void { if (supported) this.previewClients.add(clientId); else this.previewClients.delete(clientId); }
+  setAssistantPreviewCapability(clientId: string, supported: boolean): void {
+    if (supported) this.previewClients.set(clientId, this.previewClients.get(clientId) ?? Symbol());
+    else this.previewClients.delete(clientId);
+  }
   setExtensionClientCapability(clientId: string, supported: boolean): void {
     if (supported) this.extensionClients.add(clientId); else { this.extensionClients.delete(clientId); this.dismissApprovals(clientId); }
   }
@@ -2723,6 +2727,7 @@ export class LocalWorkspaceHost {
     if (this.closing || this.updateLease || !messageBody(message) || !UUID.test(requestId)) throw new Error("invalid Workspace message or closing/updating Host");
     // The request keeps its original view while credentials are resolved and the run is admitted.
     const originalSelection = this.clients.get(clientId), selectionEpoch = originalSelection?.epoch;
+    const previewSubscription = this.previewClients.get(clientId);
     const reasoningSummaryPreference = this.reasoningSummaryClients.get(clientId);
     const livePlanSubscription = this.livePlanClients.get(clientId);
     if (followUpQuestionId) {
@@ -3227,6 +3232,27 @@ export class LocalWorkspaceHost {
       // This is documentation only; the existing approval and tool boundaries still decide authority.
       const preloadedCreationSkill = createColleagueRequest ? workspaceOperationSkill() : undefined;
       const management = prepareWorkspaceManagementContext({ agents: context.resources.agents.list().agents.filter(row => !commandFacts?.routingChannelId || this.localChannels(workspaceId).routingAudience(commandFacts.routingChannelId).memberIds.includes(row.agentId)), skills: withWorkspaceOperationSkill(context.features.enabledSkills()), objective: task.objective, preloadedCreationCard: Boolean(preloadedCreationSkill) });
+      const canPreview = () => {
+        const selected = this.clients.get(clientId);
+        return !!previewSubscription && this.previewClients.get(clientId) === previewSubscription
+          && !owned.signal.aborted && !owned.closed && !this.closing && !this.updateLease && !parent && !channel
+          && origin.source === "ui" && origin.channel === "rpc" && owned.binding.budget.mode === "interactive" && !!selected
+          && selected.workspaceId === workspaceId && selected.agentId === agentId && selected.epoch === owned.selectionEpoch
+          && (owned.value.task?.brief?.intent === "answer" || /^(?:你好|您好|嗨|hello|hi|hey)[！!。.,，?？\s]*$/iu.test(task.objective.trim()));
+      };
+      const publishPreview: NonNullable<RunOpts["onAssistantPreview"]> = value => {
+        const timing = this.messageTimingEntries.get(owned.lease.attemptId);
+        if (!canPreview() || !timing || owned.previewText && !value.text.startsWith(owned.previewText)) return;
+        const frame = parseWorkspaceAssistantPreview({ schemaVersion: 1, ...timing.identity, requestId, nativeTurnId: value.nativeTurnId,
+          itemId: value.itemId, text: value.text, seq: (owned.previewSeq ?? 0) + 1, draft: true, evidenceVerified: false });
+        if (!frame) return;
+        try {
+          if (this.options.onAssistantPreview?.(clientId, frame)) {
+            owned.previewSeq = frame.seq; owned.previewText = frame.text; owned.messageTiming?.mark("T6");
+          }
+        } catch { /* An optional disconnected view cannot change the run. */ }
+      };
+      let activePiPreview: ReturnType<typeof createPiReplyPreview> | undefined;
       owned.options = bindWorkspaceRunOptions(owned.permit, { ctx: { cwd: binding.project.root, sessionId: store.sessionId, todoScope: `workspace-${binding.runId}`, sandbox: "off" },
         signal: owned.signal, approval: "auto-edit", approvalChannel: true, confirm: async (_question, _signal, offer) => {
           if (!offer?.workspaceExtension || !owned.extensionAttempt) return false;
@@ -3235,20 +3261,21 @@ export class LocalWorkspaceHost {
           if (decision.approved) approveWorkspaceExtension(offer.workspaceExtension, owned.binding.runId);
           return decision.approved;
         }, quiet: true, hooks: false, extraTools: tools,
-        onAssistantPreview: value => {
-          const selected = this.clients.get(clientId), timing = this.messageTimingEntries.get(owned.lease.attemptId);
-          if (owned.signal.aborted || owned.closed || parent || channel || origin.source !== "ui" || origin.channel !== "rpc"
-            || owned.binding.budget.mode !== "interactive" || !this.previewClients.has(clientId) || !timing || !selected
-            || selected.workspaceId !== workspaceId || selected.agentId !== agentId || selected.epoch !== owned.selectionEpoch
-            || !(owned.value.task?.brief?.intent === "answer" || /^(?:你好|您好|嗨|hello|hi|hey)[！!。.,，?？\s]*$/iu.test(task.objective.trim()))
-            || owned.previewText && !value.text.startsWith(owned.previewText)) return;
-          const frame = parseWorkspaceAssistantPreview({ schemaVersion: 1, ...timing.identity, requestId, nativeTurnId: value.nativeTurnId, itemId: value.itemId, text: value.text,
-            seq: (owned.previewSeq ?? 0) + 1, draft: true, evidenceVerified: false });
-          if (!frame) return;
-          try { if (this.options.onAssistantPreview?.(clientId, frame)) {
-            owned.previewSeq = frame.seq; owned.previewText = frame.text; owned.messageTiming?.mark("T6");
-          } } catch { /* An optional disconnected view cannot change the run. */ }
-        },
+        ...(previewSubscription ? { onAssistantPreview: publishPreview } : {}),
+        ...(previewSubscription && binding.agent.runtimeId === "pi" && this.options.mode === "workspace" && connection.apiKey
+          ? { createPiReplyPreview: (additionalSecrets: readonly (string | undefined)[] = []) => {
+            if (activePiPreview || owned.previewSeq || !canPreview()) return;
+            const knownSecrets = [connection.apiKey, ...additionalSecrets].filter((secret): secret is string => Boolean(secret));
+            const preview = createPiReplyPreview({ knownSecrets, isCurrent: canPreview, emit: text => {
+              owned.messageTiming?.mark("T5");
+              publishPreview({ nativeTurnId: owned.lease.attemptId, itemId: "pi-reply", text });
+            } });
+            activePiPreview = preview;
+            return { ...preview, stop() {
+              if (activePiPreview === preview) activePiPreview = undefined;
+              preview.stop();
+            } };
+          } } : {}),
         ...(livePlanAdmitted ? { onPublicPlan: (plan: WorkspaceLivePlan) => {
           if (owned.closed || owned.signal.aborted || this.closing || this.updateLease || this.livePlanClients.get(clientId) !== livePlanSubscription
             || !this.liveTraceViewCurrent(owned)) return;

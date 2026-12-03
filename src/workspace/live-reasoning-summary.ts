@@ -20,6 +20,8 @@ export class LiveReasoningSummary {
   private cached?: WorkspacePublicReasoningSummary;
   private dirty = false;
 
+  constructor(private readonly accept?: (text: string) => boolean) {}
+
   push(delta: string, secrets: readonly string[]): void {
     if (this.muted || this.overflow || !delta) return;
     for (const secret of secrets) {
@@ -62,6 +64,7 @@ export class LiveReasoningSummary {
   private project(final: boolean): WorkspacePublicReasoningSummary | undefined {
     if (this.muted || !this.raw) return;
     const raw = this.raw;
+    if (this.accept && !this.accept(raw)) { this.mute(); return; }
     const complete = final && !this.overflow;
     let end = complete ? raw.length : 0;
     if (!complete) {

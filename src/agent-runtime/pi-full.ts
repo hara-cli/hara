@@ -27,6 +27,7 @@ import { classifyRuntimeFailure, type RuntimeFailureKind } from "./failure-diagn
 import { runtimeFailureTracker } from "./failure-tracker.js";
 import { runtimeProxyFailure } from "../security/runtime-proxy.js";
 import type { PiNativeChildConfig } from "./pi-rpc-entry.js";
+import { withPiReplyPreview } from "./assistant-preview.js";
 
 export function piNativeLauncher(): { command: string; args: string[] } {
   const command = realpathSync.native(process.execPath), cli = fileURLToPath(new URL("../cli.js", import.meta.url));
@@ -116,9 +117,11 @@ export async function runFullProtectedPi(history: NeutralMsg[], options: RunOpts
             assertCurrent(); sessionStore!.accepted();
             const current = activeArgs!;
             if (maintenance) maintenance.requests++;
-            const result = await withWorkspaceModelProxy(context.proxyUrl, () => options.provider.turn({ ...args, system: current.system + "\n\n" + args.system,
+            const openPreview = !maintenance && options.createPiReplyPreview
+              ? () => options.createPiReplyPreview?.([modelOptions.apiKey, endpoint.env[WORKSPACE_MCP_TOKEN_ENV], endpoint.attemptMarker]) : undefined;
+            const result = await withWorkspaceModelProxy(context.proxyUrl, () => withPiReplyPreview(options.provider, { ...args, system: current.system + "\n\n" + args.system,
               onPublicReasoningSummary: maintenance ? undefined : current.onPublicReasoningSummary,
-              onActivity: () => { activity(); }, onText: () => {}, onReasoning: () => {} }));
+              onActivity: () => { activity(); }, onText: () => {}, onReasoning: () => {} }, openPreview));
             if (maintenance) {
               if (result.usage) { maintenance.input += result.usage.input; maintenance.output += result.usage.output;
                 maintenance.cached += result.usage.cachedInput ?? 0; } else maintenance.known = false;

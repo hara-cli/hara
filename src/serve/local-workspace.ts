@@ -174,6 +174,7 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
       host.invalidateFileLinkView(client.id);
       host.setFolderAccessCapability(client.id, false);
       host.setLiveTraceCapability(client.id, false);
+      host.setAssistantPreviewCapability(client.id, false);
       host.setPausedCloseoutCapability(client.id, false);
       if (!tokenMatches(params.token, token)) throw new Error("unauthorized");
       if (params.clientCapabilities !== undefined && (!Array.isArray(params.clientCapabilities) || params.clientCapabilities.length > 32

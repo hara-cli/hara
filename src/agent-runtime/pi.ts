@@ -5,8 +5,9 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionManager, type ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { runGovernedAgent, type AgentRuntimeTurn, type RunOpts, type RunOutcome } from "../agent/loop.js";
-import type { NeutralMsg, TurnResult } from "../providers/types.js";
+import { runGovernedAgent, type RunOpts, type RunOutcome } from "../agent/loop.js";
+import type { NeutralMsg, Provider, TurnArgs, TurnResult } from "../providers/types.js";
+import { withPiReplyPreview, type PiReplyPreviewFactory } from "./assistant-preview.js";
 import { createCodingHostBridge } from "../coding/host.js";
 import { createHostBoundPiSession } from "./pi-session.js";
 
@@ -14,7 +15,7 @@ import { createHostBoundPiSession } from "./pi-session.js";
  * assistant boundary BEFORE Pi may run tools. The governor then validates/approves/executes that exact
  * batch once and checkpoints the canonical Hara history. The next step uses that frozen host context.
  * This is not a second planner, imported terminal, ambient Pi account, or parallel transcript authority. */
-export const piRuntimeTurn: AgentRuntimeTurn = async (provider, args) => {
+export async function piRuntimeTurn(provider: Provider, args: TurnArgs, openPreview?: PiReplyPreviewFactory): Promise<TurnResult> {
   if (args.signal?.aborted) return { text: "", toolUses: [], stop: "error", errorMsg: "interrupted" };
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), "hara-pi-step-")));
   const yielded = new AbortController();
@@ -34,7 +35,7 @@ export const piRuntimeTurn: AgentRuntimeTurn = async (provider, args) => {
         if (physical || signal.aborted) throw new Error("Pi model step is no longer current");
         physical = Promise.resolve().then(() => {
           if (signal.aborted) throw new Error("interrupted");
-          return provider.turn(args);
+          return withPiReplyPreview(provider, args, openPreview, signal);
         });
         try { captured = await physical; }
         catch (error) { operationError = error; throw error; }
@@ -81,12 +82,12 @@ export const piRuntimeTurn: AgentRuntimeTurn = async (provider, args) => {
     await physical?.catch(() => {});
     rmSync(home, { recursive: true, force: true });
   }
-};
+}
 
 export function runPiAgent(history: NeutralMsg[], options: RunOpts, installer?: WorkspaceRuntimeInstaller): Promise<RunOutcome> {
   if (options.workspaceRun && workspaceRunPermissionTier(options.workspaceRun) === "full-protected") {
     if (!installer) return Promise.resolve({ status: "error", error: "Pi protected mode requires its bound Workspace Host; no fallback was started" });
     return runFullProtectedPi(history, options, installer);
   }
-  return runGovernedAgent(history, options, "pi", piRuntimeTurn);
+  return runGovernedAgent(history, options, "pi", (provider, args) => piRuntimeTurn(provider, args, options.createPiReplyPreview));
 }

@@ -746,6 +746,7 @@ export interface RunOpts {
    * bodies, prompts, URLs, or authorization material. */
   onProviderRetry?: (event: ProviderRetryEvent) => void;
   onAssistantPreview?: TurnArgs["onAssistantPreview"];
+  createPiReplyPreview?: import("../agent-runtime/assistant-preview.js").PiReplyPreviewFactory;
   onPublicPlan?: TurnArgs["onPublicPlan"];
   onPublicReasoningSummary?: TurnArgs["onPublicReasoningSummary"];
   /** Content-free lifecycle events for deterministic host replay. No prompt, reasoning, tool input/result,

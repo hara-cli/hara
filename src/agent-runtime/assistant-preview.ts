@@ -1,5 +1,7 @@
 import { isSecretEnvironmentName, redactToolSubprocessOutput } from "../security/subprocess-env.js";
 import { requestsCredentialDisclosure } from "../security/secrets.js";
+import { LiveReasoningSummary } from "../workspace/live-reasoning-summary.js";
+import type { Provider, TurnArgs, TurnResult } from "../providers/types.js";
 /** Ephemeral prose only. Hold incomplete words/known secrets; never expose raw RPC or reasoning. */
 export function createAssistantPreview(input: {
   source: NodeJS.ProcessEnv; emit(text: string): void;
@@ -45,4 +47,63 @@ export function createAssistantPreview(input: {
     finish() { prepare(true); flush(); },
     stop() { stopped = true; raw = ""; safe = ""; cancel(); },
   };
+}
+
+/** Pi taps only the bound provider's prose callback. A draft never becomes a model result. */
+export function createPiReplyPreview(input: { knownSecrets: readonly string[]; isCurrent(): boolean; emit(text: string): void }) {
+  let summary: LiveReasoningSummary | undefined = new LiveReasoningSummary(text => !requestsCredentialDisclosure(text));
+  let timer: ReturnType<typeof setTimeout> | undefined, sent = "";
+  const stop = () => {
+    if (timer !== undefined) clearTimeout(timer);
+    timer = undefined;
+    summary = undefined;
+    sent = "";
+  };
+  const flush = () => {
+    if (timer !== undefined) clearTimeout(timer);
+    timer = undefined;
+    try {
+      if (!summary || !input.isCurrent()) { stop(); return; }
+      const projected = summary.snapshot(), text = projected?.text;
+      if (text && !text.startsWith(sent)) { stop(); return; }
+      if (text && text !== sent) {
+        sent = text;
+        input.emit(text);
+      }
+      if (projected?.truncated) stop();
+    } catch { stop(); }
+  };
+  return {
+    push(delta: string) {
+      if (!summary || !delta) return;
+      if (!input.isCurrent()) { stop(); return; }
+      summary.push(delta, input.knownSecrets);
+      timer ??= setTimeout(flush, 16);
+    },
+    finish() { summary?.finish(); flush(); },
+    stop,
+  };
+}
+
+type PiReplyPreview = ReturnType<typeof createPiReplyPreview>;
+export type PiReplyPreviewFactory = (additionalSecrets?: readonly (string | undefined)[]) => PiReplyPreview | undefined;
+
+export async function withPiReplyPreview(provider: Provider, args: TurnArgs, openPreview?: () => PiReplyPreview | undefined,
+  signal = args.signal): Promise<TurnResult> {
+  let preview: PiReplyPreview | undefined;
+  try { if (!signal?.aborted) preview = openPreview?.(); } catch { /* Optional display. */ }
+  if (!preview) return provider.turn(args);
+  const draft = preview;
+  signal?.addEventListener("abort", draft.stop, { once: true });
+  try {
+    const result = await provider.turn({ ...args, onText(delta) {
+      args.onText(delta);
+      try { if (!signal?.aborted) draft.push(delta); } catch { draft.stop(); }
+    } });
+    try { if (!signal?.aborted && result.stop === "end") draft.finish(); } catch { /* Optional display. */ }
+    return result;
+  } finally {
+    signal?.removeEventListener("abort", draft.stop);
+    draft.stop();
+  }
 }
