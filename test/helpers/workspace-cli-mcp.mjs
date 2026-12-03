@@ -49,6 +49,7 @@ export async function cliMcpFixture(t, mode = "list", settings = {}) {
   const request = (method, params = {}) => requester(method, params);
   t.after(async () => { socket.terminate(); await handle.close(); fs.rmSync(root, { recursive: true, force: true }); });
   const clientCapabilities = [
+    ...(settings.clientCapabilities ?? []),
     ...(settings.previewOptIn ? ["workspace.assistant-preview.v1"] : []),
     ...(settings.reasoningOptIn ? ["workspace.live-trace.v1", "workspace.live-trace.reasoning-summary.v1",
       "workspace.conversation-diagnostics.v1"] : []),

@@ -22,6 +22,7 @@ import { MessageTimingRecorder, type MessageTimingIdentity, type MessageTimingIn
 import { WorkspaceMessageTimingStore } from "./message-timing-store.js";
 import { WindowsConversationDiagnostics, WorkspaceConversationDiagnostics, type ConversationDiagnosticScope } from "./conversation-diagnostics.js";
 import { isConversationWorkV1, observeWorkRead, workProjectKey, WorkspaceChatWorkCollector, type ConversationWorkV1, type WorkToolDetail } from "./chat-work.js";
+import { workCommandDirectory, workCommandEndsInReport } from "./chat-work-commands.js";
 import { chatWorkChangeSetForGrants, WorkspaceChatWorkStore } from "./chat-work-store.js";
 import { connectionForObjective } from "./connection-effort.js";
 import { queryConnectionCatalog, type ConnectionCatalogQuery } from "./connection-catalog.js";
@@ -259,7 +260,7 @@ export class LocalWorkspaceHost {
   private readonly mcpOwnerReview: WorkspaceMcpOwnerReview;
   private readonly clients = new Map<string, { workspaceId: string | null; agentId: string | null; channelId?: string; epoch: number }>();
   private readonly fileLinkTickets = new WorkspaceFileLinkTickets();
-  private readonly chatWorkClients = new Set<string>();
+  private readonly chatWorkClients = new Map<string, boolean>();
   private readonly chatWorkLinkViews = new Map<string, Map<string, { view: WorkspaceFileLinkView; indexes: Set<number> }>>();
   private readonly channels = new Map<string, WorkspaceLocalChannels>();
   private closing = false;
@@ -900,8 +901,8 @@ export class LocalWorkspaceHost {
     try { return !this.hasProtectedAgentCommands(); } catch { return false; }
   }
 
-  setChatWorkCapability(clientId: string, enabled: boolean): void {
-    if (enabled) this.chatWorkClients.add(clientId);
+  setChatWorkCapability(clientId: string, enabled: boolean, commands = false): void {
+    if (enabled) this.chatWorkClients.set(clientId, commands);
     else {
       this.chatWorkClients.delete(clientId);
       this.chatWorkLinkViews.delete(clientId);
@@ -941,10 +942,23 @@ export class LocalWorkspaceHost {
         const scopedChanges = card.changeSet && chatWorkChangeSetForGrants(card, new Set(grantScope?.grantIds));
         const workRoot = scopedChanges ? workProjectKey(captureWorkspaceProjectIdentity(this.runProject(context, agent, conversation, false))) : undefined;
         const changeSet = scopedChanges?.files.every(file => file.root === workRoot) ? scopedChanges : undefined;
+        const commands = [];
+        if (card.commandWork && this.chatWorkClients.get(clientId) && report?.state === "completed") {
+          try {
+            const project = captureWorkspaceProjectIdentity(this.runProject(context, agent, conversation, false));
+            if (workProjectKey(project) === card.commandWork.root) {
+              for (const row of card.commandWork.rows) {
+                const directory = workCommandDirectory(project, join(project.root, row.card.dir));
+                if (directory?.directoryKey === row.directoryKey && workCommandEndsInReport(row.card, report)) commands.push(row.card);
+              }
+            }
+          } catch { /* A changed project suppresses command evidence only. */ }
+        }
         this.selectedFileLinkView(clientId, view, view.viewEpoch);
         if (grantScope && context.folderGrants?.workGrantScope(agent.agentId).revision !== grantScope.revision) return null;
-        const result: ConversationWorkV1 = { version: 1, attemptId: scope.attemptId, tools, ...(changeSet ? { changeSet } : {}) };
-        return (tools.length || changeSet) && isConversationWorkV1(result) ? result : null;
+        const result: ConversationWorkV1 = { version: 1, attemptId: scope.attemptId, tools, ...(changeSet ? { changeSet } : {}),
+          ...(commands.length ? { commands } : {}) };
+        return (tools.length || changeSet || commands.length) && isConversationWorkV1(result) ? result : null;
       });
       const indexes = result?.tools.filter(tool => tool.ref).map(tool => tool.endSeq) ?? [];
       if (indexes.length) {
@@ -3252,7 +3266,9 @@ export class LocalWorkspaceHost {
         && context.storage.scope.authority.kind === "local" && selected?.workspaceId === workspaceId && selected.agentId === agentId
         && !selected.channelId && selected.epoch === selectionEpoch && this.supportsChatWork()) {
         try {
-          owned.chatWork = { collector: new WorkspaceChatWorkCollector(binding.project, connection.apiKey), historyStart: value.history.length,
+          const commandIntent = this.chatWorkClients.get(clientId) && binding.agent.runtimeId === "codex"
+            ? { message: !resume && !isContinue && !questionId && !decision ? message : undefined } : undefined;
+          owned.chatWork = { collector: new WorkspaceChatWorkCollector(binding.project, connection.apiKey, commandIntent), historyStart: value.history.length,
             grantRevision: context.folderGrants?.workGrantScope(agentId).revision };
         } catch { /* The work card is optional. A damaged grant store never installs a content collector. */ }
       }
@@ -3615,7 +3631,8 @@ export class LocalWorkspaceHost {
     if (!work) return;
     try {
       if (!drained || job.signal.aborted || !job.runtimeStages || !this.chatWorkClients.has(job.clientId)) return;
-      if (job.runtimeStages.snapshot().state === "running") return;
+      const report = job.runtimeStages.snapshot();
+      if (report.state === "running") return;
       job.store.retainChatWork(job.id, job.lease.attemptId, work.historyStart, () => {
         const capture = work.collector.finish();
         const grants = job.context.folderGrants;
@@ -3627,7 +3644,12 @@ export class LocalWorkspaceHost {
           const target = grants?.workFileLinkTarget(job.agentId, ref.root, ref.rel);
           return target && canonical(target.proof) === canonical(tool.file) ? [tool] : [];
         });
-        return { tools, ...(changeSet ? { changeSet, contentGrantIds: currentGrantIds } : {}), currentGrantIds, agentEpoch: job.binding.agent.agentEpoch };
+        const selected = this.clients.get(job.clientId);
+        const commandWork = this.chatWorkClients.get(job.clientId) && report.state === "completed"
+          && selected?.workspaceId === job.workspaceId && selected.agentId === job.agentId && !selected.channelId
+          && selected.epoch === job.selectionEpoch ? capture.commandWork : undefined;
+        return { tools, ...(changeSet ? { changeSet, contentGrantIds: currentGrantIds } : {}),
+          ...(commandWork ? { commandWork } : {}), currentGrantIds, agentEpoch: job.binding.agent.agentEpoch };
       });
     } catch { /* Optional metadata; do not expose contents or change the outcome. */ }
     finally { work.collector.discard(); job.chatWork = undefined; }

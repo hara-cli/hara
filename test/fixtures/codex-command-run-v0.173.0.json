@@ -1,0 +1,103 @@
+{
+  "version": "codex-cli 0.173.0",
+  "binarySha256": "c1b28ffe0db1902e6b4e0c8c7df8c028cd0f4509e248ed13e0008bd3923df6f2",
+  "requests": 4,
+  "frames": [
+    {
+      "method": "item/started",
+      "params": {
+        "threadId": "thread-fixture",
+        "turnId": "turn-fixture",
+        "item": {
+          "type": "commandExecution",
+          "id": "call_synthetic_0",
+          "command": "/bin/zsh -lc pwd",
+          "cwd": "<PROJECT>",
+          "source": "unifiedExecStartup",
+          "status": "inProgress",
+          "exitCode": null
+        }
+      }
+    },
+    {
+      "method": "item/completed",
+      "params": {
+        "threadId": "thread-fixture",
+        "turnId": "turn-fixture",
+        "item": {
+          "type": "commandExecution",
+          "id": "call_synthetic_0",
+          "command": "/bin/zsh -lc pwd",
+          "cwd": "<PROJECT>",
+          "source": "unifiedExecStartup",
+          "status": "completed",
+          "exitCode": 0
+        }
+      }
+    },
+    {
+      "method": "item/started",
+      "params": {
+        "threadId": "thread-fixture",
+        "turnId": "turn-fixture",
+        "item": {
+          "type": "commandExecution",
+          "id": "call_synthetic_1",
+          "command": "/bin/zsh -lc false",
+          "cwd": "<PROJECT>",
+          "source": "unifiedExecStartup",
+          "status": "inProgress",
+          "exitCode": null
+        }
+      }
+    },
+    {
+      "method": "item/completed",
+      "params": {
+        "threadId": "thread-fixture",
+        "turnId": "turn-fixture",
+        "item": {
+          "type": "commandExecution",
+          "id": "call_synthetic_1",
+          "command": "/bin/zsh -lc false",
+          "cwd": "<PROJECT>",
+          "source": "unifiedExecStartup",
+          "status": "failed",
+          "exitCode": 1
+        }
+      }
+    },
+    {
+      "method": "item/started",
+      "params": {
+        "threadId": "thread-fixture",
+        "turnId": "turn-fixture",
+        "item": {
+          "type": "commandExecution",
+          "id": "call_synthetic_2",
+          "command": "/bin/zsh -lc 'ls -a'",
+          "cwd": "<PROJECT>",
+          "source": "unifiedExecStartup",
+          "status": "inProgress",
+          "exitCode": null
+        }
+      }
+    },
+    {
+      "method": "item/completed",
+      "params": {
+        "threadId": "thread-fixture",
+        "turnId": "turn-fixture",
+        "item": {
+          "type": "commandExecution",
+          "id": "call_synthetic_2",
+          "command": "/bin/zsh -lc 'ls -a'",
+          "cwd": "<PROJECT>",
+          "source": "unifiedExecStartup",
+          "status": "completed",
+          "exitCode": 0
+        }
+      }
+    }
+  ]
+}

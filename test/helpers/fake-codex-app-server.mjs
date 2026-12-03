@@ -77,6 +77,13 @@ export async function fakeCodexMain() {
       rpc("item/completed",{item:{type:"commandExecution",command:"sleep 300"}});
     }
     if (selected === "risk") rpc("item/started", { item: { type: "commandExecution", command: "git push PRIVATE_ARGUMENT" } });
+    if (mode().workCommandFrames) {
+      for (const { method, item, foreignThread, otherTurn } of mode().workCommandFrames) {
+        rpc(method, { ...(foreignThread ? { threadId: "foreign-thread" } : {}), ...(otherTurn ? { turnId: "other-turn" } : {}),
+          item: { ...item, cwd: item.cwd === "<PROJECT>" ? cwd : item.cwd } });
+      }
+      rpc("item/commandExecution/outputDelta", { itemId: "call_synthetic_0", delta: "UNPUBLISHED_COMMAND_DELTA_822bfd" });
+    }
     if (selected === "crash") { process.exit(7); }
     if (selected === "wrong-events") {
       note("item/completed", { threadId: "foreign", turnId: currentTurn, item: { type: "agentMessage", text: "FOREIGN_THREAD" } });
@@ -126,6 +133,7 @@ export async function fakeCodexMain() {
           steps: ["Check colleagues", "Wait for the human card", "Verify creation"] }); save();
       }
       if (selected !== "create-direct") { meta.listed = await call("agent_list", {}); save(); }
+      if (mode().workCommandFrames) await call("workspace_memory_search", { query: "checked for notes" });
       if (selected === "create" || selected === "create-direct") {
         meta.created = await call("agent_create", { username: "fixture-colleague", displayName: "Fixture Colleague", title: "Test", instructions: "Only the assigned Workspace task." }); save();
         const value = JSON.parse(receiptText(meta.created.text));
@@ -145,7 +153,8 @@ export async function fakeCodexMain() {
       const state = JSON.parse(fs.readFileSync(command + ".native.json", "utf8")); state.total = total; fs.writeFileSync(command + ".native.json", JSON.stringify(state));
       rpc("thread/tokenUsage/updated", { tokenUsage: sample });
     }
-    rpc("item/completed", { item: { type: "agentMessage", text: ["native-write", "native-claim"].includes(selected) ? "The file change is ready." : selected === "leak" ? token : ["reply", "usage-reset"].includes(selected) ? "registered codex reply" : "Scoped CLI reply" } });
+    const replyText = mode().workCommandRecap ?? (["native-write", "native-claim"].includes(selected) ? "The file change is ready." : selected === "leak" ? token : ["reply", "usage-reset"].includes(selected) ? "registered codex reply" : "Scoped CLI reply");
+    rpc("item/completed", { item: { type: "agentMessage", text: replyText } });
     if (mode().emitCompaction) note("thread/compacted", { threadId: thread });
     if (mode().foreignCompaction) note("thread/compacted", { threadId: "foreign-thread" });
     note("turn/completed", { threadId: thread, turn: { id: currentTurn, status: "completed" } });

@@ -11,7 +11,8 @@ import { createRuntimeExecutionPolicy, type RuntimeExecutionPolicy } from "./exe
 import { beginWorkspaceNativePolicy, endWorkspaceNativePolicy, observeWorkspaceNativeItem, workspaceRuntimePolicyInput, workspaceRuntimeProcessKey } from "./workspace-native-policy.js";
 import { codexHostToolOverrides } from "./codex-host-config.js";
 import { HARA_RUNTIME_VERSION } from "../version.js";
-import { workspaceRunRuntimeStages } from "../workspace/execution.js";
+import { workspaceRunChatWork, workspaceRunRuntimeStages } from "../workspace/execution.js";
+import { CodexWorkCommandObserver } from "../workspace/chat-work-commands.js";
 // Native protocol facts may persist. Tool capabilities always belong to one immutable attempt.
 // A loaded handle is not an authority grant; current policy preparation and Host fences remain mandatory.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -64,12 +65,14 @@ function projectIdentity(permit: WorkspaceRunPermit): WorkspaceProjectIdentity {
 const MAX_RESIDENT = 4, IDLE_MS = 5 * 60_000;
 interface ActiveTurn {
   id?: string; ready: Promise<string>; bind(id: string): void;
+  commandThreadId?: string;
   finish(ok: boolean, code?: string, kind?: RuntimeFailureKind, firstLine?: string, rpc?: RuntimeRpcDiagnostic): void; done: Promise<void>;
   activity(): void; assertCurrent(): void;
   text: string; settled: boolean;
   rawTokenObserved?: boolean; visibleItems: Map<string, boolean>; previewItem?: string; preview?: ReturnType<typeof createAssistantPreview>;
   previewOutput?: TurnArgs["onAssistantPreview"]; previewEnv: NodeJS.ProcessEnv;
   publicReasoning?: { output: NonNullable<TurnArgs["onPublicReasoningSummary"]>; secrets: readonly string[] };
+  commands?: CodexWorkCommandObserver;
   seedRecord?: string;
   standingHash: string | null; compacted: boolean; partDigests: Map<string, string>;
 }
@@ -373,6 +376,15 @@ export class GovernedCodexSession {
           }
         }
         if (this.policy && (method === "item/started" || method === "item/completed")) observeWorkspaceNativeItem(this.permit, this.policy, object(params.item), method === "item/started" ? "started" : "completed");
+        if (active.commands && params.threadId === active.commandThreadId && active.commandThreadId
+          && (method === "item/started" || method === "item/completed")) {
+          const commands = active.commands;
+          try { commands.observe(method, previewItem); }
+          catch {
+            active.commands = undefined;
+            try { commands.finish(false); } catch { /* Optional observer cleanup. */ }
+          }
+        }
         if (method === "item/completed" && object(params.item).type === "agentMessage") {
           const item = object(params.item);
           if (typeof item.text === "string") {
@@ -401,6 +413,12 @@ export class GovernedCodexSession {
           if (turn.status === "completed" && this.value.contextTokens !== null && this.value.threadId)
             this.compactions.observeAfter(compactionSourceKey("codex", this.value.threadId), this.value.contextTokens);
           if (turn.status === "completed" && !active.compacted) this.systemDigests = new Map(active.partDigests);
+          const commands = active.commands;
+          active.commands = undefined;
+          try {
+            const rows = commands?.finish(turn.status === "completed" && !!active.commandThreadId && params.threadId === active.commandThreadId);
+            if (rows?.length) workspaceRunChatWork(this.permit)?.retainCommands(rows);
+          } catch { /* Optional work-card evidence never changes the turn result. */ }
           active.finish(turn.status === "completed", turn.status === "interrupted" ? "interrupted" : "runtime_failed",
             turn.status === "completed" ? undefined : classifyRuntimeFailure({ stderr: JSON.stringify(turn.error ?? {}).slice(0, 65_536) }),
             runtimeErrorFirstLine(object(turn.error).message, this.installer.resolveBound("codex").env));
@@ -444,6 +462,8 @@ export class GovernedCodexSession {
       finish = (ok, code, kind, firstLine, rpc) => {
         if (active.settled) return;
         active.settled = true; active.preview?.stop();
+        try { active.commands?.finish(false); } catch { /* Optional observer cleanup. */ }
+        active.commands = undefined;
         resolve({ ok, code: ok ? 0 : 1, timedOut: false, ...(!ok ? { errorCode: code ?? "runtime_failed", ...(firstLine ? { errorFirstLine: runtimeErrorFirstLine(firstLine, env) } : {}), ...(kind ? { nativeFailureKind: kind } : {}), ...(rpc ? { nativeRpc: rpc } : {}) } : {}),
           stdout: ok ? JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: redactToolSubprocessOutput(active.text, visibleEnv) } }) : "" });
         done();
@@ -636,11 +656,15 @@ export class GovernedCodexSession {
       ].join("\n\n");
       if (Buffer.byteLength(currentPrompt) > 400_000) throw new Error("Codex native prompt context is too large");
       input.assertCurrent(); if (input.signal.aborted) throw new Error("interrupted");
-      if (args.onPublicReasoningSummary) {
-        active.publicReasoning = { output: args.onPublicReasoningSummary,
-          secrets: Object.entries(visibleEnv).flatMap(([name, value]) => value && isSecretEnvironmentName(name) ? [value] : []) };
+      const commandStages = workspaceRunRuntimeStages(this.permit);
+      if (args.onPublicReasoningSummary || commandStages) {
+        const secrets = Object.entries(visibleEnv).flatMap(([name, value]) => value && isSecretEnvironmentName(name) ? [value] : []);
+        if (args.onPublicReasoningSummary) active.publicReasoning = { output: args.onPublicReasoningSummary, secrets };
+        if (commandStages) active.commands = workspaceRunChatWork(this.permit)?.codexCommands(commandStages, secrets)
+          ?? new CodexWorkCommandObserver(commandStages);
       }
       observeWorkspaceMessageTiming(this.permit, "T3");
+      active.commandThreadId = threadId;
       const started = await client.call<Record<string, unknown>>("turn/start", { threadId,
         input: [{ type: "text", text: currentPrompt, text_elements: [] }], cwd: input.cwd, approvalPolicy: "never", approvalsReviewer: "user",
         model: turnModel, ...(turnEffort !== null ? { effort: turnEffort } : {}) });

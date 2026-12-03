@@ -7,7 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { WebSocket } from "ws";
 import { startLocalWorkspaceServe } from "../dist/serve/local-workspace.js";
-import { isConversationWorkV1, observeWorkQuery, observeWorkWrite, WORKSPACE_CHAT_WORK_CAPABILITY, WORKSPACE_CHAT_WORK_HIDDEN,
+import { isConversationWorkV1, observeWorkQuery, observeWorkWrite, WORKSPACE_CHAT_WORK_CAPABILITY, WORKSPACE_CHAT_WORK_COMMANDS_CAPABILITY, WORKSPACE_CHAT_WORK_HIDDEN,
   WorkspaceChatWorkCollector } from "../dist/workspace/chat-work.js";
 import { WorkspaceConversationStore } from "../dist/workspace/conversations.js";
 import { MemoryCredentialVault } from "../dist/workspace/credential-vault.js";
@@ -334,8 +334,8 @@ test("closed DTO parses only bounded commands with exact terminal fields and boo
   assert.ok(isConversationWorkV1(draft));
   for (const part of [{ version: 2 }, { tools: [{ endSeq: 2, ref: { root: randomUUID(), rel: "../notes" } }] }, { data: "unreviewed" }])
     assert.equal(isConversationWorkV1({ ...draft, ...part }), false);
-  for (const command of [{ show: false }, { cmd: "好".repeat(201) }, { end: "killed" }, { dir: "/tmp" },
-    { tail: ["\u202eHIDDEN"] }, { tail: ["好".repeat(700)], omitted: 0 }, { omitted: 0 }])
+  for (const command of [{ show: false }, { cmd: "好".repeat(201) }, { end: "killed" }, { dir: "/tmp" }, { exit: 0x80000000 },
+    { cmd: WORKSPACE_CHAT_WORK_HIDDEN }, { cmd: "ls…" }, { tail: ["normal output"] }, { tail: [], omitted: 0 }, { omitted: 0 }])
     assert.equal(isConversationWorkV1({ ...draft, commands: [{ ...draft.commands[0], ...command }] }), false);
 });
 
@@ -361,6 +361,11 @@ for (const local of [false, true]) {
     assert.ok(!initial.result.capabilities.includes(WORKSPACE_CHAT_WORK_CAPABILITY));
     const init = await rpc("initialize", { token: handle.token, clientCapabilities: [WORKSPACE_CHAT_WORK_CAPABILITY] });
     assert.equal(init.result.capabilities.includes(WORKSPACE_CHAT_WORK_CAPABILITY), local);
+    assert.ok(!init.result.capabilities.includes(WORKSPACE_CHAT_WORK_COMMANDS_CAPABILITY));
+    const commandsOnly = await rpc("initialize", { token: handle.token, clientCapabilities: [WORKSPACE_CHAT_WORK_COMMANDS_CAPABILITY] });
+    assert.ok(!commandsOnly.result.capabilities.includes(WORKSPACE_CHAT_WORK_COMMANDS_CAPABILITY));
+    const both = await rpc("initialize", { token: handle.token, clientCapabilities: [WORKSPACE_CHAT_WORK_CAPABILITY, WORKSPACE_CHAT_WORK_COMMANDS_CAPABILITY] });
+    assert.equal(both.result.capabilities.includes(WORKSPACE_CHAT_WORK_COMMANDS_CAPABILITY), local);
     assert.equal((await rpc("workspace.chat-work.read", { historyIndex: 0, channelId: randomUUID() })).result, null);
     assert.equal((await rpc("workspace.chat-work.reference", { attemptId: randomUUID(), kind: "tool", index: 1, path: "/etc/x" })).result, null);
   });

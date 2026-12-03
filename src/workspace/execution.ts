@@ -775,6 +775,9 @@ function runtimeStageObserve<T>(state: PermitState, observe: () => T): T | undef
 export function workspaceRunRuntimeStages(permit: WorkspaceRunPermit): RuntimeStageRecorder | undefined {
   const state = stateOf(permit); state.assertLive(); return state.runtimeStages;
 }
+export function workspaceRunChatWork(permit: WorkspaceRunPermit): WorkspaceChatWorkCollector | undefined {
+  const state = stateOf(permit); state.assertLive(); return state.chatWork;
+}
 
 /** Host composition only. Serialized events and model tool inputs cannot install a policy. */
 export function attachWorkspaceNativePolicy(permit: WorkspaceRunPermit, policy: RuntimeExecutionPolicy): void {

@@ -40,7 +40,7 @@ import { MediaImportSessions, parseMediaImportChunk } from "../workspace/media-i
 import { offerWorkspaceFileLinkNative, WORKSPACE_FILE_LINK_NATIVE_PREFIX, WORKSPACE_FILE_LINK_NATIVE_STATUS, type WorkspaceFileLinkNativePipe } from "../workspace/file-link-native.js";
 import { readWorkspaceFileLinkNativeBody, WORKSPACE_FILE_LINKS_CAPABILITY, workspaceFileLinkReferenceRequest, WorkspaceFileLinkTransport } from "../workspace/file-link-transport.js";
 import { CONVERSATION_DIAGNOSTICS_CAPABILITY, type ConversationDiagnosticScope } from "../workspace/conversation-diagnostics.js";
-import { WORKSPACE_CHAT_WORK_CAPABILITY, workSeq, workUuid } from "../workspace/chat-work.js";
+import { WORKSPACE_CHAT_WORK_CAPABILITY, WORKSPACE_CHAT_WORK_COMMANDS_CAPABILITY, workSeq, workUuid } from "../workspace/chat-work.js";
 
 const CAPABILITY = "workspace.local-dev.v2";
 function tokenMatches(actual: unknown, expected: string): boolean {
@@ -208,7 +208,9 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
         && nativeFileLinks?.isCurrent() === true && fileLinks.attach(params.fileLinkBindingId, client.id);
       client.chatWork = supportsLiveContent && host.supportsChatWork() && Array.isArray(params.clientCapabilities)
         && params.clientCapabilities.includes(WORKSPACE_CHAT_WORK_CAPABILITY);
-      host.setChatWorkCapability(client.id, client.chatWork);
+      const chatWorkCommands = client.chatWork && Array.isArray(params.clientCapabilities)
+        && params.clientCapabilities.includes(WORKSPACE_CHAT_WORK_COMMANDS_CAPABILITY);
+      host.setChatWorkCapability(client.id, client.chatWork, chatWorkCommands);
       const initialized = { name: "hara", version: input.version, protocol: 1, provider: input.mode === "workspace" ? "workspace" : mode.syntheticOnly ? "synthetic" : "openai",
         model: mode.budget?.model ?? (input.mode === "workspace" ? "workspace-selected" : "hara-synthetic-v1"), cwd: host.project,
         instanceId: receipt.instanceId,
@@ -218,6 +220,7 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
       if (supportsLiveContent) initialized.capabilities.push(WORKSPACE_PUBLIC_REASONING_CAPABILITY, WORKSPACE_LIVE_PLAN_CAPABILITY);
       if (client.fileLinks) initialized.capabilities.push(WORKSPACE_FILE_LINKS_CAPABILITY);
       if (client.chatWork) initialized.capabilities.push(WORKSPACE_CHAT_WORK_CAPABILITY);
+      if (chatWorkCommands) initialized.capabilities.push(WORKSPACE_CHAT_WORK_COMMANDS_CAPABILITY);
       return initialized;
     }
     if (!client.initialized) throw new Error("unauthorized");

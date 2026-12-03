@@ -125,7 +125,7 @@ export class WorkspaceConversationStore {
   }
   read(): WorkspaceConversation { return this.state.read(); }
   retainChatWork(runId: string, attemptId: string, historyStart: number,
-    capture: () => Pick<SavedConversationWork, "agentEpoch" | "tools" | "changeSet" | "contentGrantIds"> & { currentGrantIds: string[] }): void {
+    capture: () => Pick<SavedConversationWork, "agentEpoch" | "tools" | "changeSet" | "contentGrantIds" | "commandWork"> & { currentGrantIds: string[] }): void {
     if (this.sessionId !== this.agentId.slice(3)) return;
     // Share the conversation lock with save/clear so a late completion cannot recreate a cleared card.
     this.state.withReadLock(() => {

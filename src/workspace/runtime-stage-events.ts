@@ -265,6 +265,12 @@ export class RuntimeStageRecorder {
     this.noteModelActivity();
     this.append({ kind: "retry", phase: "mark", offsetMs: this.offset(), durationMs: null, call: null, toolName: null, outcome: null, source: "host", errorKind: error, ...rateLimit });
   }
+  beginNativeCommand() {
+    if (this.closed) return;
+    const startSeq = Math.min(MAX_COUNTER, this.nextSeq);
+    const end = this.beginEvent("tool_call", { call: startSeq, toolName: "bash", source: "native_event" });
+    if (this.active.has(startSeq)) return { startSeq, end };
+  }
   beginEvent(kind: SpanKind, input: { call?: number; toolName?: string; source?: RuntimeStageSource; targetLabel?: string; command?: boolean } = {}):
     (outcome?: RuntimeStageOutcome | null, error?: RuntimeStageErrorKind | null) => number | undefined {
     if (this.closed) return () => {};

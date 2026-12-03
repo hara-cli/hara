@@ -28,6 +28,7 @@ function matchesReply(card: SavedConversationWork, history: readonly NeutralMsg[
 function parseCard(value: unknown): value is SavedConversationWork {
   if (!plain(value) || !exact(value, ["attemptId", "runId", "agentEpoch", "reply", "tools",
     ...(Object.hasOwn(value, "contentGrantIds") ? ["contentGrantIds"] : []),
+    ...(Object.hasOwn(value, "commandWork") ? ["commandWork"] : []),
     ...(Object.hasOwn(value, "changeSet") ? ["changeSet"] : [])])
     || !workUuid(value.runId) || !positive(value.agentEpoch) || !plain(value.reply) || !exact(value.reply, ["historyIndex", "digest"])
     || typeof value.reply.historyIndex !== "number" || !Number.isSafeInteger(value.reply.historyIndex)
@@ -42,8 +43,21 @@ function parseCard(value: unknown): value is SavedConversationWork {
       || row.file !== undefined && !isWorkFileLinkProof(row.file)) return false;
     tools.push({ endSeq: row.endSeq, ...(row.file ? { ref: row.file.ref } : {}), ...(row.query !== undefined ? { query: row.query } : {}) });
   }
-  return isConversationWorkV1({ version: 1, attemptId: value.attemptId, tools, ...(value.changeSet !== undefined ? { changeSet: value.changeSet } : {}) });
+  const commands = [];
+  if (Object.hasOwn(value, "commandWork")) {
+    const work = value.commandWork;
+    if (!plain(work) || !exact(work, ["root", "rows"]) || !workDigest(work.root)
+      || !Array.isArray(work.rows) || work.rows.length < 1 || work.rows.length > 3) return false;
+    for (const row of work.rows) {
+      if (!plain(row) || !exact(row, ["card", "directoryKey"]) || !workDigest(row.directoryKey)) return false;
+      commands.push(row.card);
+    }
+  }
+  return isConversationWorkV1({ version: 1, attemptId: value.attemptId, tools, ...(commands.length ? { commands } : {}),
+    ...(value.changeSet !== undefined ? { changeSet: value.changeSet } : {}) });
 }
+
+const hasDetails = (card: SavedConversationWork) => card.tools.length > 0 || !!card.changeSet || !!card.commandWork;
 
 export function chatWorkChangeSetForGrants(card: SavedConversationWork, grants: ReadonlySet<string>) {
   if (card.contentGrantIds?.every(id => grants.has(id))) return card.changeSet;
@@ -85,12 +99,12 @@ export class WorkspaceChatWorkStore {
   }
 
   save(card: SavedConversationWork, history: readonly NeutralMsg[], currentGrantIds: readonly string[]): void {
-    if (!parseCard(card) || !matchesReply(card, history) || !card.tools.length && !card.changeSet) return;
+    if (!parseCard(card) || !matchesReply(card, history) || !hasDetails(card)) return;
     const state = this.state.read();
     const grants = new Set(currentGrantIds);
     const cards = [...state.cards.filter(row => row.attemptId !== card.attemptId && matchesReply(row, history)), card]
       .map(row => withoutRevokedGrants(row, grants))
-      .filter(row => row.tools.length || row.changeSet).slice(-MAX_SAVED_CARDS);
+      .filter(hasDetails).slice(-MAX_SAVED_CARDS);
     let available = MAX_CONVERSATION_WORK_BYTES - 4096;
     let start = cards.length;
     while (start > 0) {
@@ -104,7 +118,7 @@ export class WorkspaceChatWorkStore {
   pruneRevokedGrants(currentGrantIds: readonly string[]): void {
     const current = this.state.read();
     const grants = new Set(currentGrantIds);
-    const cards = current.cards.map(card => withoutRevokedGrants(card, grants)).filter(card => card.tools.length || card.changeSet);
+    const cards = current.cards.map(card => withoutRevokedGrants(card, grants)).filter(hasDetails);
     if (cards.length === current.cards.length && cards.every((card, index) => card === current.cards[index])) return;
     this.state.update(current.revision, value => ({ ...value, cards }));
   }

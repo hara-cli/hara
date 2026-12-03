@@ -9,10 +9,13 @@ import { workspaceFileLinkPathComponents } from "./file-link-source.js";
 import { assertFolderModelText, containsFolderCredentialValue, isFolderCredentialFile } from "./folder-model-safety.js";
 import { exact, plain, UUID } from "./local-state.js";
 import { workspaceProjectIdentityCurrent, type WorkspaceProjectIdentity } from "./run-binding.js";
-import { MAX_RUNTIME_STAGE_EVENTS } from "./runtime-stage-events.js";
+import { MAX_RUNTIME_STAGE_EVENTS, type RuntimeStageRecorder } from "./runtime-stage-events.js";
+import { CodexWorkCommandObserver, presentWorkCommand, WORKSPACE_CHAT_WORK_HIDDEN, workCommandRequest,
+  type SavedWorkCommand, type SavedWorkCommands } from "./chat-work-commands.js";
 
 export const WORKSPACE_CHAT_WORK_CAPABILITY = "workspace.chat-work.v1";
-export const WORKSPACE_CHAT_WORK_HIDDEN = "\u2063HIDDEN\u2063";
+export const WORKSPACE_CHAT_WORK_COMMANDS_CAPABILITY = "workspace.chat-work.commands.v1";
+export { WORKSPACE_CHAT_WORK_HIDDEN };
 export const MAX_WORK_CARD_BYTES = 512 * 1024;
 const MAX_CHANGE_BYTES = 256 * 1024;
 const MAX_WRITE_SNAPSHOT = 128 * 1024;
@@ -36,10 +39,9 @@ export interface WorkFileChange extends WorkRef {
   omitted?: "large" | "binary" | "secret" | "outside";
 }
 export interface WorkChangeSet { files: WorkFileChange[]; moreFiles: number | null; outside?: true; copyable: boolean }
-type WorkCommandEnd = { end: "exit"; exit: number } | { end: "timeout" | "cancelled" | "killed"; exit?: never };
-export type WorkCommandRun = WorkCommandEnd & {
-  startSeq: number; cmd: string; dir?: string; tail?: string[]; omitted?: number; show: true; copyable: boolean;
-};
+export interface WorkCommandRun {
+  startSeq: number; cmd: string; dir: string; end: "exit"; exit: number; show: true; copyable: boolean;
+}
 export interface ConversationWorkV1 {
   version: 1;
   attemptId: string;
@@ -60,6 +62,7 @@ export interface SavedWorkToolDetail extends Omit<WorkToolDetail, "ref"> { file?
 export interface CapturedWork {
   tools: SavedWorkToolDetail[];
   changeSet?: WorkChangeSet;
+  commandWork?: SavedWorkCommands;
 }
 
 export const workSeq = (value: unknown): value is number => workInt(value, 1_000_000) && value > 0;
@@ -112,13 +115,10 @@ export function isWorkChangeSet(value: unknown): value is WorkChangeSet {
   return (!value.copyable || value.files.length > 0 && value.moreFiles === 0 && !value.outside) && bytes(value) <= MAX_CHANGE_BYTES;
 }
 function command(value: unknown): value is WorkCommandRun {
-  if (!plain(value) || !fields(value, ["startSeq", "cmd", "end", "show", "copyable"], ["dir", "exit", "tail", "omitted"])
-    || !workSeq(value.startSeq) || !safeString(value.cmd, 200) || !value.cmd || value.show !== true || typeof value.copyable !== "boolean"
-    || value.copyable && value.cmd === WORKSPACE_CHAT_WORK_HIDDEN || value.dir !== undefined && value.dir !== "." && !workRelativePath(value.dir)
-    || (value.end === "exit" ? !workInt(value.exit, 0xFFFF_FFFF) : Object.hasOwn(value, "exit") || !["timeout", "cancelled", "killed"].includes(value.end as string))) return false;
-  if (value.tail !== undefined ? !Array.isArray(value.tail) || value.tail.length > 200 || !workInt(value.omitted)
-    || !value.tail.every(row => safeString(row, 2048) && Buffer.byteLength(row) <= 2048) : Object.hasOwn(value, "omitted")) return false;
-  return bytes(value) <= 64 * 1024;
+  return plain(value) && exact(value, ["startSeq", "cmd", "dir", "end", "exit", "show", "copyable"])
+    && workSeq(value.startSeq) && safeString(value.cmd, 200) && !!value.cmd && value.show === true && typeof value.copyable === "boolean"
+    && (!value.copyable || value.cmd !== WORKSPACE_CHAT_WORK_HIDDEN && !value.cmd.includes("…"))
+    && (value.dir === "." || workRelativePath(value.dir)) && value.end === "exit" && workInt(value.exit, 0x7fff_ffff);
 }
 export function isConversationWorkV1(value: unknown): value is ConversationWorkV1 {
   if (!plain(value) || !fields(value, ["version", "attemptId", "tools"], ["changeSet", "commands"]) || value.version !== 1
@@ -131,7 +131,7 @@ export function isConversationWorkV1(value: unknown): value is ConversationWorkV
       || tool.query !== undefined && (!safeString(tool.query, 80) || !tool.query)) return false;
     previous = tool.endSeq;
   }
-  if (value.commands !== undefined && (!Array.isArray(value.commands) || value.commands.length > 3
+  if (Object.hasOwn(value, "commands") && (!Array.isArray(value.commands) || !value.commands.length || value.commands.length > 3
     || !value.commands.every(command) || value.commands.some((row, i, all) => i > 0 && all[i - 1]!.startSeq >= row.startSeq))) return false;
   return bytes(value) <= MAX_WORK_CARD_BYTES;
 }
@@ -224,8 +224,26 @@ export class WorkspaceChatWorkCollector {
   private retainedBytes = 0;
   private incompleteWrites = false;
   private closed = false;
+  private commandWork?: SavedWorkCommands;
+  private readonly requestedCommand?: string;
+  private readonly commandsEnabled: boolean;
 
-  constructor(private readonly project: WorkspaceProjectIdentity, private readonly apiKey?: string) {}
+  constructor(private readonly project: WorkspaceProjectIdentity, private readonly apiKey?: string,
+    commandIntent?: { readonly message?: string }) {
+    this.commandsEnabled = commandIntent !== undefined;
+    this.requestedCommand = workCommandRequest(commandIntent?.message);
+  }
+
+  codexCommands(stages: RuntimeStageRecorder, secrets: readonly string[]): CodexWorkCommandObserver {
+    return new CodexWorkCommandObserver(stages, this.commandsEnabled ? (cwd, command, source) =>
+      this.closed ? undefined : presentWorkCommand(this.project, cwd, command, source, this.requestedCommand, [this.apiKey, ...secrets]) : undefined);
+  }
+
+  retainCommands(rows: SavedWorkCommand[]): void {
+    if (!this.closed && this.commandsEnabled && rows.length && workspaceProjectIdentityCurrent(this.project)) {
+      this.commandWork = { root: workProjectKey(this.project), rows };
+    }
+  }
 
   span(tool: string) {
     const capture: Capture = { owner: this, tool };
@@ -274,15 +292,17 @@ export class WorkspaceChatWorkCollector {
   finish(): CapturedWork {
     this.closed = true;
     try {
-      const tools = this.details.splice(0);
-      if (this.incompleteWrites || !this.writes.size || !workspaceProjectIdentityCurrent(this.project)) return { tools };
+      const work: CapturedWork = { tools: this.details.splice(0) };
+      if (!workspaceProjectIdentityCurrent(this.project)) return work;
+      if (this.commandWork) work.commandWork = this.commandWork;
+      if (this.incompleteWrites || !this.writes.size) return work;
       const writes = [...this.writes.values()];
       try {
         if (!writes.every(write => sameSnapshot(write.after, readVerifiedRegularFileSnapshotSync(write.path, MAX_WRITE_SNAPSHOT,
-          { expectedCanonicalPath: write.path, protectSensitive: false }))) || !workspaceProjectIdentityCurrent(this.project)) return { tools };
-      } catch { return { tools }; }
+          { expectedCanonicalPath: write.path, protectSensitive: false }))) || !workspaceProjectIdentityCurrent(this.project)) return work;
+      } catch { return work; }
       const changes = writes.flatMap(write => diffFile(write, this.apiKey) ?? []);
-      if (!changes.length) return { tools };
+      if (!changes.length) return work;
       const files: WorkFileChange[] = [];
       const changeSet: WorkChangeSet = { files, moreFiles: Math.max(0, changes.length - MAX_FILES), copyable: false };
       let exact = changeSet.moreFiles === 0;
@@ -296,7 +316,8 @@ export class WorkspaceChatWorkCollector {
         exact &&= exactText;
       }
       changeSet.copyable = exact;
-      return { tools, ...(isWorkChangeSet(changeSet) ? { changeSet } : {}) };
+      if (isWorkChangeSet(changeSet)) work.changeSet = changeSet;
+      return work;
     } finally { this.discard(); }
   }
 
@@ -305,6 +326,7 @@ export class WorkspaceChatWorkCollector {
     this.writes.clear();
     this.details.length = 0;
     this.retainedBytes = 0;
+    this.commandWork = undefined;
   }
 }
 
