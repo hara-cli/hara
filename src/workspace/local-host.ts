@@ -126,6 +126,7 @@ import { executeLegacyPrint } from "./legacy-print.js";
 import { RuntimeStageRecorder, WorkspaceRuntimeStageStore, projectRuntimeStageReports, type WorkspaceLiveTrace,
   MAX_RUNTIME_STAGE_REPORTS, type RuntimeStageReport } from "./runtime-stage-events.js";
 import { LiveReasoningSummary } from "./live-reasoning-summary.js";
+import type { WorkspaceLivePlan } from "./live-plan.js";
 import { waitForWorkspaceRateLimit, workspaceRateLimitResetTime, workspaceRateLimitRetryFresh, WorkspaceRateLimitWaitStore,
   WORKSPACE_RATE_LIMIT_WAIT_MS } from "./rate-limit-wait.js";
 import { WorkspacePausedCloseoutStore } from "./paused-closeout.js";
@@ -217,6 +218,7 @@ interface LocalJob {
   liveTraceTimer?: ReturnType<typeof setInterval>;
   liveTraceKey?: string;
   reasoningSummary?: LiveReasoningSummary;
+  livePlan?: WorkspaceLivePlan;
   stopRequested?: true;
   rateLimitWait?: { store: WorkspaceRateLimitWaitStore; cancel: AbortController };
   questionFollowUp?: { questionId: string; afterMessageId: string; assertTransport: () => void };
@@ -246,6 +248,7 @@ export class LocalWorkspaceHost {
   private readonly folderAccessClients = new Set<string>();
   private readonly liveTraceClients = new Set<string>();
   private readonly reasoningSummaryClients = new Map<string, symbol>();
+  private readonly livePlanClients = new Map<string, symbol>();
   private readonly pausedCloseoutClients = new Set<string>();
   private readonly previewClients = new Set<string>();
   private readonly ownerReviewClients = new Set<string>();
@@ -893,7 +896,7 @@ export class LocalWorkspaceHost {
     else this.catalog.select(workspaceId, expectedRevision);
     const previous = this.clients.get(clientId);
     this.invalidateFileLinkView(clientId);
-    this.clearReasoningSummaries(clientId);
+    this.clearLiveTraceContent(clientId, "reasoningSummary", "livePlan");
     this.clients.set(clientId, { workspaceId, agentId: this.context(workspaceId).resources.agents.list().mainAgentId, epoch: (previous?.epoch ?? 0) + 1 });
     this.dismissApprovals(clientId); // selection never cancels/retargets a background run
   }
@@ -901,7 +904,7 @@ export class LocalWorkspaceHost {
     const selection = this.clients.get(clientId);
     if (!selection || selection.workspaceId !== workspaceId || !this.context(workspaceId).resources.agents.get(agentId)) throw new Error("Agent selection belongs to another Workspace view");
     this.invalidateFileLinkView(clientId);
-    this.clearReasoningSummaries(clientId);
+    this.clearLiveTraceContent(clientId, "reasoningSummary", "livePlan");
     this.clients.set(clientId, { workspaceId, agentId, epoch: selection.epoch + 1 }); this.dismissApprovals(clientId);
   }
   setLiveTraceCapability(clientId: string, enabled: boolean) {
@@ -909,6 +912,7 @@ export class LocalWorkspaceHost {
     else {
       this.liveTraceClients.delete(clientId);
       this.setReasoningSummaryEnabled(clientId, false);
+      this.setLivePlanCapability(clientId, false);
     }
   }
   setReasoningSummaryEnabled(clientId: string, enabled: boolean): boolean {
@@ -916,12 +920,20 @@ export class LocalWorkspaceHost {
     if (active) this.reasoningSummaryClients.set(clientId, this.reasoningSummaryClients.get(clientId) ?? Symbol());
     else {
       this.reasoningSummaryClients.delete(clientId);
-      this.clearReasoningSummaries(clientId);
+      this.clearLiveTraceContent(clientId, "reasoningSummary");
     }
     return active;
   }
-  private clearReasoningSummaries(clientId: string): void {
-    for (const job of this.jobs.values()) if (job.clientId === clientId) job.reasoningSummary = undefined;
+  setLivePlanCapability(clientId: string, enabled: boolean): void {
+    if (enabled && this.liveTraceClients.has(clientId))
+      this.livePlanClients.set(clientId, this.livePlanClients.get(clientId) ?? Symbol());
+    else {
+      this.livePlanClients.delete(clientId);
+      this.clearLiveTraceContent(clientId, "livePlan");
+    }
+  }
+  private clearLiveTraceContent(clientId: string, ...fields: ("reasoningSummary" | "livePlan")[]): void {
+    for (const job of this.jobs.values()) if (job.clientId === clientId) for (const field of fields) job[field] = undefined;
   }
   setPausedCloseoutCapability(clientId: string, enabled: boolean) {
     if (enabled) this.pausedCloseoutClients.add(clientId);
@@ -981,7 +993,7 @@ export class LocalWorkspaceHost {
   selectChannel(clientId: string, workspaceId: string, channelId: string) {
     const previous = this.channelView(clientId, workspaceId); this.localChannels(workspaceId).get(channelId);
     this.invalidateFileLinkView(clientId);
-    this.clearReasoningSummaries(clientId);
+    this.clearLiveTraceContent(clientId, "reasoningSummary", "livePlan");
     this.clients.set(clientId, { workspaceId, agentId: null, channelId, epoch: previous.epoch + 1 }); this.dismissApprovals(clientId);
     return this.channelSnapshot(workspaceId, channelId, clientId);
   }
@@ -1823,9 +1835,10 @@ export class LocalWorkspaceHost {
         : [...this.pending.values()].some(pending => pending.job === job) ? "permission"
           : job.interaction?.question() ? "question" : job.rateLimitWait ? "rate_limit" : null;
       const trace = job.runtimeStages?.live(waitingFor);
-      const reasoningSummary = trace && this.reasoningSummaryClients.has(job.clientId) && !job.signal.aborted && !this.closing && !this.updateLease
-        ? job.reasoningSummary?.snapshot() : undefined;
-      return trace && reasoningSummary ? { ...trace, reasoningSummary } : trace;
+      if (!trace || job.signal.aborted || this.closing || this.updateLease) return trace;
+      const reasoningSummary = this.reasoningSummaryClients.has(job.clientId) ? job.reasoningSummary?.snapshot() : undefined;
+      const plan = trace.phase !== "settled" && this.livePlanClients.has(job.clientId) ? job.livePlan : undefined;
+      return { ...trace, ...(reasoningSummary ? { reasoningSummary } : {}), ...(plan ? { plan } : {}) };
     } catch { return undefined; }
   }
 
@@ -1834,7 +1847,8 @@ export class LocalWorkspaceHost {
     if (!trace) return;
     const summaryKey = trace.reasoningSummary && createHash("sha256").update(trace.reasoningSummary.text)
       .update(trace.reasoningSummary.truncated ? "1" : "0").digest("hex");
-    const key = JSON.stringify([trace.report.state, trace.phase, trace.waitingFor, trace.steps, summaryKey,
+    const planKey = trace.plan && createHash("sha256").update(JSON.stringify(trace.plan)).digest("hex");
+    const key = JSON.stringify([trace.report.state, trace.phase, trace.waitingFor, trace.steps, summaryKey, planKey,
       trace.report.events.at(-1)?.seq, trace.report.droppedEvents, trace.active.map(stage => [stage.seq, stage.lastActivityMs, stage.quiet])]);
     if (key === job.liveTraceKey) return;
     try { if (this.options.onLiveTrace?.(job.clientId, trace)) job.liveTraceKey = key; }
@@ -2710,6 +2724,7 @@ export class LocalWorkspaceHost {
     // The request keeps its original view while credentials are resolved and the run is admitted.
     const originalSelection = this.clients.get(clientId), selectionEpoch = originalSelection?.epoch;
     const reasoningSummaryPreference = this.reasoningSummaryClients.get(clientId);
+    const livePlanSubscription = this.livePlanClients.get(clientId);
     if (followUpQuestionId) {
       assertTransport?.();
       if (!UUID.test(followUpQuestionId) || requestId === followUpQuestionId || !assertTransport || !resume || questionId || decision || connectionReplacement || startFresh
@@ -3105,10 +3120,12 @@ export class LocalWorkspaceHost {
         signal: parent ? AbortSignal.any([controller.signal, parent.signal, ...(parentSignal ? [parentSignal] : [])]) : controller.signal, binding, promise: Promise.resolve(), closed: false };
       if (followUpQuestion) job.questionFollowUp = { questionId: followUpQuestion.id, afterMessageId: requestId, assertTransport: assertTransport! };
       const owned = job, tree = new WorkspaceTreeBudget(context.storage, binding.lineage.rootRunId ?? binding.runId, binding.budget, binding.lineage.depth === 1);
-      if (!parent && !parentSignal && !scheduledConnection && !commandExecution && !this.realKey && origin.source === "ui" && origin.channel === "rpc"
-        && (binding.agent.runtimeId === "codex" || binding.agent.runtimeId === "pi")
-        && reasoningSummaryPreference && this.reasoningSummaryClients.get(clientId) === reasoningSummaryPreference
-        && this.liveTraceViewCurrent(owned)) owned.reasoningSummary = new LiveReasoningSummary();
+      const liveContentView = !parent && !parentSignal && !scheduledConnection && !commandExecution && !this.realKey
+        && origin.source === "ui" && origin.channel === "rpc" && this.liveTraceViewCurrent(owned);
+      if (liveContentView && (binding.agent.runtimeId === "codex" || binding.agent.runtimeId === "pi")
+        && reasoningSummaryPreference && this.reasoningSummaryClients.get(clientId) === reasoningSummaryPreference) owned.reasoningSummary = new LiveReasoningSummary();
+      const livePlanAdmitted = liveContentView && binding.agent.runtimeId === "kimi" && livePlanSubscription
+        && this.livePlanClients.get(clientId) === livePlanSubscription;
       const needsLegacyProject = !binding.project.volumeId || binding.agent.runtimeId === "codex";
       const observedProject = needsLegacyProject ? captureWorkspaceProjectIdentity(binding.project.root) : binding.project;
       const legacyProjectDev = needsLegacyProject && observedProject.volumeId ? context.homes.legacyDeviceForProject(agentId, observedProject) : undefined;
@@ -3232,6 +3249,11 @@ export class LocalWorkspaceHost {
             owned.previewSeq = frame.seq; owned.previewText = frame.text; owned.messageTiming?.mark("T6");
           } } catch { /* An optional disconnected view cannot change the run. */ }
         },
+        ...(livePlanAdmitted ? { onPublicPlan: (plan: WorkspaceLivePlan) => {
+          if (owned.closed || owned.signal.aborted || this.closing || this.updateLease || this.livePlanClients.get(clientId) !== livePlanSubscription
+            || !this.liveTraceViewCurrent(owned)) return;
+          owned.livePlan = plan;
+        } } : {}),
         ...(owned.reasoningSummary ? { onPublicReasoningSummary: (delta: string, knownSecrets: readonly string[]) => {
           if (owned.closed || owned.signal.aborted || this.closing || this.updateLease || !this.reasoningSummaryClients.has(clientId)
             || !this.liveTraceViewCurrent(owned)) return;
@@ -3424,6 +3446,7 @@ export class LocalWorkspaceHost {
         this.publishLiveTrace(job);
       }
       job.reasoningSummary = undefined;
+      job.livePlan = undefined;
       job.folderAccess?.close();
       job.closed = true; for (const pending of [...this.pending.values()]) if (pending.job === job) pending.finish({ approved: false, state: "aborted" });
       if (this.jobs.get(job.id) === job) this.jobs.delete(job.id);

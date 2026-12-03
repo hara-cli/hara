@@ -9,7 +9,7 @@ import { createJsonCliExecutionPolicy } from "../../dist/agent-runtime/json-cli-
 import { SYNTHETIC_CONNECTION } from "../../dist/workspace/synthetic-provider.js";
 import { DEFAULT_TIER } from "./platform-tier.mjs";
 
-export async function jsonCliFixture(t, id, { mode = "list", protectedFactory = true, productionPolicy = false, bind = true, recordReceipt = true, tier = DEFAULT_TIER, helpFailure = false, defaultLayout = false } = {}) {
+export async function jsonCliFixture(t, id, { mode = "list", protectedFactory = true, productionPolicy = false, bind = true, recordReceipt = true, tier = DEFAULT_TIER, helpFailure = false, defaultLayout = false, onLiveTrace } = {}) {
   const root = fs.realpathSync.native(fs.mkdtempSync(join(tmpdir(), `hara-${id}-fixture-`))), account = join(root, "account"); fs.mkdirSync(join(account, ".local/bin"), { recursive: true, mode: 0o700 });
   let host;
   t.after(async () => {
@@ -56,6 +56,7 @@ const token = process.env.HARA_WORKSPACE_MCP_TOKEN;
 const metadata = { runtime, pid: process.pid, home: process.env.HOME, cwd: process.cwd(), model: protocol?.model || (args.includes('--model') ? args[args.indexOf('--model') + 1] : null),
   yolo: protocol ? protocol.mode === 'auto' : args.includes('--yolo'), plan: protocol ? protocol.mode === 'plan' : args.includes('--plan'), tokenPresent: !!token, tokenInArgv: args.some(value => token && value.includes(token)), wrapped: process.env.HARA_SYNTHETIC_POLICY_WRAP === 'yes',
   mcpNames: Object.keys(config.mcpServers), url, proxy: !!process.env.HTTP_PROXY, noProxy: process.env.NO_PROXY || '' };
+if (protocol) metadata.priorPlanInPrompt = protocol.priorPlanInPrompt;
 if (runtime === 'gemini') {
  if (config.hooksConfig?.enabled !== false || config.skills?.enabled !== false || config.tools?.discoveryCommand !== '' || config.tools?.callCommand !== '' || config.tools?.sandbox !== false
    || !config.tools.core.includes('run_shell_command') || config.tools.core.some(name => /background|cron|schedule|agent/i.test(name)) || args[args.indexOf('--extensions') + 1] !== 'none') throw Error('fixture isolation config absent');
@@ -87,6 +88,29 @@ const finalText = text => {
  if (runtime === 'gemini') { emit({ type: 'message', role: 'assistant', content: text, delta: true }); emit({ type: 'result', status: 'success', stats: { input_tokens: 100, output_tokens: 10 } }); }
  else emit({ role: 'assistant', content: [{ type: 'text', text }] });
 };
+if (mode === 'public-plan' && protocol) {
+  const entry = (content, status) => ({content, priority:'medium', status});
+  const frame = (update, sessionId = 'fixture-session') => JSON.stringify({jsonrpc:'2.0', method:'session/update', params:{sessionId, update}}) + '\\n';
+  const plan = entries => ({sessionUpdate:'plan', entries});
+  const gate = async part => {
+    const deadline=Date.now()+8_000;
+    while(!fs.existsSync(path.join(process.cwd(), '.plan-release-'+part))&&Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,20));
+  };
+  console.log(frame({sessionUpdate:'agent_thought_chunk',content:{type:'text',text:'UNPUBLISHED_KIMI_THOUGHT'}}).trim());
+  console.log(frame(plan([entry('UNPUBLISHED_KIMI_SESSION','in_progress')]),'foreign-session').trim());
+  console.log(frame({sessionUpdate:'plan_update',plan:{type:'markdown',content:'UNPUBLISHED_KIMI_FILE'}}).trim());
+  const first = frame(plan([entry('KIMI_PLAN_FIXTURE first '+token,'in_progress'),entry('next','pending')]));
+  // Cut through the actual per-attempt secret so only the fully assembled JSONL update is observed.
+  const seam = first.indexOf(token)+20;
+  process.stdout.write(first.slice(0,seam)); await new Promise(resolve=>setTimeout(resolve,25)); process.stdout.write(first.slice(seam));
+  await gate(1);
+  process.stdout.write(frame(plan([entry('KIMI_PLAN_FIXTURE revised','completed'),entry('next','in_progress')])));
+  process.stdout.write(frame(plan([entry('UNPUBLISHED_KIMI_STATUS','rejected')])));
+  await gate(2);
+  process.stdout.write(frame(plan([])));
+  await gate(3);
+  process.stdout.write(frame(plan([entry('UNPUBLISHED_KIMI_VIEW','in_progress')])));
+}
 let session;
  async function rpc(method, params, id) {
    const response = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream',
@@ -138,14 +162,14 @@ else {
   else if(request.method==='session/new') { const server=request.params.mcpServers[0];config={mcpServers:{hara:{url:server.url}}}; answer({sessionId:'fixture-session',modes:{availableModes:[{id:'auto'},{id:'plan'}],currentModeId:'default'}}); }
   else if(request.method==='session/set_mode') {protocol.mode=request.params.modeId;answer({});}
   else if(request.method==='session/set_config_option') {protocol.model=request.params.value;answer({configOptions:[]});}
-  else if(request.method==='session/prompt') {try {await executeFixture(config,protocol);if(protocol.failure) console.log(JSON.stringify({jsonrpc:'2.0',id:request.id,error:{code:-32000,...protocol.failure}}));else answer({stopReason:'end_turn'});}catch {process.stderr.write('fixture MCP failed\\n');process.exit(1);}}
+  else if(request.method==='session/prompt') {try {protocol.priorPlanInPrompt=JSON.stringify(request.params.prompt).includes('KIMI_PLAN_FIXTURE');await executeFixture(config,protocol);if(protocol.failure) console.log(JSON.stringify({jsonrpc:'2.0',id:request.id,error:{code:-32000,...protocol.failure}}));else answer({stopReason:'end_turn'});}catch {process.stderr.write('fixture MCP failed\\n');process.exit(1);}}
  });
 }
 
 `, { mode: 0o700 });
   const dataRoot = defaultLayout ? join(account, ".hara/workspaces-v1") : join(root, "data");
   fs.mkdirSync(dataRoot, { recursive: true, mode: 0o700 });
-  host = new LocalWorkspaceHost(dataRoot, { mode: "workspace", hostHome: account, discoveryHome: account, legacySourceHome: account, credentialVault: new MemoryCredentialVault(),
+  host = new LocalWorkspaceHost(dataRoot, { mode: "workspace", hostHome: account, discoveryHome: account, legacySourceHome: account, credentialVault: new MemoryCredentialVault(), onLiveTrace,
     runtimeInstallerOptions: { accountHome: () => account, discovery: { home: account, probeHome: join(root, "probe"), path: dirname(process.execPath), systemBins: [], run: async (_command, args) => args[0] === "--version" ? `${id} 1.2.3` : null } },
     ...(productionPolicy ? {} : protectedFactory ? { jsonCliPolicyFactory: async input => {
       policyCalls.push({ kind: "create", runtimeId: input.runtimeId, workRoot: input.permit.binding.project.root });

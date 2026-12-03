@@ -37,7 +37,7 @@ export function jsonCliDriver(id: JsonCliRuntimeId, installer: WorkspaceRuntimeI
     let projectSettings: ReturnType<typeof overlayGeminiProjectSettings> | undefined;
     const native = createRegisteredCliMcpTurn({ signal: options.signal!, assertCurrent,
       parseOutput: output => normalizeJsonCliOutput(id, output).turn,
-      async launch(endpoint, prompt, activity) {
+      async launch(endpoint, prompt, activity, turn) {
         assertCurrent(); const started = Date.now();
         let observer: ReturnType<typeof createRuntimeStageProcessObserver> | undefined;
         let tracker: ReturnType<typeof runtimeFailureTracker> | undefined;
@@ -74,6 +74,7 @@ export function jsonCliDriver(id: JsonCliRuntimeId, installer: WorkspaceRuntimeI
           const wrapped = policy.policy.wrap({ command: resolved.command, args, env }); assertCurrent();
           const result = id === "kimi" ? await runKimiCodeAcp({ launch: wrapped, cwd: permit.binding.project.root, endpoint, prompt, tier: policy.tier,
             model: selection?.modelId ?? null, signal: native.signal, timeoutMs: permit.binding.budget.timeoutMs, onSpawn: observer.onSpawn, assertCurrent,
+            onPublicPlan: turn.onPublicPlan,
             onStdout: chunk => { observer?.onStdout(chunk); nativeEvents.onStdout(chunk); activity(); } }) : await runExternalCommandCapture(wrapped, wrapped.args, {
             cwd: permit.binding.project.root, signal: native.signal, timeoutMs: permit.binding.budget.timeoutMs, governedDeadline: permit.binding.budget.mode === "interactive",
             waitForClose: true, failureKind: "runtime", captureErrorFirstLine: true, proxyUrl: resolved.proxyUrl, maxOutputBytes: 4 * 1024 * 1024, retainStdoutOnFailure: true,

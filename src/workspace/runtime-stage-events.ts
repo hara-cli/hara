@@ -1,5 +1,6 @@
 import { isSafeRuntimeTargetLabel } from "./runtime-tool-label.js";
 import type { WorkspacePublicReasoningSummary } from "./live-reasoning-summary.js";
+import type { WorkspaceLivePlan } from "./live-plan.js";
 import { expandedExtensionsIsolation } from "../agent-runtime/expanded-isolation.js";
 // Observational metadata only. A record is provenance, never execution authority or a receipt
 // proving a tool's external effect. Only trusted Host composition supplies these identities.
@@ -70,6 +71,8 @@ export interface WorkspaceLiveTrace {
   report: RuntimeStageReport;
   /** Live view only. Never part of a stage report or diagnostic. */
   reasoningSummary?: WorkspacePublicReasoningSummary;
+  /** Latest public checklist for the current view. Discarded when the run settles. */
+  plan?: WorkspaceLivePlan;
   delivery: "live" | "buffered";
   elapsedMs: number;
   waitingFor: RuntimeStageWaitingFor;

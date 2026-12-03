@@ -298,6 +298,7 @@ export function createWorkspaceRunPermit(input: {
         args.onText?.(chunk);
       }),
         onAssistantPreview: forward(args.onAssistantPreview),
+        onPublicPlan: args.onPublicPlan && forward(args.onPublicPlan),
         onPublicReasoningSummary: args.onPublicReasoningSummary && forward(args.onPublicReasoningSummary),
         onReasoning: forward(args.onReasoning), onActivity: () => {
           const now = performance.now();

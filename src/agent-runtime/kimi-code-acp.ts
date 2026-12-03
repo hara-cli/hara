@@ -2,6 +2,8 @@ import { JsonlRpcClient, ExternalJsonlRpcRequestError, ExternalJsonlRpcTransport
 import { classifyRuntimeFailure } from "./failure-diagnostics.js";
 import { isForbiddenNativeTool } from "./expanded-protocol.js";
 import { WORKSPACE_MCP_TOKEN_ENV, type WorkspaceMcpEndpoint } from "./registered-cli-mcp.js";
+import { isSecretEnvironmentName } from "../security/subprocess-env.js";
+import { projectKimiLivePlan, type WorkspaceLivePlan } from "../workspace/live-plan.js";
 const object = (value: unknown): Record<string, any> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, any> : null;
 const identifier = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9_.:/-]{1,120}$/.test(value);
 export const KIMI_CODE_ENV = Object.freeze({ KIMI_DISABLE_CRON: "1", KIMI_DISABLE_TELEMETRY: "1", KIMI_CODE_BACKGROUND_KEEP_ALIVE_ON_EXIT: "false" });
@@ -30,6 +32,7 @@ export async function runKimiCodeAcp(input: {
   launch: ExternalCommandOptions & { args: readonly string[] }; cwd: string; endpoint: WorkspaceMcpEndpoint; prompt: string;
   tier: "controlled" | "full-protected"; model: string | null; signal: AbortSignal; timeoutMs: number;
   onSpawn(): void; onStdout(chunk: string): void; assertCurrent(): void;
+  onPublicPlan?: (plan: WorkspaceLivePlan) => void;
 }): Promise<ExternalCommandCaptureResult> {
   let client: JsonlRpcClient | undefined, sessionId: string | null = null, active = false, text = "", failed = false, expired = false, bytes = 0;
   const frames: string[] = [], pending = new Set<string>(), tools = new Map<string, { name: string; arguments: string }>();
@@ -40,6 +43,11 @@ export async function runKimiCodeAcp(input: {
     frames.push(line); input.onStdout(line);
   };
   const refuse = () => { failed = true; client?.close(); };
+  const planSecrets = input.onPublicPlan ? [
+    ...Object.entries({ ...input.launch.env, ...input.endpoint.env }).flatMap(([name, value]) =>
+      value && isSecretEnvironmentName(name) ? [value] : []),
+    ...(input.endpoint.attemptMarker ? [input.endpoint.attemptMarker] : []),
+  ] : [];
   const timer = setTimeout(() => { expired = true; refuse(); }, input.timeoutMs); timer.unref();
   try {
     input.assertCurrent();
@@ -48,6 +56,15 @@ export async function runKimiCodeAcp(input: {
       onNotification(method, params) {
         if (method !== "session/update") return;
         const update = object(params.update); if (!update) { refuse(); return; }
+        if (update.sessionUpdate === "plan") {
+          if (!input.onPublicPlan || !active || params.sessionId !== sessionId || input.signal.aborted || failed) return;
+          try {
+            input.assertCurrent();
+            const plan = projectKimiLivePlan(update.entries, planSecrets);
+            if (plan) input.onPublicPlan(plan);
+          } catch { /* A presentation-only update cannot change the ACP turn. */ }
+          return;
+        }
         if (!["agent_message_chunk", "tool_call", "tool_call_update"].includes(update.sessionUpdate)) return;
         if (!active || params.sessionId !== sessionId || input.signal.aborted) { refuse(); return; }
         try {

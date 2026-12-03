@@ -163,6 +163,7 @@ export function createRegisteredCliMcpTurn(input: {
   let endpoint: WorkspaceMcpEndpoint | undefined, physical: Promise<void> | undefined;
   let tools: readonly ToolSpec[] = [], finished: TurnResult | undefined, wake: (() => void) | undefined;
   let preview: TurnArgs["onAssistantPreview"];
+  let publicPlan: TurnArgs["onPublicPlan"];
   let activity: (() => void) | undefined, closed = false, ended = false;
   let closing: Promise<void> | undefined, deferredCompletion: PendingCall | undefined;
   let continuations = 0, endedSuccessfully = false;
@@ -193,7 +194,7 @@ export function createRegisteredCliMcpTurn(input: {
         await input.prepareContinuation();
         endpoint = undefined; physical = undefined; finished = undefined; ended = false; endedSuccessfully = false; continuations += 1;
       }
-      tools = args.tools; activity = args.onActivity; preview = args.onAssistantPreview; flush(args.history, args);
+      tools = args.tools; activity = args.onActivity; preview = args.onAssistantPreview; publicPlan = args.onPublicPlan; flush(args.history, args);
       if (!physical) {
         endpoint = await (input.createEndpoint ?? createWorkspaceMcpEndpoint)({ signal: AbortSignal.any([input.signal, stopped.signal]), assertCurrent: input.assertCurrent,
           bearerToken: input.bearerToken,
@@ -221,7 +222,8 @@ export function createRegisteredCliMcpTurn(input: {
         }
         physical = (async () => {
           try {
-            const result = await input.launch(endpoint!, prompt, () => activity?.(), { ...args, onAssistantPreview: value => preview?.(value) });
+            const result = await input.launch(endpoint!, prompt, () => activity?.(), { ...args, onAssistantPreview: value => preview?.(value),
+              ...(publicPlan ? { onPublicPlan: value => publicPlan?.(value) } : {}) });
             const nativeControlFailure = result.errorCode === "codex_thread_start_failed" || result.errorCode === "codex_resume_failed_history_preserved"
               ? result.errorCode : undefined;
             if (!result.ok) finished = { text: "", toolUses: [], stop: "error",

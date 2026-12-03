@@ -746,6 +746,7 @@ export interface RunOpts {
    * bodies, prompts, URLs, or authorization material. */
   onProviderRetry?: (event: ProviderRetryEvent) => void;
   onAssistantPreview?: TurnArgs["onAssistantPreview"];
+  onPublicPlan?: TurnArgs["onPublicPlan"];
   onPublicReasoningSummary?: TurnArgs["onPublicReasoningSummary"];
   /** Content-free lifecycle events for deterministic host replay. No prompt, reasoning, tool input/result,
    * path, diff body, endpoint, provider error text, or credential is included. */
@@ -2277,6 +2278,7 @@ async function runAgentInner(
         else emitVisibleText(visible);
       },
       onAssistantPreview: opts.onAssistantPreview,
+      ...(opts.onPublicPlan ? { onPublicPlan: opts.onPublicPlan } : {}),
       ...(opts.onPublicReasoningSummary ? { onPublicReasoningSummary: (delta: string, knownSecrets: readonly string[]) => {
         if (attempt.signal.aborted) return;
         try { opts.onPublicReasoningSummary?.(delta, knownSecrets); } catch { /* Optional display cannot change the turn. */ }

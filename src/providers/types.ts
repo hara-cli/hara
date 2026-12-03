@@ -139,6 +139,8 @@ export interface TurnArgs {
   onText: (delta: string) => void;
   /** Draft-only local prose, separate from governed/canonical completion output. */
   onAssistantPreview?: (value: AssistantPreviewDelta) => void;
+  /** Current, sanitized checklist from the native Kimi ACP session. Live view only. */
+  onPublicPlan?: (plan: import("../workspace/live-plan.js").WorkspaceLivePlan) => void;
   /** Explicit provider-public summary fragments for ephemeral Host display. The receiver must redact before projection. */
   onPublicReasoningSummary?: (delta: string, knownSecrets: readonly string[]) => void;
   /** stream reasoning/thinking deltas (shown dimmed); optional, provider-dependent */
