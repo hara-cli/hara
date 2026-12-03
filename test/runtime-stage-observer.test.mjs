@@ -74,6 +74,32 @@ test("Copilot correlates native start and completion, hiding replay, subagent, M
  assert.equal(toolEvents(f).length, 3, "missing completion never creates an end event");
  assert.doesNotMatch(JSON.stringify(toolEvents(f)), /RAW_|private-id|changed\.md|MCP_SHADOW|\.env/);
 });
+
+test("Cursor shows paired session tool frames and leaves a missing or ambiguous result unconfirmed", () => {
+ const f = fixture("cursor");
+ f.observer.onSpawn();
+ const event = (call_id, subtype, variant, payload, session_id = "session_private") =>
+   ({ type: "tool_call", subtype, call_id, session_id, tool_call: { [variant]: payload } });
+ frame(f, event("early", "started", "readToolCall", { args: { path: "early.md" } }));
+ frame(f, { type: "system", subtype: "init", session_id: "session_private" });
+ frame(f, event("foreign", "started", "readToolCall", { args: { path: "other.md" } }, "other-session"));
+ frame(f, event("mcp", "started", "function", { name: "hara:workspace_read" }));
+ frame(f, event("call-a", "started", "readToolCall", { args: { path: "src/指南.md" } }));
+ frame(f, event("call-b", "started", "writeToolCall", { args: { path: "src/github_pat_0123456789.md", fileText: "PRIVATE_FILE_TEXT" } }));
+ assert.deepEqual(f.recorder.live(null).active.map(row => row.targetLabel), ["指南.md", undefined]);
+ frame(f, event("call-a", "completed", "writeToolCall", { result: { success: {} } }));
+ assert.equal(f.recorder.live(null).active.length, 2);
+ frame(f, event("call-a", "completed", "readToolCall", { result: { success: { content: "PRIVATE_RESULT" } } }));
+ frame(f, event("call-b", "completed", "writeToolCall", { result: { success: {}, error: "ambiguous" } }));
+ frame(f, event("call-c", "started", "editToolCall", { args: { path: "private/.env" } }));
+ frame(f, event("call-c", "completed", "editToolCall", { result: { rejected: { reason: "PRIVATE_ERROR" } } }));
+ frame(f, event("call-d", "started", "shellToolCall", { args: { command: "PRIVATE_COMMAND" } }));
+ f.observer.finish(true);
+ assert.deepEqual(f.recorder.live(null).active, []);
+ assert.equal(f.recorder.live(null).steps, 4);
+ assert.deepEqual(toolEvents(f).filter(row => row.phase === "end").map(row => row.outcome), ["completed", "error"]);
+ assert.doesNotMatch(JSON.stringify(toolEvents(f)), /PRIVATE_|github_pat_|session_private|call-[a-d]|\.env/);
+});
 test("native lifecycle and completed messages never masquerade as a first token, including split JSON",()=>{
  const f=fixture();f.advance(5);f.observer.onSpawn();
  f.observer.onStdout('{"type":"thread.st');f.advance(8);f.observer.onStdout('arted","thread_id":"native-private-id","token":"PRIVATE_SECRET"}\n');
