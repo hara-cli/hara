@@ -1,5 +1,6 @@
 import type { RuntimeStageErrorKind, RuntimeStageRecorder } from "../workspace/runtime-stage-events.js";
 import { RUNTIME_FAILURE_KINDS, runtimeFailureKind } from "./failure-envelope.js";
+import { createNativeToolStages } from "./native-tool-stages.js";
 
 const KINDS: ReadonlySet<string> = new Set(RUNTIME_FAILURE_KINDS);
 export function runtimeStageErrorKind(value: unknown): RuntimeStageErrorKind {
@@ -22,6 +23,7 @@ export function createRuntimeStageProcessObserver(recorder: RuntimeStageRecorder
   runtime: "codex" | "claude" | "opencode" | "gemini" | "kimi" | "copilot" | "cursor" | "grok", signal: AbortSignal) {
   let closed = false, spawned = false, ready = false, sawOutput = false, sawToken = false;
   let line = "", dropping = false;
+  const tools = createNativeToolStages(recorder, runtime);
   const endSpawn = observe(() => recorder?.beginEvent("spawn"));
   const endCold = runtime === "codex" ? observe(() => recorder?.beginEvent("cold_start", { source: "native_event" })) : undefined;
   const mark = (kind: "first_token" | "first_output", source: "host" | "native_event") => {
@@ -33,6 +35,7 @@ export function createRuntimeStageProcessObserver(recorder: RuntimeStageRecorder
     if (closed || signal.aborted || !recorder) return;
     let value: any; try { value = JSON.parse(text); } catch { return; }
     if (!value || typeof value !== "object" || Array.isArray(value)) return;
+    observe(() => tools?.frame(value));
     if (runtime === "codex") {
       if (value.type === "thread.started" && typeof value.thread_id === "string" && !ready) {
         ready = true; observe(() => endCold?.("completed"));
@@ -49,17 +52,23 @@ export function createRuntimeStageProcessObserver(recorder: RuntimeStageRecorder
       mark("first_output", "native_event");
     if (runtime === "cursor" && value.type === "assistant" && Array.isArray(value.message?.content)
       && value.message.content.some((part: any) => part?.type === "text" && typeof part.text === "string" && part.text)) mark("first_output", "native_event");
-    if (runtime === "grok" && value.method === "session/update" && value.params?.update?.sessionUpdate === "agent_message_chunk"
-      && value.params.update.content?.type === "text" && typeof value.params.update.content.text === "string" && value.params.update.content.text) {
-      mark("first_token", "native_event"); mark("first_output", "native_event");
-    }
     if (runtime === "opencode" && value.type === "text" && value.part?.type === "text" && typeof value.part.text === "string" && value.part.text.length)
       mark("first_output", "native_event");
   };
   return {
     onSpawn() { if (closed || signal.aborted || spawned) return; spawned = true; observe(() => endSpawn?.("completed")); },
+    onVerifiedGrokUpdate(update: unknown) {
+      if (closed || signal.aborted || runtime !== "grok" || !recorder || !update || typeof update !== "object" || Array.isArray(update)) return;
+      const value = update as Record<string, unknown>;
+      observe(() => tools?.frame(value));
+      const content = value.content;
+      if (value.sessionUpdate === "agent_message_chunk" && content && typeof content === "object"
+        && "type" in content && content.type === "text" && "text" in content && typeof content.text === "string" && content.text) {
+        mark("first_token", "native_event"); mark("first_output", "native_event");
+      }
+    },
     onStdout(chunk: string) {
-      if (closed || signal.aborted || runtime === "claude" || !recorder) return;
+      if (closed || signal.aborted || runtime === "claude" || runtime === "grok" || !recorder) return;
       for (const part of chunk.split(/(?<=\n)/u)) {
         const ends = part.endsWith("\n");
         if (!dropping && line.length + part.length <= 65_536) line += part;
@@ -71,6 +80,7 @@ export function createRuntimeStageProcessObserver(recorder: RuntimeStageRecorder
       if (closed) return;
       if (!signal.aborted && !dropping && line) frame(line);
       if (runtime === "claude" && ok && hasBufferedOutput) mark("first_output", "host");
+      observe(() => tools?.close());
       const outcome = signal.aborted ? "cancelled" : "error";
       if (!ok || signal.aborted) {
         const kind = outcome === "error" ? runtimeStageErrorKind(errorCode) : undefined;

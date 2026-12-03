@@ -38,9 +38,10 @@ async function grokTurn(input: {
         try {
           input.assertCurrent(); input.protection.assertCurrent();
           const event = grokUpdate(params, sessionId);
-          if (event.text) { text += event.text; if (text.length > 200_000) { refusal(); return; } input.activity(); }
-          if (event.tool) { if (++tools > 1024) { refusal(); return; } input.protection.observeNativeTool(event.tool); input.activity(); }
-          input.observer.onStdout(JSON.stringify({ method, params }) + "\n");
+          if (event.text) { text += event.text; if (text.length > 200_000) { refusal(); return; } }
+          if (event.tool) { if (++tools > 1024) { refusal(); return; } input.protection.observeNativeTool(event.tool); }
+          input.observer.onVerifiedGrokUpdate(params.update);
+          if (event.text || event.tool) input.activity();
         } catch { refusal(); }
       },
       onServerRequest(request, reply, reject) {
