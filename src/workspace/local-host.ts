@@ -65,7 +65,7 @@ import { openLocalWorkspaceDevRoot } from "./local-dev-root.js";
 import { localWorkspaceFileTools, withWorkspaceToolReceipts } from "./local-tools.js";
 import { WorkspaceFolderGrants } from "./folder-grants.js";
 import { workspaceFileLinkMessageRef, workspaceSavedFileLinkCandidates, type WorkspaceFileLinkMessageRef } from "./file-link-source.js";
-import { WorkspaceFileLinkTickets, type WorkspaceFileLinkView, type WorkspaceOpenedFileLink } from "./file-link-tickets.js";
+import { isWorkspaceOpenedFileLink, WorkspaceFileLinkTickets, type WorkspaceFileLinkBasis, type WorkspaceFileLinkView } from "./file-link-tickets.js";
 import { WorkspaceFolderAccess, type FolderAccessDecision } from "./folder-access.js";
 import { createWorkspaceSyntheticProvider, SYNTHETIC_CONNECTION } from "./synthetic-provider.js";
 import { canonical, exact, messageBody, plain, positive, text, UUID } from "./local-state.js";
@@ -790,6 +790,45 @@ export class LocalWorkspaceHost {
     }
   }
 
+  private selectedFileLinkView(clientId: string, expected: Omit<WorkspaceFileLinkView, "clientId" | "viewEpoch">, epoch?: number): WorkspaceFileLinkView {
+    const selected = this.clients.get(clientId);
+    if (!selected || selected.workspaceId !== expected.workspaceId || selected.agentId !== expected.agentId || selected.channelId
+      || (epoch !== undefined && epoch !== selected.epoch)) throw new Error("Workspace file link unavailable");
+    return { clientId, workspaceId: selected.workspaceId, agentId: selected.agentId, viewEpoch: selected.epoch,
+      generation: expected.generation, sessionId: expected.sessionId };
+  }
+
+  fileLinkReferences(clientId: string, expected: Omit<WorkspaceFileLinkView, "clientId" | "viewEpoch">, source: WorkspaceFileLinkMessageRef) {
+    const view = this.selectedFileLinkView(clientId, expected);
+    const { conversation } = this.fileLinkConversation(view);
+    return this.fileLinkTickets.referencesFor(view, source, workspaceSavedFileLinkCandidates(conversation.history, source));
+  }
+
+  private nativeFileLinkView(clientId: string, id: string): WorkspaceFileLinkView {
+    const bound = this.fileLinkTickets.scopeFor(clientId, id);
+    return this.selectedFileLinkView(clientId, bound, bound.viewEpoch);
+  }
+
+  prepareNativeFileLink(clientId: string, referenceId: string) {
+    const view = this.nativeFileLinkView(clientId, referenceId);
+    const target = this.fileLinkTickets.prepare(referenceId, view, ref => this.prepareFileLink(view, ref.source, ref.start));
+    const { root, rootLabel, components, line, volumeId, rootDevice, rootInode } = target;
+    return { root, rootLabel, components, line, volumeId, rootDevice, rootInode };
+  }
+
+  registerNativeFileLink(clientId: string, referenceId: string, observed: unknown) {
+    const view = this.nativeFileLinkView(clientId, referenceId);
+    const { source, start, basis, until } = this.fileLinkTickets.takePrepared(referenceId, view);
+    return this.registerFileLink(view, source, start, basis, observed, until);
+  }
+
+  issueNativeFileLink(clientId: string, linkId: string) { return this.issueFileLink(this.nativeFileLinkView(clientId, linkId), linkId); }
+  openNativeFileLink(clientId: string, ticketId: string) { return this.openFileLink(this.nativeFileLinkView(clientId, ticketId), ticketId); }
+  confirmNativeFileLink(clientId: string, ticketId: string, observed: unknown) {
+    this.confirmFileLink(this.nativeFileLinkView(clientId, ticketId), ticketId, observed);
+  }
+  discardNativeFileLink(clientId: string, id: string) { this.fileLinkTickets.discard(clientId, id); }
+
   /** Host-only adapter inputs. The transport binds view to the originating authenticated connection. */
   fileLinkMessageRef(view: WorkspaceFileLinkView, historyIndex: number) {
     return workspaceFileLinkMessageRef(this.fileLinkConversation(view).conversation.history, historyIndex);
@@ -810,10 +849,10 @@ export class LocalWorkspaceHost {
   }
 
   registerFileLink(view: WorkspaceFileLinkView, source: WorkspaceFileLinkMessageRef, start: number,
-    basis: { agentEpoch: number; grantId: string; grantRevision: number }, observed: WorkspaceOpenedFileLink) {
+    basis: WorkspaceFileLinkBasis, observed: unknown, expires?: number) {
     const savedSource = Object.freeze({ ...source });
     const { candidate, agentEpoch, grant } = this.fileLinkTarget(view, savedSource, start);
-    if (basis.agentEpoch !== agentEpoch || basis.grantId !== grant.grantId || basis.grantRevision !== grant.grantRevision || !plain(observed)
+    if (basis.agentEpoch !== agentEpoch || basis.grantId !== grant.grantId || basis.grantRevision !== grant.grantRevision || !isWorkspaceOpenedFileLink(observed)
       || observed.actualPath !== candidate.path || observed.rootDevice !== grant.rootDevice || observed.rootInode !== grant.rootInode
       || observed.volumeId !== grant.volumeId) throw new Error("Workspace file link unavailable");
     return this.fileLinkTickets.register({ ...view, messageDigest: savedSource.digest, grantId: grant.grantId, grantRevision: grant.grantRevision },
@@ -821,7 +860,7 @@ export class LocalWorkspaceHost {
         const current = this.fileLinkTarget(scope, savedSource, start, actualPath);
         if (current.agentEpoch !== agentEpoch || canonical(current.grant) !== canonical(grant)) throw new Error("Workspace file link unavailable");
         return true;
-      });
+      }, expires);
   }
 
   issueFileLink(view: WorkspaceFileLinkView, linkId: string) { return this.fileLinkTickets.issue(linkId, view); }
@@ -1657,7 +1696,7 @@ export class LocalWorkspaceHost {
     this.changed(workspaceId, agentId);
     return agent;
   }
-  snapshot(workspaceId: string, agentId?: string, clientId?: string) {
+  snapshot(workspaceId: string, agentId?: string, clientId?: string, includeFileLinkSources = false) {
     const row = this.catalog.resolve(workspaceId), context = this.context(workspaceId), catalog = context.resources.agents.list();
     const selected = agentId ?? catalog.mainAgentId;
     if (!selected || !catalog.agents.some(agent => agent.agentId === selected)) throw new Error("Workspace Agent unavailable; no legacy roster was selected");
@@ -1669,6 +1708,9 @@ export class LocalWorkspaceHost {
     const live = [...this.jobs.values()].find(job => !job.closed && job.workspaceId === workspaceId && job.agentId === selected && !job.channelId);
     const trace = live && clientId === live.clientId ? this.liveTrace(live) : undefined;
     const connections = this.connectionSnapshot(context), selectedAgent = catalog.agents.find(agent => agent.agentId === selected)!;
+    const fileLinkSelection = includeFileLinkSources && clientId ? this.clients.get(clientId) : undefined;
+    const fileLinkSources = !!context.folderGrants && fileLinkSelection?.workspaceId === workspaceId && fileLinkSelection.agentId === selected
+      && !fileLinkSelection.channelId && selectedAgent.kind === "colleague" && selectedAgent.state === "active" && selectedAgent.runtime.id === "pi";
     const selectedNative = selectedAgent.runtime.id === "codex" ? codexThreadState(context.storage, selected, value.sessionId).read() : null;
     const resumeAdmission = this.resumeAdmission(context, value);
     const runtimeStages = this.runtimeStageReports(context, selected, value.sessionId);
@@ -1721,7 +1763,8 @@ export class LocalWorkspaceHost {
           ? { nativeSession: codexThreadView(selectedNative!) }
           : resettableNativeRuntime(selectedAgent.runtime.id) ? { nativeSession: new WorkspaceNativeSessions(context.storage, selected, value.sessionId).view(selectedAgent.runtime.id, value.history.length) } : {}),
         resumeAdmission,
-        history: value.history.map(message => message.role === "assistant" ? { role: message.role, text: message.text, tools: message.toolUses.map(tool => tool.name) }
+        history: value.history.map((message, index) => message.role === "assistant" ? { role: message.role, text: message.text, tools: message.toolUses.map(tool => tool.name),
+          ...(fileLinkSources ? { fileLinkSource: workspaceFileLinkMessageRef(value.history, index) } : {}) }
           : message.role === "tool" ? { role: message.role, results: message.results.map(result => ({ id: result.id, name: result.name, content: result.content, isError: result.isError ?? false })) }
           : { role: message.role, content: message.content }) },
       approvals,

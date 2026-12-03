@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isAbsolute, join, parse, resolve } from "node:path";
 import { exact, plain, UUID } from "./local-state.js";
+import type { WorkspaceFileLinkMessageRef } from "./file-link-source.js";
 
 const LINK_MS = 5 * 60_000;
 const TICKET_MS = 30_000;
@@ -46,6 +47,15 @@ export interface WorkspaceFileLinkTarget {
   expected: WorkspaceOpenedFileLink;
 }
 
+export interface WorkspaceFileLinkBasis { agentEpoch: number; grantId: string; grantRevision: number }
+type Reference = {
+  scope: Readonly<WorkspaceFileLinkScope>;
+  source: Readonly<WorkspaceFileLinkMessageRef>;
+  start: number;
+  end: number;
+  until: number;
+  basis?: Readonly<WorkspaceFileLinkBasis>;
+};
 type Check = (phase: "issue" | "open" | "return", scope: Readonly<WorkspaceFileLinkScope>, actualPath: string) => true;
 type Admission = { scope: Readonly<WorkspaceFileLinkScope>; target: WorkspaceFileLinkTarget; check: Check };
 type Link = Admission & { until: number; issuing: boolean };
@@ -54,7 +64,7 @@ const unavailable = (): never => { throw new Error("Workspace file link unavaila
 const identityKeys = ["actualPath", "volumeId", "rootDevice", "rootInode", "leafDevice", "leafInode",
   "directoryChainSha256", "size", "modifiedNs", "changedNs"] as const;
 
-function identity(value: unknown): value is WorkspaceOpenedFileLink {
+export function isWorkspaceOpenedFileLink(value: unknown): value is WorkspaceOpenedFileLink {
   if (!plain(value) || !exact(value, identityKeys) || typeof value.actualPath !== "string"
     || value.actualPath.length > 4_096 || !isAbsolute(value.actualPath)
     || typeof value.volumeId !== "string" || !UUID.test(value.volumeId)
@@ -70,7 +80,7 @@ function strictTarget(target: WorkspaceFileLinkTarget): WorkspaceFileLinkTarget 
     || /[\p{Cc}\p{Cf}]/u.test(target.root) || !target.components.length || target.components.length > 32
     || target.components.join("/").length > 512 || !Number.isSafeInteger(target.line) || target.line < 1 || target.line > 1_000_000
     || target.components.some(part => !part || part === "." || part === ".." || /[\\/:%\p{Cc}\p{Cf}]/u.test(part))
-    || !identity(target.expected) || target.expected.actualPath !== join(target.root, ...target.components)
+    || !isWorkspaceOpenedFileLink(target.expected) || target.expected.actualPath !== join(target.root, ...target.components)
     || target.expected.rootDevice !== target.expected.leafDevice) return unavailable();
   return Object.freeze({ root: target.root, components: Object.freeze([...target.components]), line: target.line,
     expected: Object.freeze({ ...target.expected }) });
@@ -84,17 +94,69 @@ function sameView(scope: WorkspaceFileLinkView, current: WorkspaceFileLinkView):
 
 /** One forward-only exchange. Changes to a scope invalidate links and in-flight tickets together. */
 export class WorkspaceFileLinkTickets {
+  private readonly references = new Map<string, Reference>();
   private readonly links = new Map<string, Link>();
   private readonly tickets = new Map<string, Ticket>();
   constructor(private readonly now: () => number = () => performance.now()) {}
 
-  register(scope: WorkspaceFileLinkScope, target: WorkspaceFileLinkTarget, check: Check): string {
+  referencesFor(scope: WorkspaceFileLinkView, source: WorkspaceFileLinkMessageRef, spans: readonly { start: number; end: number }[]) {
     const now = this.now();
     this.expire(now);
-    const entries = [...this.links.values(), ...this.tickets.values()];
-    if (entries.length >= MAX_ENTRIES || entries.filter(entry => entry.scope.clientId === scope.clientId).length >= MAX_PER_CLIENT) return unavailable();
+    const reusable = [...this.references].filter(([, row]) => sameView(row.scope, scope)
+      && row.source.historyIndex === source.historyIndex && row.source.digest === source.digest && !row.basis);
+    let available = this.available(scope.clientId);
+    const rows: { referenceId: string; start: number; end: number }[] = [];
+    for (const { start, end } of spans) {
+      const previous = reusable.find(([, row]) => row.start === start && row.end === end);
+      if (previous) rows.push({ referenceId: previous[0], start, end });
+      else if (available > 0) {
+        const referenceId = randomUUID();
+        this.references.set(referenceId, { scope: Object.freeze({ ...scope, messageDigest: source.digest }),
+          source: Object.freeze({ ...source }), start, end, until: now + LINK_MS });
+        rows.push({ referenceId, start, end });
+        available--;
+      }
+    }
+    return rows;
+  }
+
+  prepare<T extends WorkspaceFileLinkBasis>(id: string, current: WorkspaceFileLinkView, inspect: (row: Readonly<Reference>) => T): T {
+    const ref = this.references.get(id);
+    if (!ref || ref.basis || this.now() >= ref.until || !sameView(ref.scope, current)) return unavailable();
+    try {
+      const target = inspect(ref);
+      if (this.references.get(id) !== ref || this.now() >= ref.until) return unavailable();
+      ref.basis = Object.freeze({ agentEpoch: target.agentEpoch, grantId: target.grantId, grantRevision: target.grantRevision });
+      return target;
+    } finally { if (!ref.basis) this.references.delete(id); }
+  }
+
+  takePrepared(id: string, current: WorkspaceFileLinkView) {
+    const ref = this.references.get(id);
+    if (!ref?.basis || this.now() >= ref.until || !sameView(ref.scope, current)) return unavailable();
+    this.references.delete(id);
+    return { ...ref, basis: ref.basis };
+  }
+
+  scopeFor(clientId: string, id: string): Readonly<WorkspaceFileLinkView> {
+    const entry = this.references.get(id) ?? this.links.get(id) ?? this.tickets.get(id);
+    if (!entry || entry.scope.clientId !== clientId || this.now() >= entry.until) return unavailable();
+    return entry.scope;
+  }
+
+  discard(clientId: string, id: string): void {
+    this.scopeFor(clientId, id);
+    this.references.delete(id);
+    this.links.delete(id);
+    this.tickets.delete(id);
+  }
+
+  register(scope: WorkspaceFileLinkScope, target: WorkspaceFileLinkTarget, check: Check, expires?: number): string {
+    const now = this.now(), until = Math.min(now + LINK_MS, expires ?? Infinity);
+    this.expire(now);
+    if (until <= now || this.available(scope.clientId) <= 0) return unavailable();
     const linkId = randomUUID();
-    this.links.set(linkId, { scope: Object.freeze({ ...scope }), target: strictTarget(target), check, until: now + LINK_MS, issuing: false });
+    this.links.set(linkId, { scope: Object.freeze({ ...scope }), target: strictTarget(target), check, until, issuing: false });
     return linkId;
   }
 
@@ -132,15 +194,16 @@ export class WorkspaceFileLinkTickets {
     if (!ticket || ticket.stage !== "opened" || this.now() >= ticket.until || !sameView(ticket.scope, current)) return unavailable();
     ticket.stage = "returning";
     try {
-      if (!identity(opened) || !identityKeys.every(key => opened[key] === ticket.target.expected[key])) return unavailable();
+      if (!isWorkspaceOpenedFileLink(opened) || !identityKeys.every(key => opened[key] === ticket.target.expected[key])) return unavailable();
       this.check(ticket, "return", opened.actualPath);
       if (this.tickets.get(ticketId) !== ticket || this.now() >= ticket.until) return unavailable();
     } finally { this.tickets.delete(ticketId); }
   }
 
   invalidate(affected?: (scope: Readonly<WorkspaceFileLinkScope>) => boolean): void {
-    for (const [id, entry] of this.links) if (!affected || affected(entry.scope)) this.links.delete(id);
-    for (const [id, entry] of this.tickets) if (!affected || affected(entry.scope)) this.tickets.delete(id);
+    for (const entries of [this.references, this.links, this.tickets]) {
+      for (const [id, entry] of entries) if (!affected || affected(entry.scope)) entries.delete(id);
+    }
   }
 
   private check(entry: Admission, phase: Parameters<Check>[0], actualPath = entry.target.expected.actualPath): void {
@@ -151,7 +214,13 @@ export class WorkspaceFileLinkTickets {
   }
 
   private expire(now: number) {
-    for (const [id, entry] of this.links) if (now >= entry.until) this.links.delete(id);
-    for (const [id, entry] of this.tickets) if (now >= entry.until) this.tickets.delete(id);
+    for (const entries of [this.references, this.links, this.tickets]) {
+      for (const [id, entry] of entries) if (now >= entry.until) entries.delete(id);
+    }
+  }
+
+  private available(clientId: string): number {
+    const entries = [...this.references.values(), ...this.links.values(), ...this.tickets.values()];
+    return Math.min(MAX_ENTRIES - entries.length, MAX_PER_CLIENT - entries.filter(entry => entry.scope.clientId === clientId).length);
   }
 }

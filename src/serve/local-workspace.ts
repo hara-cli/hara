@@ -35,7 +35,8 @@ import { isAgentRuntimeId } from "../agent-runtime/bindings.js";
 import type { ExtensionCatalogProvider } from "../workspace/extension-catalog.js";
 import type { WorkspaceAgentPersonaInput } from "../workspace/agents.js";
 import { MediaImportSessions, parseMediaImportChunk } from "../workspace/media-import.js";
-import { offerWorkspaceFileLinkNative, WORKSPACE_FILE_LINK_NATIVE_STATUS, type WorkspaceFileLinkNativePipe } from "../workspace/file-link-native.js";
+import { offerWorkspaceFileLinkNative, WORKSPACE_FILE_LINK_NATIVE_PREFIX, WORKSPACE_FILE_LINK_NATIVE_STATUS, type WorkspaceFileLinkNativePipe } from "../workspace/file-link-native.js";
+import { readWorkspaceFileLinkNativeBody, WORKSPACE_FILE_LINKS_CAPABILITY, workspaceFileLinkReferenceRequest, WorkspaceFileLinkTransport } from "../workspace/file-link-transport.js";
 import { CONVERSATION_DIAGNOSTICS_CAPABILITY, type ConversationDiagnosticScope } from "../workspace/conversation-diagnostics.js";
 
 const CAPABILITY = "workspace.local-dev.v2";
@@ -68,7 +69,7 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
   // in the generic transport discovery receipt or returned ServeHandle. CLI defaults stay closed.
   if (input.agentBoundaries?.ownerCredential === token) throw new AgentBoundaryContractError("AUTHORITY_UNVERIFIED", "authority.bootstrap");
   const boundaryTransports = input.agentBoundaries ? new AgentBoundaryTransports(input.agentBoundaries.ownerCredential) : undefined;
-  type Client = { id: string; initialized: boolean; credentialEpoch: number; conversationDiagnostics?: boolean; boundaryTransport?: AgentBoundaryTransport };
+  type Client = { id: string; initialized: boolean; credentialEpoch: number; conversationDiagnostics?: boolean; fileLinks?: boolean; boundaryTransport?: AgentBoundaryTransport };
   const origins = new Set(["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost", ...(input.allowedOrigins ?? [])]);
   const dispatch: typeof dispatchMethod = (client, method, params, rpcId, receivedAt) => {
     if (!plain(params)) return Promise.reject(new Error("invalid Workspace RPC parameters"));
@@ -99,12 +100,25 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
   } });
   await host.initialize();
   const mediaImports = new MediaImportSessions(input.mediaImportIdleMs);
+  const fileLinks = new WorkspaceFileLinkTransport(host);
   const server = createServer((request, response) => {
     response.setHeader("Cache-Control", "no-store"); response.setHeader("X-Content-Type-Options", "nosniff");
     response.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
-    if (!closing && request.method === "GET" && request.url === WORKSPACE_FILE_LINK_NATIVE_STATUS && nativeFileLinks?.accepts(request)) {
-      response.writeHead(200, { "Content-Type": "application/json" });
-      response.end(JSON.stringify(nativeFileLinks.status));
+    if (request.url?.startsWith(WORKSPACE_FILE_LINK_NATIVE_PREFIX)) {
+      const native = nativeFileLinks;
+      const reject = () => { if (!response.destroyed) { response.writeHead(404); response.end(); } };
+      const reply = (body: unknown) => { response.writeHead(200, { "Content-Type": "application/json" }); response.end(JSON.stringify(body)); };
+      if (closing || !native) return reject();
+      if (request.method === "GET" && request.url === WORKSPACE_FILE_LINK_NATIVE_STATUS && native.accepts(request)) return reply(native.status);
+      if (request.method !== "POST" || !native.accepts(request, true)) return reject();
+      const action = request.url.slice(WORKSPACE_FILE_LINK_NATIVE_PREFIX.length);
+      void (async () => {
+        try {
+          const body = await readWorkspaceFileLinkNativeBody(request);
+          if (closing || response.destroyed || !native.accepts(request, true)) return reject();
+          reply(fileLinks.native(action, body));
+        } catch { reject(); }
+      })();
       return;
     }
     const match = /^\/workspace-media\/([a-f0-9]{64})(\/path)?$/u.exec(request.url ?? "");
@@ -143,7 +157,7 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
   const ownedReceipt = readPrivateStateFileSnapshotSync(receiptFile.path, 4096)!;
   if (input.fileLinksNativePipe !== undefined) {
     nativeFileLinks = offerWorkspaceFileLinkNative(input.fileLinksNativePipe, host.root, receipt.instanceId, port,
-      () => input.mode === "workspace" && !input.agentBoundaries && !host.hasProtectedAgentCommands());
+      () => process.platform === "darwin" && input.mode === "workspace" && !input.agentBoundaries && !host.hasProtectedAgentCommands());
   }
   const dispatchMethod = async (client: Client, method: string, params: unknown, rpcId: string | number, receivedAt: number): Promise<unknown> => {
     if (!plain(params)) throw new Error("invalid Workspace RPC parameters");
@@ -151,6 +165,8 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
       // Every reauthentication first retires the old connection authority, including failures.
       boundaryTransports?.disconnect(client.boundaryTransport); client.boundaryTransport = undefined; client.initialized = false; client.credentialEpoch++;
       client.conversationDiagnostics = false;
+      client.fileLinks = false;
+      fileLinks.disconnect(client.id);
       host.invalidateFileLinkView(client.id);
       host.setFolderAccessCapability(client.id, false);
       host.setLiveTraceCapability(client.id, false);
@@ -171,12 +187,15 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
       const supportsDiagnostics = host.supportsConversationDiagnostics();
       client.conversationDiagnostics = supportsDiagnostics && Array.isArray(params.clientCapabilities)
         && params.clientCapabilities.includes(CONVERSATION_DIAGNOSTICS_CAPABILITY);
+      client.fileLinks = Array.isArray(params.clientCapabilities) && params.clientCapabilities.includes(WORKSPACE_FILE_LINKS_CAPABILITY)
+        && nativeFileLinks?.isCurrent() === true && fileLinks.attach(params.fileLinkBindingId, client.id);
       const initialized = { name: "hara", version: input.version, protocol: 1, provider: input.mode === "workspace" ? "workspace" : mode.syntheticOnly ? "synthetic" : "openai",
         model: mode.budget?.model ?? (input.mode === "workspace" ? "workspace-selected" : "hara-synthetic-v1"), cwd: host.project,
         instanceId: receipt.instanceId,
         ...(input.mode === "workspace" ? { credentialStorage: host.credentialStorageSnapshot() } : {}),
         runtimePlatform: { writeProtection: runtimeWriteProtection(), permissionTiers: availableRuntimePermissionTiers() }, capabilities: [capability, ...(boundaryTransports ? ["workspace.agent-boundaries.authority.v1"] : []), ...(input.agentBoundaries?.commandControl ? ["workspace.agent-command-control.v1", "workspace.agent-command-receipt-lookup.v1"] : [WORKSPACE_QUESTION_DECISIONS_CAPABILITY, WORKSPACE_READ_ONLY_RELEASE_CAPABILITY]), ...(input.agentBoundaries?.lifecycleControl ? ["workspace.agent-lifecycle.v1"] : []), ...(input.agentBoundaries?.routing ? ["workspace.agent-routing.v1"] : []), "workspace.extensions.v1", "workspace.extensions.manager.v1", "workspace.extensions.owner-review.v1", "workspace.user-interaction.v1", "workspace.interaction.v2", WORKSPACE_INTERACTION_LIFECYCLE_CAPABILITY, WORKSPACE_RATE_LIMIT_WAIT_CAPABILITY, WORKSPACE_QUESTION_WITHDRAWAL_CAPABILITY, WORKSPACE_PAUSED_CLOSEOUT_CAPABILITY, "workspace.chat-recovery.v1", "workspace.local-channels.v1", "workspace.local-channels.peer.v1", "workspace.channel-pass.v1", "workspace.channel-queue.v1", "workspace.channel-autonomy.v1", "workspace.colleague-schedules.v1", "workspace.runtime-login-effort.v1", "workspace.runtime-form.v1", "workspace.default-runtime.v1", "workspace.onboarding.v1", "workspace.agents.create-batch.v1", "workspace.media.v1", "workspace.media.states.v1", "workspace.media.import.v1", "workspace.i18n.v1", "workspace.agents.archive.v1", "workspace.agents.appearance.v1", "workspace.runtime-proxy.v1", "workspace.runtime-stage-events.v1", WORKSPACE_LIVE_TRACE_CAPABILITY, "workspace.message-timing.v1", "workspace.assistant-preview.v1","workspace.native-session.v1","workspace.runtime-permissions.v1", WORKSPACE_PROVIDER_OUTCOME_CAPABILITY, ...(input.mode === "workspace" ? ["workspace.connection-models.v1", "workspace.connection-catalog.v1", WORKSPACE_CONNECTION_PROBE_CAPABILITY, WORKSPACE_CONNECTION_RESPONSES_CAPABILITY, ...(!input.agentBoundaries?.commandControl ? [WORKSPACE_CONNECTION_RESUME_CAPABILITY] : []), CREDENTIAL_STORAGE_CAPABILITY, ...(process.platform === "darwin" && !input.agentBoundaries?.commandControl ? [FOLDER_GRANTS_CAPABILITY, FOLDER_ACCESS_CAPABILITY] : [])] : []), ...(input.realKeyFile ? ["workspace.real-key-slice.v1"] : [])], workspace: host.list(), ...mode };
       if (supportsDiagnostics) initialized.capabilities.push(CONVERSATION_DIAGNOSTICS_CAPABILITY);
+      if (client.fileLinks) initialized.capabilities.push(WORKSPACE_FILE_LINKS_CAPABILITY);
       return initialized;
     }
     if (!client.initialized) throw new Error("unauthorized");
@@ -185,6 +204,14 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
       if (method.startsWith("workspace.update.")) throw new AgentBoundaryContractError("RUNTIME_UNSUPPORTED", "control.maintenance");
     }
     const fields = (allowed: readonly string[]) => { if (!exact(params, allowed)) throw new Error("unsupported Workspace RPC fields"); };
+    if (method === "workspace.file-links.references") {
+      const requested = client.fileLinks && nativeFileLinks?.isCurrent() && workspaceFileLinkReferenceRequest(params);
+      if (requested) {
+        try { return { references: host.fileLinkReferences(client.id, requested.scope, requested.source) }; }
+        catch { /* The caller does not receive Host or filesystem details. */ }
+      }
+      return { references: [] };
+    }
     const readDiagnostic = method === "workspace.conversation-diagnostics.read";
     const exportArchive = method === "workspace.runtime.diagnostics.export" && host.supportsConversationDiagnostics();
     if (readDiagnostic || exportArchive) {
@@ -334,7 +361,7 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
       if (!view.current || !view.policy?.rights.privateRead) throw new AgentBoundaryContractError("AUTHORIZATION_DENIED", "control.privateRead");
     }
     if (method === "workspace.select" || method === "workspace.settings.select") { fields(["workspaceId", "expectedRevision"]); if (!positive(params.expectedRevision)) throw new Error("invalid Workspace selection"); host.select(client.id, workspaceId, params.expectedRevision, method === "workspace.settings.select"); return host.snapshot(workspaceId, undefined, client.id); }
-    if (method === "workspace.snapshot") { fields(["workspaceId", "agentId"]); if (params.agentId !== null && !text(params.agentId)) throw new Error("invalid Agent selection"); return host.snapshot(workspaceId, typeof params.agentId === "string" ? params.agentId : undefined, client.id); }
+    if (method === "workspace.snapshot") { fields(["workspaceId", "agentId"]); if (params.agentId !== null && !text(params.agentId)) throw new Error("invalid Agent selection"); return host.snapshot(workspaceId, typeof params.agentId === "string" ? params.agentId : undefined, client.id, client.fileLinks && nativeFileLinks?.isCurrent()); }
     if (method === "workspace.media.import") {
       // Chunked so each frame stays under maxPayload. Any refusal, including a stale generation, drops what was staged.
       fields(["workspaceId", "expectedGeneration", "importId", "mime", "index", "total", "bytes", "chunkBase64"]);
@@ -532,7 +559,7 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
     if (method === "workspace.runtime.cancel") { fields(["workspaceId", "expectedGeneration", "operationId"]);
       if (typeof params.operationId !== "string" || !UUID.test(params.operationId)) throw new Error("invalid runtime operation");
       host.cancelRuntime(workspaceId, params.operationId); return { state: "cancelling" }; }
-    if (method === "workspace.agent.select") { fields(["workspaceId", "expectedGeneration", "agentId"]); if (!text(params.agentId)) throw new Error("invalid Agent selection"); host.selectAgent(client.id, workspaceId, params.agentId); return host.snapshot(workspaceId, params.agentId, client.id); }
+    if (method === "workspace.agent.select") { fields(["workspaceId", "expectedGeneration", "agentId"]); if (!text(params.agentId)) throw new Error("invalid Agent selection"); host.selectAgent(client.id, workspaceId, params.agentId); return host.snapshot(workspaceId, params.agentId, client.id, client.fileLinks && nativeFileLinks?.isCurrent()); }
     if (method === "workspace.defaultRuntime.get") { fields(["workspaceId", "expectedGeneration"]); return host.getDefaultRuntime(workspaceId); }
     if (method === "workspace.defaultRuntime.set") {
       fields(["workspaceId", "expectedGeneration", "expectedRevision", "defaultRuntimeId"]);
@@ -708,7 +735,7 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
   wss.on("connection", ws => {
     const client: Client = { id: randomUUID(), initialized: false, credentialEpoch: 0 }; clients.set(ws, client);
     ws.on("error", () => {});
-    ws.on("close", () => { client.initialized = false; client.credentialEpoch++; mediaImports.discard(client.id); boundaryTransports?.disconnect(client.boundaryTransport); host.disconnect(client.id); clients.delete(ws); });
+    ws.on("close", () => { client.initialized = false; client.credentialEpoch++; fileLinks.disconnect(client.id); mediaImports.discard(client.id); boundaryTransports?.disconnect(client.boundaryTransport); host.disconnect(client.id); clients.delete(ws); });
     ws.on("message", raw => {
       const receivedAt = performance.now();
       void (async () => {

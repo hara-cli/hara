@@ -3,7 +3,9 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, realpathSync, wri
 import type { IncomingMessage } from "node:http";
 
 export const WORKSPACE_FILE_LINK_NATIVE_FD = 3;
-export const WORKSPACE_FILE_LINK_NATIVE_STATUS = "/workspace-file-links/native-v1/status";
+export const WORKSPACE_FILE_LINK_NATIVE_PREFIX = "/workspace-file-links/native-v1/";
+export const WORKSPACE_FILE_LINK_NATIVE_STATUS = `${WORKSPACE_FILE_LINK_NATIVE_PREFIX}status`;
+export const WORKSPACE_FILE_LINK_NATIVE_MAX_BODY = 8 * 1024;
 const PROTOCOL = "workspace.file-links.native.v1";
 const SCHEME = "HaraFileLink ";
 const CREDENTIAL = /^wfl1\.[a-f0-9]{64}$/;
@@ -84,22 +86,29 @@ export function offerWorkspaceFileLinkNative(pipe: WorkspaceFileLinkNativePipe, 
       return;
     } finally { frame.fill(0); }
 
+    const isCurrent = () => {
+      try {
+        const current = rootIdentity(root);
+        return current.rootDevice === identity.rootDevice && current.rootInode === identity.rootInode && permitted();
+      } catch { return false; }
+    };
     return {
       status,
-      accepts(request: IncomingMessage): boolean {
+      isCurrent,
+      accepts(request: IncomingMessage, withBody = false): boolean {
+        const length = singleHeader(request, "content-length");
         if (request.socket.remoteAddress !== "127.0.0.1" || request.headers.origin !== undefined
           || request.headers["transfer-encoding"] !== undefined
-          || (request.headers["content-length"] !== undefined && request.headers["content-length"] !== "0")
+          || (withBody ? singleHeader(request, "content-type") !== "application/json" || length === undefined
+            || !/^[1-9][0-9]{0,3}$/u.test(length) || Number(length) > WORKSPACE_FILE_LINK_NATIVE_MAX_BODY
+            : request.headers["content-length"] !== undefined && length !== "0")
           || singleHeader(request, "host") !== `127.0.0.1:${port}`
           || singleHeader(request, "x-hara-file-link-instance") !== instanceId) return false;
         const authorization = singleHeader(request, "authorization");
         const actual = authorization?.startsWith(SCHEME) ? authorization.slice(SCHEME.length) : undefined;
         if (actual === undefined || actual.length !== expected.length || !CREDENTIAL.test(actual)
           || !timingSafeEqual(Buffer.from(actual, "ascii"), expected)) return false;
-        try {
-          const current = rootIdentity(root);
-          return current.rootDevice === identity.rootDevice && current.rootInode === identity.rootInode;
-        } catch { return false; }
+        return isCurrent();
       },
       close() { expected.fill(0); },
     };

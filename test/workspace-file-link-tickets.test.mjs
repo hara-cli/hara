@@ -117,3 +117,28 @@ test("reference caps, expiration and clearing are enforced without leaving live 
   tickets.invalidate();
   assert.throws(() => tickets.issue(other, { ...scope, clientId: "socket-2" }), unavailable);
 });
+
+test("metadata references share the cap and time budget with the eventual open ticket", () => {
+  let now = 0;
+  const tickets = new WorkspaceFileLinkTickets(() => now);
+  const source = { historyIndex: 1, digest: scope.messageDigest };
+  const spans = Array.from({ length: 97 }, (_, index) => ({ start: index * 3, end: index * 3 + 2 }));
+  const offered = tickets.referencesFor(scope, source, spans);
+  assert.equal(offered.length, 96);
+  assert.throws(() => tickets.register(scope, target, () => true), unavailable);
+  const [{ referenceId }] = offered;
+  const foreign = { ...scope, clientId: "another-socket" };
+  assert.throws(() => tickets.scopeFor(foreign.clientId, referenceId), unavailable);
+  assert.throws(() => tickets.takePrepared(referenceId, scope), unavailable);
+  now = 5 * 60_000 - 5;
+  const basis = { grantId: "fixture-grant", grantRevision: 2, agentEpoch: 1 };
+  tickets.prepare(referenceId, scope, () => basis);
+  assert.throws(() => tickets.prepare(referenceId, scope, () => basis), unavailable);
+  const prepared = tickets.takePrepared(referenceId, scope);
+  const link = tickets.register(scope, target, () => true, prepared.until);
+  const ticket = tickets.issue(link, scope);
+  tickets.open(ticket, scope);
+  now += 5;
+  assert.throws(() => tickets.confirm(ticket, scope, target.expected), unavailable);
+  assert.throws(() => tickets.scopeFor(scope.clientId, offered[1].referenceId), unavailable);
+});
