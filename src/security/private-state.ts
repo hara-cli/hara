@@ -17,7 +17,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import type { Stats } from "node:fs";
+import type { BigIntStats, Stats } from "node:fs";
 import { randomUUID, createHash } from "node:crypto";
 import { currentPrivateWriteObserver } from "./private-write-observer.js";
 import { homedir } from "node:os";
@@ -32,7 +32,7 @@ import {
 } from "../fs-read.js";
 import { optionalPosixOpenFlag } from "../fs-open-flags.js";
 import { tightenPrivateDescriptorMode } from "../fs-permissions.js";
-import { sameOpenedFileIdentity } from "../fs-identity.js";
+import { sameOpenedFileIdentity, type FileIdentity } from "../fs-identity.js";
 import { sleepSync } from "../sync-sleep.js";
 
 const PRIVATE_TREES = new Set(["sessions", "checkpoints", "index", "gateway", "cron", "weixin", "tool-results", "plugin-receipts", "artifacts", "agent-teams", "serve", "decision", "mail"]);
@@ -44,22 +44,30 @@ interface MigrationBudget {
   readonly cap: number;
 }
 
-export interface PrivateStateDirectoryIdentity {
+export interface PrivateStateDirectoryIdentity<T extends FileIdentity["ino"] = number> {
   path: string;
-  dev: number;
-  ino: number;
+  dev: T;
+  ino: T;
 }
 
-export interface PrivateStateFileSnapshot extends RegularFileSnapshot {
+export interface PrivateStateFileSnapshot<T extends FileIdentity["ino"] = number> extends Omit<RegularFileSnapshot, "dev" | "ino"> {
+  dev: T;
+  ino: T;
   size: number;
-  mtimeMs: number;
-  ctimeMs: number;
+  mtimeMs: T;
+  ctimeMs: T;
+  mtimeNs?: bigint;
+  ctimeNs?: bigint;
 }
 
-export interface PrivateStateFileBinding {
-  readonly directory: PrivateStateDirectoryIdentity;
+export interface PrivateStateFileBinding<T extends FileIdentity["ino"] = number> {
+  readonly directory: PrivateStateDirectoryIdentity<T>;
   readonly path: string;
 }
+
+type StateDirectory = PrivateStateDirectoryIdentity<FileIdentity["ino"]>;
+type Stat = Stats | BigIntStats;
+type StateFileIdentity = FileIdentity & Pick<RegularFileSnapshot, "mode" | "nlink">;
 
 export interface PrivateStateWriteOptions {
   /** Host-private synchronous fence. Recovery may restore the original inode after denial, but must
@@ -118,8 +126,8 @@ function checkedPrivateComponent(component: string): string {
   return component;
 }
 
-function verifyPrivateDirectory(identity: PrivateStateDirectoryIdentity): void {
-  const info = lstatSync(identity.path);
+function verifyPrivateDirectory(identity: StateDirectory): void {
+  const info = lstatSync(identity.path, { bigint: typeof identity.ino === "bigint" });
   if (
     !info.isDirectory()
     || info.isSymbolicLink()
@@ -130,11 +138,11 @@ function verifyPrivateDirectory(identity: PrivateStateDirectoryIdentity): void {
 }
 
 /** Revalidate a previously bound private namespace without creating or repairing directories. */
-export function assertPrivateStateDirectory(identity: PrivateStateDirectoryIdentity): void {
+export function assertPrivateStateDirectory(identity: StateDirectory): void {
   verifyPrivateDirectory(identity);
-  const info = lstatSync(identity.path);
+  const info = lstatSync(identity.path, { bigint: typeof identity.ino === "bigint" });
   if (!info.isDirectory() || info.isSymbolicLink() || info.dev !== identity.dev || info.ino !== identity.ino
-    || (process.platform !== "win32" && (info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0))) {
+    || (process.platform !== "win32" && (Number(info.uid) !== process.getuid?.() || (Number(info.mode) & 0o077) !== 0))) {
     throw new Error(`private Hara state directory identity or permissions changed: '${identity.path}'`);
   }
 }
@@ -659,10 +667,19 @@ export function readPrivateStateFileSnapshotSync(
   path: string,
   maxBytes = MAX_EDIT_READ_BYTES,
 ): PrivateStateFileSnapshot | null {
+  return readPrivateStateSnapshot(path, maxBytes, filename => lstatSync(filename), fd => fstatSync(fd));
+}
+
+function readPrivateStateSnapshot<T extends Stat>(
+  path: string,
+  maxBytes: number,
+  statPath: (path: string) => T,
+  statHandle: (fd: number) => T,
+): PrivateStateFileSnapshot<T["ino"]> | null {
   const limit = privateReadLimit(maxBytes);
   let before;
   try {
-    before = lstatSync(path);
+    before = statPath(path);
   } catch (error: any) {
     if (error?.code === "ENOENT") return null;
     throw error;
@@ -673,21 +690,21 @@ export function readPrivateStateFileSnapshotSync(
     constants.O_RDONLY | optionalPosixOpenFlag("O_NONBLOCK") | optionalPosixOpenFlag("O_NOFOLLOW"),
   );
   try {
-    let info = fstatSync(fd);
+    let info = statHandle(fd);
     verifyOpenedRegularFileSync(path, info, {
       action: "read private Hara state",
       rejectHardLinks: true,
       protectSensitive: false,
     });
-    if (process.platform === "win32" || (info.mode & 0o777) !== 0o600) {
+    if (process.platform === "win32" || (Number(info.mode) & 0o777) !== 0o600) {
       tightenPrivateDescriptorMode(fd, 0o600);
       // chmod may update ctime; capture the authoritative baseline afterwards.
-      info = fstatSync(fd);
+      info = statHandle(fd);
     }
     if (info.size > limit) throw new FileReadLimitError(path, limit);
-    const bytes = readFdBytes(fd, Math.min(limit + 1, info.size + 1));
+    const bytes = readFdBytes(fd, Math.min(limit + 1, Number(info.size) + 1));
     if (bytes.length > limit) throw new FileReadLimitError(path, limit);
-    const latest = fstatSync(fd);
+    const latest = statHandle(fd);
     verifyOpenedRegularFileSync(path, latest, {
       action: "read private Hara state",
       rejectHardLinks: true,
@@ -699,32 +716,34 @@ export function readPrivateStateFileSnapshotSync(
       || latest.size !== info.size
       || latest.mtimeMs !== info.mtimeMs
       || latest.ctimeMs !== info.ctimeMs
+      || ("mtimeNs" in latest && "mtimeNs" in info && (latest.mtimeNs !== info.mtimeNs || latest.ctimeNs !== info.ctimeNs))
     ) throw new Error(`private Hara state file changed while reading: '${path}'`);
     return {
       text: decodeUtf8Strict(bytes, path),
       dev: latest.dev,
       ino: latest.ino,
-      mode: latest.mode & 0o777,
-      nlink: latest.nlink,
-      size: latest.size,
+      mode: Number(latest.mode) & 0o777,
+      nlink: Number(latest.nlink),
+      size: Number(latest.size),
       mtimeMs: latest.mtimeMs,
       ctimeMs: latest.ctimeMs,
+      ...("mtimeNs" in latest ? { mtimeNs: latest.mtimeNs, ctimeNs: latest.ctimeNs } : {}),
     };
   } finally {
     closeSync(fd);
   }
 }
 
-function samePrivateFile(path: string, expected: Pick<RegularFileSnapshot, "dev" | "ino" | "mode" | "nlink">): boolean {
-  const info = lstatSync(path);
+function samePrivateFile(path: string, expected: StateFileIdentity): boolean {
+  const info = lstatSync(path, { bigint: typeof expected.ino === "bigint" });
   return (
     info.isFile()
     && !info.isSymbolicLink()
     && privateStateFileIdentityMatches({
       dev: info.dev,
       ino: info.ino,
-      mode: info.mode & 0o777,
-      nlink: info.nlink,
+      mode: Number(info.mode) & 0o777,
+      nlink: Number(info.nlink),
     }, expected)
   );
 }
@@ -736,8 +755,8 @@ function samePrivateFile(path: string, expected: Pick<RegularFileSnapshot, "dev"
  * mandatory there; POSIX additionally requires the exact owner-only mode.
  */
 export function privateStateFileIdentityMatches(
-  actual: Pick<RegularFileSnapshot, "dev" | "ino" | "mode" | "nlink">,
-  expected: Pick<RegularFileSnapshot, "dev" | "ino" | "mode" | "nlink">,
+  actual: StateFileIdentity,
+  expected: StateFileIdentity,
   platform: string = process.platform,
 ): boolean {
   return (
@@ -766,7 +785,7 @@ function privateFileIdentitySummary(path: string): string {
 function restorePrivateClaim(
   claimed: string,
   target: string,
-  expected: Pick<RegularFileSnapshot, "dev" | "ino" | "mode" | "nlink">,
+  expected: StateFileIdentity,
 ): void {
   if (!samePrivateFile(claimed, expected)) {
     throw new Error(`private Hara state claim changed; original entry is preserved at '${claimed}'`);
@@ -903,12 +922,15 @@ export function writePrivateStateBytesOnceSync(
  * are move-claimed before verification so a concurrent alias/replacement is never overwritten silently.
  */
 export function writePrivateStateFileSync(
-  binding: PrivateStateFileBinding,
-  input: string | ((staging: Pick<Stats, "dev" | "ino" | "birthtimeMs">) => string),
+  binding: PrivateStateFileBinding<FileIdentity["ino"]>,
+  input: string | ((staging: Stat, stagingPath: string) => string),
   options: PrivateStateWriteOptions = {},
 ): void {
   privateStateMutations++;
   const { directory, path } = binding;
+  const exact = typeof directory.ino === "bigint";
+  const statPath = (filename: string) => lstatSync(filename, { bigint: exact });
+  const statHandle = (fd: number) => fstatSync(fd, { bigint: exact });
   const observer = currentPrivateWriteObserver();
   const observe = (action: () => unknown): void => {
     if (action() !== undefined) throw new Error("private write observation must be synchronous and return void");
@@ -923,7 +945,7 @@ export function writePrivateStateFileSync(
   if (resolve(path) !== join(directory.path, checkedPrivateComponent(basename(path)))) {
     throw new Error(`private Hara state file is outside '${directory.path}'`);
   }
-  const existing = readPrivateStateFileSnapshotSync(path);
+  const existing = readPrivateStateSnapshot(path, MAX_EDIT_READ_BYTES, statPath, statHandle);
   if (options.expectedMissing === true && existing) {
     throw new PrivateStateConflictError(`private Hara state file appeared before create: '${path}'`);
   }
@@ -941,7 +963,7 @@ export function writePrivateStateFileSync(
 
   const temp = join(directory.path, `.hara-private-${process.pid}-${randomUUID()}.tmp`);
   let fd: number | undefined;
-  let staged: Pick<RegularFileSnapshot, "dev" | "ino" | "mode" | "nlink"> | undefined;
+  let staged: StateFileIdentity | undefined;
   try {
     // `wx` maps to O_WRONLY|O_CREAT|O_EXCL/CREATE_NEW and refuses an already-present symlink or file.
     // Bun's Windows numeric-open compatibility can otherwise turn this valid create into a false ENOENT.
@@ -953,12 +975,12 @@ export function writePrivateStateFileSync(
       text = input;
     } else {
       // The trusted producer can seal this exact inode before any record bytes are published.
-      const opened = fstatSync(fd);
-      if (!opened.isFile() || opened.nlink !== 1) throw new Error("unsafe private Hara state staging inode");
-      staged = { dev: opened.dev, ino: opened.ino, mode: opened.mode & 0o777, nlink: 1 };
+      const opened = statHandle(fd);
+      if (!opened.isFile() || Number(opened.nlink) !== 1) throw new Error("unsafe private Hara state staging inode");
+      staged = { dev: opened.dev, ino: opened.ino, mode: Number(opened.mode) & 0o777, nlink: 1 };
       assertCurrent();
       verifyPrivateDirectory(directory);
-      text = input({ dev: opened.dev, ino: opened.ino, birthtimeMs: opened.birthtimeMs });
+      text = input(opened, temp);
       nextHash = observeText(text);
       assertCurrent();
       verifyPrivateDirectory(directory);
@@ -966,13 +988,13 @@ export function writePrivateStateFileSync(
     writeFileSync(fd, text, "utf8");
     tightenPrivateDescriptorMode(fd, 0o600);
     fsyncSync(fd);
-    const stagedInfo = fstatSync(fd);
-    if (!stagedInfo.isFile() || stagedInfo.nlink !== 1) throw new Error("unsafe private Hara state staging inode");
+    const stagedInfo = statHandle(fd);
+    if (!stagedInfo.isFile() || Number(stagedInfo.nlink) !== 1) throw new Error("unsafe private Hara state staging inode");
     staged = {
       dev: stagedInfo.dev,
       ino: stagedInfo.ino,
-      mode: stagedInfo.mode & 0o777,
-      nlink: stagedInfo.nlink,
+      mode: Number(stagedInfo.mode) & 0o777,
+      nlink: Number(stagedInfo.nlink),
     };
     closeSync(fd);
     fd = undefined;
@@ -1002,7 +1024,7 @@ export function writePrivateStateFileSync(
       }
       let verifiedClaim = false;
       try {
-        const claimedSnapshot = readPrivateStateFileSnapshotSync(claimed);
+        const claimedSnapshot = readPrivateStateSnapshot(claimed, MAX_EDIT_READ_BYTES, statPath, statHandle);
         verifiedClaim = Boolean(
           claimedSnapshot
           && sameOpenedFileIdentity(claimedSnapshot, existing)
@@ -1051,20 +1073,20 @@ export function writePrivateStateFileSync(
     if (!samePrivateFile(temp, linkedStaged) || !samePrivateFile(path, linkedStaged)) {
       throw new Error(
         `private Hara state staging identity changed during commit: '${path}'`
-        + `; expected=${JSON.stringify(linkedStaged)}`
+        + `; expected=${JSON.stringify(linkedStaged, (_, value) => typeof value === "bigint" ? String(value) : value)}`
         + `; staging=${privateFileIdentitySummary(temp)}`
         + `; target=${privateFileIdentitySummary(path)}`,
       );
     }
     unlinkSync(temp);
-    const committed = lstatSync(path);
+    const committed = statPath(path);
     if (
       !staged
       || !committed.isFile()
       || committed.isSymbolicLink()
       || !sameOpenedFileIdentity(committed, staged)
-      || committed.nlink !== 1
-      || (process.platform !== "win32" && (committed.mode & 0o777) !== 0o600)
+      || Number(committed.nlink) !== 1
+      || (process.platform !== "win32" && (Number(committed.mode) & 0o777) !== 0o600)
     ) throw new Error(`private Hara state file changed during commit: '${path}'`);
     verifyPrivateDirectory(directory);
     syncPrivateDirectory(directory.path);
@@ -1155,8 +1177,8 @@ export async function readPrivateStateFileSnapshot(
 /** Remove only the exact single-link inode previously read from the same still-bound private directory. */
 export function removePrivateStateFile(
   path: string,
-  expected: PrivateStateFileSnapshot,
-  directory: PrivateStateDirectoryIdentity,
+  expected: PrivateStateFileSnapshot<FileIdentity["ino"]>,
+  directory: StateDirectory,
 ): void {
   privateStateMutations++;
   if (currentPrivateWriteObserver()) throw new Error("File deletion is not part of a text inheritance transaction");
@@ -1167,23 +1189,24 @@ export function removePrivateStateFile(
 // reachable only after the lock token/inode checks above; exported deletion cannot evade tracing.
 function removeVerifiedPrivateStateFile(
   path: string,
-  expected: PrivateStateFileSnapshot,
-  directory: PrivateStateDirectoryIdentity,
+  expected: PrivateStateFileSnapshot<FileIdentity["ino"]>,
+  directory: StateDirectory,
 ): void {
   verifyPrivateDirectory(directory);
   if (resolve(path) !== join(directory.path, basename(path))) {
     throw new Error(`private Hara state file is outside '${directory.path}'`);
   }
-  const current = lstatSync(path);
+  const current = lstatSync(path, { bigint: typeof expected.ino === "bigint" });
   if (
     !current.isFile()
     || current.isSymbolicLink()
-    || current.nlink !== 1
+    || Number(current.nlink) !== 1
     || !sameOpenedFileIdentity(current, expected)
-    || (process.platform !== "win32" && (current.mode & 0o777) !== expected.mode)
-    || current.size !== expected.size
+    || (process.platform !== "win32" && (Number(current.mode) & 0o777) !== expected.mode)
+    || Number(current.size) !== expected.size
     || current.mtimeMs !== expected.mtimeMs
     || current.ctimeMs !== expected.ctimeMs
+    || ("mtimeNs" in current && (current.mtimeNs !== expected.mtimeNs || current.ctimeNs !== expected.ctimeNs))
   ) throw new Error(`private Hara state file changed before removal: '${path}'`);
   verifyPrivateDirectory(directory);
   unlinkSync(path);

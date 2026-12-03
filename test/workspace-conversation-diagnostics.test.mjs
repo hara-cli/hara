@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -74,6 +75,62 @@ test("archive stores a bounded stage and timing projection for an exact attempt"
   assert.equal(f.store.save(terminal, options), true);
   assert.equal(fs.readFileSync(path, "utf8"), disk);
   assert.throws(() => f.store.save(terminal, { ...options, timing: timing.snapshot(reportIdentity()) }), /timing/);
+});
+
+test("safe POSIX IDs preserve the legacy ownership seal including fractional birth time", posix, t => {
+  const f = fixture(t), run = recorder();
+  const path = f.save(run);
+  const header = JSON.parse(fs.readFileSync(path, "utf8")).owner;
+  const stampEnd = header.lastIndexOf("|");
+  const directory = fs.lstatSync(f.dir), info = fs.lstatSync(path);
+  const key = fs.readFileSync(join(f.home, ".hara", "conversation-diagnostics-v1.key"), "utf8");
+  const legacy = createHmac("sha256", Buffer.from(key, "hex")).update(JSON.stringify([
+    "conversations-v1", directory.dev, directory.ino, info.dev, info.ino, info.birthtimeMs, header.slice(0, stampEnd),
+  ])).digest("hex");
+  assert.equal(header.slice(stampEnd + 1), legacy);
+  assert.equal(f.store.read({ ...run.identity, channelId: null }, { now }).record.stages.state, "running");
+});
+
+test("archive writes, replaces and prunes wide IDs while refusing an adjacent rounded alias", posix, t => {
+  const f = fixture(t), run = recorder(), path = f.file(run.identity.attemptId);
+  const scope = { ...run.identity, channelId: null };
+  const base = 1n << 55n;
+  let substitute = false;
+  function widen(stat, alias = false) {
+    if (stat === undefined) return;
+    const id = base + BigInt(stat.ino) * 16n + (alias ? 1n : 0n);
+    stat.ino = typeof stat.ino === "bigint" ? id : Number(id);
+    return stat;
+  }
+  const lstat = fs.lstatSync, stat = fs.statSync, fstat = fs.fstatSync;
+  t.mock.method(fs, "lstatSync", (file, options) => widen(lstat(file, options), substitute && file === path));
+  t.mock.method(fs, "statSync", (file, options) => widen(stat(file, options), substitute && file === path));
+  t.mock.method(fs, "fstatSync", (fd, options) => widen(fstat(fd, options)));
+  syncBuiltinESMExports();
+  try {
+    // Even when constructed before opening the archive, its bound Home must use the same exact IDs.
+    const archive = new WorkspaceConversationDiagnostics(f.home);
+    assert.equal(archive.save(run.stages.snapshot(), { now }), true);
+    const original = fs.lstatSync(path, { bigint: true }).ino;
+    assert(original > BigInt(Number.MAX_SAFE_INTEGER));
+    assert.equal(Number(original), Number(original + 1n));
+    assert.equal(archive.read(scope, { now }).record.stages.state, "running");
+    run.stages.finish("completed");
+    assert.equal(archive.save(run.stages.snapshot(), { now }), true);
+    assert.notEqual(fs.lstatSync(path, { bigint: true }).ino, original);
+    assert.equal(archive.read(scope, { now }).record.stages.state, "completed");
+    const bytes = fs.readFileSync(path);
+    substitute = true;
+    assert.throws(() => archive.read(scope, { now }), /identity changed/);
+    archive.prune(now + CONVERSATION_DIAGNOSTICS_TTL_MS);
+    assert.deepEqual(fs.readFileSync(path), bytes);
+    substitute = false;
+    archive.prune(now + CONVERSATION_DIAGNOSTICS_TTL_MS);
+    assert.equal(fs.existsSync(path), false);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
 });
 
 test("restart prunes exactly at fourteen days using start time and leaves unrelated files alone", posix, t => {

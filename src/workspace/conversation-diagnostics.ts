@@ -1,12 +1,13 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { closeSync, constants, fstatSync, linkSync, lstatSync, openSync, readdirSync, readSync, unlinkSync, type Stats } from "node:fs";
+import { closeSync, constants, fstatSync, linkSync, lstatSync, openSync, readdirSync, readSync, unlinkSync, type BigIntStats } from "node:fs";
 import { join } from "node:path";
 import { decodeUtf8Strict } from "../fs-read.js";
 import { optionalPosixOpenFlag } from "../fs-open-flags.js";
+import { sameOpenedFileIdentity, serializePersistentFileId } from "../fs-identity.js";
 import {
   assertPrivateStateDirectory, bindPrivateHaraStateFile, ensurePrivateStateSubdirectory,
   removePrivateStateFile, withPrivateStateLockSync, writePrivateStateFileSync,
-  type PrivateStateDirectoryIdentity,
+  type PrivateStateDirectoryIdentity, type PrivateStateFileBinding,
 } from "../security/private-state.js";
 import { exact, plain, UUID } from "./local-state.js";
 import { parseMessageTimingReport, type MessageTimingReport } from "./message-timing.js";
@@ -71,7 +72,7 @@ function projectRecord(input: unknown, channelId: string | null, timing?: unknow
 }
 
 interface Archive {
-  directory: PrivateStateDirectoryIdentity;
+  directory: PrivateStateDirectoryIdentity<bigint>;
   key: string;
   assertCurrent(): void;
 }
@@ -79,33 +80,49 @@ interface Archive {
 interface OwnedLog {
   name: string;
   path: string;
-  info: Stats;
+  info: BigIntStats;
   attemptId: string;
   startedAt: number;
   running: boolean;
   sha: string;
 }
 
-function seal(archive: Archive, identity: Pick<Stats, "dev" | "ino" | "birthtimeMs">, stamp: string) {
+const fileAt = (path: string) => lstatSync(path, { bigint: true, throwIfNoEntry: false });
+function directoryAt(path: string): PrivateStateDirectoryIdentity<bigint> {
+  const { dev, ino } = lstatSync(path, { bigint: true });
+  return { path, dev, ino };
+}
+
+function seal(archive: Archive, path: string, stat: BigIntStats, stamp: string) {
+  // Keep the legacy millisecond representation so existing seals with safe IDs still verify.
+  // Windows may report a different device ID from a handle, so both seals use the bounded name.
+  const { birthtimeMs } = lstatSync(path);
+  if (!sameFileObservation(stat, fileAt(path)) || !Number.isFinite(birthtimeMs) || birthtimeMs <= 0)
+    throw new Error("Conversation diagnostic identity changed before sealing");
+  const ids = [archive.directory.dev, archive.directory.ino, stat.dev, stat.ino].map(serializePersistentFileId);
   return createHmac("sha256", Buffer.from(archive.key, "hex")).update(JSON.stringify([
-    "conversations-v1", archive.directory.dev, archive.directory.ino, identity.dev, identity.ino, identity.birthtimeMs, stamp,
+    "conversations-v1", ...ids, birthtimeMs, stamp,
   ])).digest("hex");
 }
 
-function fileStat(info: Stats) {
-  return info.isFile() && (process.platform === "win32" || info.uid === process.getuid?.() && (info.mode & 0o777) === 0o600)
-    && Number.isSafeInteger(info.ino) && info.ino > 0 && Number.isFinite(info.birthtimeMs) && info.birthtimeMs > 0;
+function fileStat(info: BigIntStats) {
+  return info.isFile() && (process.platform === "win32" || Number(info.uid) === process.getuid?.() && (info.mode & 0o777n) === 0o600n)
+    && info.ino > 0n && info.birthtimeNs > 0n;
 }
 
-function unchanged(a: Stats, b: Stats | undefined) {
-  return b !== undefined && fileStat(b) && a.dev === b.dev && a.ino === b.ino && a.birthtimeMs === b.birthtimeMs
-    && a.nlink === b.nlink && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+function sameFileObservation(a: BigIntStats, b: BigIntStats | undefined, descriptor = false) {
+  return b !== undefined && b.isFile() && (descriptor ? sameOpenedFileIdentity(a, b) : a.dev === b.dev && a.ino === b.ino)
+    && a.birthtimeNs === b.birthtimeNs && a.nlink === b.nlink && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 }
 
-function readBytes(path: string, info: Stats, count: number): string {
+function unchanged(a: BigIntStats, b: BigIntStats | undefined, descriptor = false) {
+  return b !== undefined && fileStat(b) && sameFileObservation(a, b, descriptor);
+}
+
+function readBytes(path: string, info: BigIntStats, count: number): string {
   const fd = openSync(path, constants.O_RDONLY | optionalPosixOpenFlag("O_NOFOLLOW") | optionalPosixOpenFlag("O_NONBLOCK"));
   try {
-    if (!unchanged(info, fstatSync(fd))) throw new Error("Conversation diagnostic identity changed while opening");
+    if (!unchanged(info, fstatSync(fd, { bigint: true }), true)) throw new Error("Conversation diagnostic identity changed while opening");
     const bytes = Buffer.alloc(count);
     let offset = 0;
     while (offset < count) {
@@ -113,7 +130,7 @@ function readBytes(path: string, info: Stats, count: number): string {
       if (!received) throw new Error("Incomplete conversation diagnostic");
       offset += received;
     }
-    if (!unchanged(info, fstatSync(fd)) || !unchanged(info, lstatSync(path, { throwIfNoEntry: false })))
+    if (!unchanged(info, fstatSync(fd, { bigint: true }), true) || !unchanged(info, fileAt(path)))
       throw new Error("Conversation diagnostic identity changed while reading");
     return decodeUtf8Strict(bytes, path);
   } finally { closeSync(fd); }
@@ -121,21 +138,21 @@ function readBytes(path: string, info: Stats, count: number): string {
 
 /** Verify the fixed-size ownership header before ever reading the record body. */
 function ownedLog(archive: Archive, name: string, temp = false): OwnedLog | undefined {
-  const path = join(archive.directory.path, name), info = lstatSync(path, { throwIfNoEntry: false });
-  if (!info || !fileStat(info) || info.nlink !== 1 && !(temp && info.nlink === 2) || info.size < OWNER_BYTES) return;
+  const path = join(archive.directory.path, name), info = fileAt(path);
+  if (!info || !fileStat(info) || info.nlink !== 1n && !(temp && info.nlink === 2n) || info.size < OWNER_BYTES) return;
   const header = readBytes(path, info, OWNER_BYTES);
   if (!header.startsWith(OWNER_PREFIX) || !header.endsWith(OWNER_SUFFIX)) return;
   const [attemptId, startedAt, state, sha, signature] = header.slice(OWNER_PREFIX.length, -OWNER_SUFFIX.length).split("|");
   if (!UUID.test(attemptId) || !temp && name !== recordFile(attemptId) || !/^[a-f0-9]{64}$/.test(sha)
     || !/^[a-f0-9]{64}$/.test(signature) || state !== "r" && state !== "s" || !utc(startedAt)) return;
   const stamp = [attemptId, startedAt, state, sha].join("|");
-  if (!timingSafeEqual(Buffer.from(signature, "hex"), Buffer.from(seal(archive, info, stamp), "hex"))) return;
+  if (!timingSafeEqual(Buffer.from(signature, "hex"), Buffer.from(seal(archive, path, info, stamp), "hex"))) return;
   return { name, path, info, attemptId, startedAt: Date.parse(startedAt), running: state === "r", sha };
 }
 
 function readOwnedRecord(entry: OwnedLog): { data: RecordData; text: string } {
   if (entry.info.size > MAX_RECORD_BYTES) throw new Error("Conversation diagnostic exceeds record bound");
-  const text = readBytes(entry.path, entry.info, entry.info.size);
+  const text = readBytes(entry.path, entry.info, Number(entry.info.size));
   const payload = text.slice(OWNER_BYTES, -END.length);
   if (!text.endsWith(END) || digest(payload) !== entry.sha) throw new Error("Conversation diagnostic content changed");
   const value: unknown = JSON.parse(payload);
@@ -153,19 +170,19 @@ function removeOwnedRecord(archive: Archive, entry: OwnedLog, text = readOwnedRe
   archive.assertCurrent();
   const info = entry.info;
   removePrivateStateFile(entry.path, {
-    text, dev: info.dev, ino: info.ino, mode: info.mode & 0o777, nlink: info.nlink,
-    size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs,
+    text, dev: info.dev, ino: info.ino, mode: Number(info.mode & 0o777n), nlink: Number(info.nlink),
+    size: Number(info.size), mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs, mtimeNs: info.mtimeNs, ctimeNs: info.ctimeNs,
   }, archive.directory);
 }
 
 /** Reconcile only temporary inodes sealed by this archive. The lock excludes a live writer. */
 function recoverTemporary(archive: Archive, name: string, role: string): boolean {
   const entry = ownedLog(archive, name, true);
-  if (!entry) return lstatSync(join(archive.directory.path, name), { throwIfNoEntry: false })?.size === 0;
+  if (!entry) return fileAt(join(archive.directory.path, name))?.size === 0n;
   const target = join(archive.directory.path, recordFile(entry.attemptId));
-  const dest = lstatSync(target, { throwIfNoEntry: false });
+  const dest = fileAt(target);
   let expected = entry.info;
-  if (entry.info.nlink === 2) {
+  if (entry.info.nlink === 2n) {
     // Exactly these two names represent the same committed bytes after an interrupted unlink.
     if (!unchanged(entry.info, dest)) return false;
   } else if (role === "claim") {
@@ -177,31 +194,30 @@ function recoverTemporary(archive: Archive, name: string, role: string): boolean
       readOwnedRecord(entry);
       // An interrupted replacement can leave the last complete record at the claim name.
       archive.assertCurrent();
-      if (!unchanged(entry.info, lstatSync(entry.path, { throwIfNoEntry: false }))) return false;
+      if (!unchanged(entry.info, fileAt(entry.path))) return false;
       linkSync(entry.path, target);
-      const linked = lstatSync(target);
-      if (linked.nlink !== 2 || !unchanged(linked, lstatSync(entry.path)) || linked.ino !== entry.info.ino
-        || linked.dev !== entry.info.dev || linked.birthtimeMs !== entry.info.birthtimeMs) return false;
+      const linked = lstatSync(target, { bigint: true });
+      if (linked.nlink !== 2n || !unchanged(linked, fileAt(entry.path)) || linked.ino !== entry.info.ino
+        || linked.dev !== entry.info.dev || linked.birthtimeNs !== entry.info.birthtimeNs) return false;
       expected = linked;
     }
   }
   archive.assertCurrent();
-  if (!unchanged(expected, lstatSync(entry.path, { throwIfNoEntry: false }))
-    || expected.nlink === 2 && !unchanged(expected, lstatSync(target, { throwIfNoEntry: false }))) return false;
+  if (!unchanged(expected, fileAt(entry.path))
+    || expected.nlink === 2n && !unchanged(expected, fileAt(target))) return false;
   unlinkSync(entry.path);
   return true;
 }
 
 /** Core-owned archive. Failed storage observations never grant, replay or change a run. */
 export class WorkspaceConversationDiagnostics {
-  private readonly root: PrivateStateDirectoryIdentity;
+  private readonly root: PrivateStateDirectoryIdentity<bigint>;
   constructor(private readonly home: string, private readonly maxBytes = CONVERSATION_DIAGNOSTICS_MAX_BYTES,
     private readonly lease?: NativeArchiveLease) {
     if (process.platform === "win32" && !lease?.[windowsLease]
       || !Number.isSafeInteger(maxBytes) || maxBytes <= LOCK_BYTES || maxBytes > CONVERSATION_DIAGNOSTICS_MAX_BYTES)
       throw new Error("Private conversation diagnostic storage unavailable");
-    const stat = lstatSync(home);
-    this.root = { path: home, dev: stat.dev, ino: stat.ino };
+    this.root = directoryAt(home);
     assertPrivateStateDirectory(this.root);
   }
 
@@ -210,35 +226,35 @@ export class WorkspaceConversationDiagnostics {
     const path = join(this.home, ".hara", ...SUBDIRECTORY);
     if (this.lease) {
       if (!this.lease[windowsLease]) throw new Error("Windows conversation diagnostic ACL lease closed");
-      const stat = lstatSync(path);
-      const directory = { path, dev: stat.dev, ino: stat.ino };
+      const directory = directoryAt(path);
       // The native worker already verified the namespace and holds the exclusive mutex.
       return this.withOwnership(directory, { directory, path: join(path, KEY_NAME) }, create, operation);
     }
-    if (!create && !lstatSync(path, { throwIfNoEntry: false })) return;
-    const directory = ensurePrivateStateSubdirectory(this.home, [".hara", ...SUBDIRECTORY]);
-    return withPrivateStateLockSync(this.home, SUBDIRECTORY, "rotation", () =>
-      this.withOwnership(directory, bindPrivateHaraStateFile(this.home, [], KEY_NAME), create, operation),
-    { attempts: 3, waitMs: 1 });
+    if (!create && !fileAt(path)) return;
+    const directory = directoryAt(ensurePrivateStateSubdirectory(this.home, [".hara", ...SUBDIRECTORY]).path);
+    return withPrivateStateLockSync(this.home, SUBDIRECTORY, "rotation", () => {
+      const key = bindPrivateHaraStateFile(this.home, [], KEY_NAME);
+      return this.withOwnership(directory, { directory: directoryAt(key.directory.path), path: key.path }, create, operation);
+    }, { attempts: 3, waitMs: 1 });
   }
 
-  private withOwnership<T>(directory: PrivateStateDirectoryIdentity, keyFile: { directory: PrivateStateDirectoryIdentity; path: string },
+  private withOwnership<T>(directory: PrivateStateDirectoryIdentity<bigint>, keyFile: PrivateStateFileBinding<bigint>,
     create: boolean, operation: (archive: Archive) => T): T | undefined {
     const assertCurrent = () => { assertPrivateStateDirectory(this.root); assertPrivateStateDirectory(directory); };
     assertCurrent();
-    let keyInfo = lstatSync(keyFile.path, { throwIfNoEntry: false });
+    let keyInfo = fileAt(keyFile.path);
     if (!keyInfo) {
       if (!create || readdirSync(directory.path).some(name => FILE_PATTERN.test(name) || TEMP_PATTERN.test(name))) return;
       writePrivateStateFileSync(keyFile, randomBytes(32).toString("hex"), { expectedMissing: true, assertCurrent });
-      keyInfo = lstatSync(keyFile.path);
+      keyInfo = lstatSync(keyFile.path, { bigint: true });
     }
-    if (!fileStat(keyInfo) || keyInfo.nlink !== 1 || keyInfo.size !== 64) throw new Error("Invalid conversation diagnostic ownership key");
+    if (!fileStat(keyInfo) || keyInfo.nlink !== 1n || keyInfo.size !== 64n) throw new Error("Invalid conversation diagnostic ownership key");
     const key = readBytes(keyFile.path, keyInfo, 64);
     if (!/^[a-f0-9]{64}$/.test(key)) throw new Error("Invalid conversation diagnostic ownership key");
     const ownership = keyInfo;
     return operation({ directory, key, assertCurrent() {
       assertCurrent();
-      if (!unchanged(ownership, lstatSync(keyFile.path, { throwIfNoEntry: false }))) throw new Error("Conversation diagnostic ownership changed");
+      if (!unchanged(ownership, fileAt(keyFile.path))) throw new Error("Conversation diagnostic ownership changed");
     } });
   }
 
@@ -276,7 +292,7 @@ export class WorkspaceConversationDiagnostics {
     assertPrivateStateDirectory(this.root);
     let directory = this.root;
     for (const component of [".hara", ...SUBDIRECTORY]) {
-      const path = join(directory.path, component), info = lstatSync(path, { throwIfNoEntry: false });
+      const path = join(directory.path, component), info = fileAt(path);
       if (!info) return;
       directory = { path, dev: info.dev, ino: info.ino };
       assertPrivateStateDirectory(directory);
@@ -295,8 +311,8 @@ export class WorkspaceConversationDiagnostics {
       archive.assertCurrent();
       assertScope?.();
       if ((now ?? Date.now()) - entry.startedAt >= CONVERSATION_DIAGNOSTICS_TTL_MS
-        || !unchanged(entry.info, lstatSync(entry.path, { throwIfNoEntry: false }))) return;
-      return { record: data, receipt: { fileName: entry.name, path: entry.path, bytes: entry.info.size, sha256: digest(text) } };
+        || !unchanged(entry.info, fileAt(entry.path))) return;
+      return { record: data, receipt: { fileName: entry.name, path: entry.path, bytes: Number(entry.info.size), sha256: digest(text) } };
     });
   }
 
@@ -321,10 +337,10 @@ export class WorkspaceConversationDiagnostics {
         if (prior.data.stages.state !== "running" || !sameAttempt(prior.data.stages, data.stages) || prior.data.channelId !== data.channelId
           || prior.data.stages.provenance!.coreInstanceId !== data.stages.provenance!.coreInstanceId
           || prior.data.stages.provenance!.startedAt !== startedAt) return false;
-      } else if (lstatSync(path, { throwIfNoEntry: false })) return false;
+      } else if (fileAt(path)) return false;
 
       // Reserve the staging bytes before publication. A replacement keeps the previous inode until the new one commits.
-      let occupied = retained.reduce((sum, row) => sum + row.info.size, LOCK_BYTES + (this.lease ? 64 : 0));
+      let occupied = retained.reduce((sum, row) => sum + Number(row.info.size), LOCK_BYTES + (this.lease ? 64 : 0));
       let records = retained.length + (previous ? 0 : 1);
       const evictions: { row: OwnedLog; text: string }[] = [];
       for (const row of retained) {
@@ -332,7 +348,7 @@ export class WorkspaceConversationDiagnostics {
         if (row === previous || row.running) continue;
         try {
           evictions.push({ row, text: readOwnedRecord(row).text });
-          occupied -= row.info.size;
+          occupied -= Number(row.info.size);
           records--;
         }
         catch { /* Continue only with candidates that still pass their identity and content checks. */ }
@@ -341,13 +357,15 @@ export class WorkspaceConversationDiagnostics {
       for (const { row, text } of evictions) removeOwnedRecord(archive, row, text);
 
       const stamp = [data.stages.attemptId, startedAt, data.stages.state === "running" ? "r" : "s", digest(payload)].join("|");
-      writePrivateStateFileSync({ directory: archive.directory, path }, identity => {
-        if (identity.birthtimeMs <= 0 || !Number.isSafeInteger(identity.ino)) throw new Error("Unverifiable conversation diagnostic staging inode");
-        return OWNER_PREFIX + stamp + "|" + seal(archive, identity, stamp) + OWNER_SUFFIX + payload + END;
+      writePrivateStateFileSync({ directory: archive.directory, path }, (opened, stagedPath) => {
+        const identity = lstatSync(stagedPath, { bigint: true });
+        if (identity.ino <= 0n || identity.birthtimeNs <= 0n || !("birthtimeNs" in opened) || !sameFileObservation(identity, opened, true))
+          throw new Error("Unverifiable conversation diagnostic staging inode");
+        return OWNER_PREFIX + stamp + "|" + seal(archive, stagedPath, identity, stamp) + OWNER_SUFFIX + payload + END;
       }, { ...(prior ? { expectedText: prior.text } : { expectedMissing: true }), assertCurrent: () => {
         archive.assertCurrent();
         assertScope?.();
-        const current = lstatSync(path, { throwIfNoEntry: false });
+        const current = fileAt(path);
         if (current && (!previous || !unchanged(previous.info, current))) throw new Error("Conversation diagnostic target changed");
       } });
       return true;

@@ -9,6 +9,7 @@ import {
   readSync,
   realpathSync,
   statSync,
+  type BigIntStats,
   type Stats,
 } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
@@ -144,7 +145,7 @@ export function resolveVerifiedModelPath(path: string, action = "read"): string 
  */
 export function verifyOpenedRegularFileSync(
   path: string,
-  opened: Stats,
+  opened: Stats | BigIntStats,
   options: { action?: string; rejectHardLinks?: boolean; protectSensitive?: boolean; expectedCanonicalPath?: string } = {},
 ): string {
   if (!opened.isFile()) throw new NonRegularFileError(path);
@@ -155,8 +156,9 @@ export function verifyOpenedRegularFileSync(
     const targetDenied = sensitiveFileError(canonical, options.action ?? "read");
     if (targetDenied) throw new ProtectedContextFileError(targetDenied);
   }
-  const currentLink = lstatSync(path);
-  const currentTarget = statSync(canonical);
+  const exact = typeof opened.ino === "bigint";
+  const currentLink = lstatSync(path, { bigint: exact });
+  const currentTarget = statSync(canonical, { bigint: exact });
   if (
     currentLink.isSymbolicLink()
     || !sameOpenedFileIdentity(currentLink, opened)

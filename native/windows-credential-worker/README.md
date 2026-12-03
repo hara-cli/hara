@@ -61,3 +61,7 @@ worker holds the exclusive zero-byte rotation mutex and directory handles until 
 closes stdin. Core runs the common archive transaction during that lease. This
 protocol carries no diagnostic contents, ownership key, credential references, or
 DPAPI operations.
+
+Run Core from the Desktop user's ordinary account. An elevated Core can create
+files owned by the Administrators group. Such files fail the current-user ownership
+check and the archive is unavailable in that case.
