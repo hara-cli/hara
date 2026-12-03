@@ -11,6 +11,7 @@ import {
 import { exact, plain, UUID } from "./local-state.js";
 import { parseMessageTimingReport, type MessageTimingReport } from "./message-timing.js";
 import { parseRuntimeStageReport, type RuntimeStageReport } from "./runtime-stage-events.js";
+import { bindWindowsDiagnosticsLease } from "./windows-diagnostics-lease.js";
 
 export const CONVERSATION_DIAGNOSTICS_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 export const CONVERSATION_DIAGNOSTICS_MAX_BYTES = 50_000_000;
@@ -20,6 +21,9 @@ const MAX_RECORD_EVENTS = 128;
 const MAX_RECORDS = 1024;
 const LOCK_BYTES = 1024; // Space for the private mutex and its reclaim record, including during replacement.
 const SUBDIRECTORY = ["logs", "conversations-v1"] as const;
+const KEY_NAME = "conversation-diagnostics-v1.key";
+const windowsLease = Symbol("Windows diagnostic ACL lease");
+type NativeArchiveLease = { [windowsLease]: boolean };
 const FILE_PATTERN = /^attempt-([a-f0-9-]{36})\.json$/;
 const TEMP_PATTERN = /^\.hara-(private|claim)-\d+-[a-f0-9-]{36}\.tmp$/;
 const OWNER_PREFIX = '{"owner":"', OWNER_SUFFIX = '","record":', END = "}\n";
@@ -89,7 +93,7 @@ function seal(archive: Archive, identity: Pick<Stats, "dev" | "ino" | "birthtime
 }
 
 function fileStat(info: Stats) {
-  return info.isFile() && info.uid === process.getuid?.() && (info.mode & 0o777) === 0o600
+  return info.isFile() && (process.platform === "win32" || info.uid === process.getuid?.() && (info.mode & 0o777) === 0o600)
     && Number.isSafeInteger(info.ino) && info.ino > 0 && Number.isFinite(info.birthtimeMs) && info.birthtimeMs > 0;
 }
 
@@ -188,11 +192,13 @@ function recoverTemporary(archive: Archive, name: string, role: string): boolean
   return true;
 }
 
-/** Core-owned POSIX archive. Failed storage observations never grant, replay or change a run. */
+/** Core-owned archive. Failed storage observations never grant, replay or change a run. */
 export class WorkspaceConversationDiagnostics {
   private readonly root: PrivateStateDirectoryIdentity;
-  constructor(private readonly home: string, private readonly maxBytes = CONVERSATION_DIAGNOSTICS_MAX_BYTES) {
-    if (process.platform === "win32" || !Number.isSafeInteger(maxBytes) || maxBytes <= LOCK_BYTES || maxBytes > CONVERSATION_DIAGNOSTICS_MAX_BYTES)
+  constructor(private readonly home: string, private readonly maxBytes = CONVERSATION_DIAGNOSTICS_MAX_BYTES,
+    private readonly lease?: NativeArchiveLease) {
+    if (process.platform === "win32" && !lease?.[windowsLease]
+      || !Number.isSafeInteger(maxBytes) || maxBytes <= LOCK_BYTES || maxBytes > CONVERSATION_DIAGNOSTICS_MAX_BYTES)
       throw new Error("Private conversation diagnostic storage unavailable");
     const stat = lstatSync(home);
     this.root = { path: home, dev: stat.dev, ino: stat.ino };
@@ -201,27 +207,39 @@ export class WorkspaceConversationDiagnostics {
 
   private locked<T>(create: boolean, operation: (archive: Archive) => T): T | undefined {
     assertPrivateStateDirectory(this.root);
-    if (!create && !lstatSync(join(this.home, ".hara", ...SUBDIRECTORY), { throwIfNoEntry: false })) return;
+    const path = join(this.home, ".hara", ...SUBDIRECTORY);
+    if (this.lease) {
+      if (!this.lease[windowsLease]) throw new Error("Windows conversation diagnostic ACL lease closed");
+      const stat = lstatSync(path);
+      const directory = { path, dev: stat.dev, ino: stat.ino };
+      // The native worker already verified the namespace and holds the exclusive mutex.
+      return this.withOwnership(directory, { directory, path: join(path, KEY_NAME) }, create, operation);
+    }
+    if (!create && !lstatSync(path, { throwIfNoEntry: false })) return;
     const directory = ensurePrivateStateSubdirectory(this.home, [".hara", ...SUBDIRECTORY]);
-    return withPrivateStateLockSync(this.home, SUBDIRECTORY, "rotation", () => {
-      const assertCurrent = () => { assertPrivateStateDirectory(this.root); assertPrivateStateDirectory(directory); };
+    return withPrivateStateLockSync(this.home, SUBDIRECTORY, "rotation", () =>
+      this.withOwnership(directory, bindPrivateHaraStateFile(this.home, [], KEY_NAME), create, operation),
+    { attempts: 3, waitMs: 1 });
+  }
+
+  private withOwnership<T>(directory: PrivateStateDirectoryIdentity, keyFile: { directory: PrivateStateDirectoryIdentity; path: string },
+    create: boolean, operation: (archive: Archive) => T): T | undefined {
+    const assertCurrent = () => { assertPrivateStateDirectory(this.root); assertPrivateStateDirectory(directory); };
+    assertCurrent();
+    let keyInfo = lstatSync(keyFile.path, { throwIfNoEntry: false });
+    if (!keyInfo) {
+      if (!create || readdirSync(directory.path).some(name => FILE_PATTERN.test(name) || TEMP_PATTERN.test(name))) return;
+      writePrivateStateFileSync(keyFile, randomBytes(32).toString("hex"), { expectedMissing: true, assertCurrent });
+      keyInfo = lstatSync(keyFile.path);
+    }
+    if (!fileStat(keyInfo) || keyInfo.nlink !== 1 || keyInfo.size !== 64) throw new Error("Invalid conversation diagnostic ownership key");
+    const key = readBytes(keyFile.path, keyInfo, 64);
+    if (!/^[a-f0-9]{64}$/.test(key)) throw new Error("Invalid conversation diagnostic ownership key");
+    const ownership = keyInfo;
+    return operation({ directory, key, assertCurrent() {
       assertCurrent();
-      const keyFile = bindPrivateHaraStateFile(this.home, [], "conversation-diagnostics-v1.key");
-      let keyInfo = lstatSync(keyFile.path, { throwIfNoEntry: false });
-      if (!keyInfo) {
-        if (!create || readdirSync(directory.path).some(name => FILE_PATTERN.test(name) || TEMP_PATTERN.test(name))) return;
-        writePrivateStateFileSync(keyFile, randomBytes(32).toString("hex"), { expectedMissing: true, assertCurrent });
-        keyInfo = lstatSync(keyFile.path);
-      }
-      if (!fileStat(keyInfo) || keyInfo.nlink !== 1 || keyInfo.size !== 64) throw new Error("Invalid conversation diagnostic ownership key");
-      const key = readBytes(keyFile.path, keyInfo, 64);
-      if (!/^[a-f0-9]{64}$/.test(key)) throw new Error("Invalid conversation diagnostic ownership key");
-      const ownership = keyInfo;
-      return operation({ directory, key, assertCurrent() {
-        assertCurrent();
-        if (!unchanged(ownership, lstatSync(keyFile.path, { throwIfNoEntry: false }))) throw new Error("Conversation diagnostic ownership changed");
-      } });
-    }, { attempts: 3, waitMs: 1 });
+      if (!unchanged(ownership, lstatSync(keyFile.path, { throwIfNoEntry: false }))) throw new Error("Conversation diagnostic ownership changed");
+    } });
   }
 
   private inventory(archive: Archive, now: number) {
@@ -306,7 +324,7 @@ export class WorkspaceConversationDiagnostics {
       } else if (lstatSync(path, { throwIfNoEntry: false })) return false;
 
       // Reserve the staging bytes before publication. A replacement keeps the previous inode until the new one commits.
-      let occupied = retained.reduce((sum, row) => sum + row.info.size, LOCK_BYTES);
+      let occupied = retained.reduce((sum, row) => sum + row.info.size, LOCK_BYTES + (this.lease ? 64 : 0));
       let records = retained.length + (previous ? 0 : 1);
       const evictions: { row: OwnedLog; text: string }[] = [];
       for (const row of retained) {
@@ -335,4 +353,27 @@ export class WorkspaceConversationDiagnostics {
       return true;
     }) ?? false;
   }
+}
+
+/** Windows keeps its native ACL lease alive around the same synchronous record transaction. */
+export class WindowsConversationDiagnostics {
+  private readonly withLease: ReturnType<typeof bindWindowsDiagnosticsLease>;
+  private tail = Promise.resolve();
+  private pending = 0;
+
+  constructor(private readonly home: string) { this.withLease = bindWindowsDiagnosticsLease(home); }
+
+  run<T>(create: boolean, operation: (archive: WorkspaceConversationDiagnostics) => T): Promise<T | undefined> {
+    if (this.pending >= 32) return Promise.resolve(undefined);
+    this.pending++;
+    const run = this.tail.then(() => this.withLease(create, () => {
+      const lease = { [windowsLease]: true };
+      try { return operation(new WorkspaceConversationDiagnostics(this.home, CONVERSATION_DIAGNOSTICS_MAX_BYTES, lease)); }
+      finally { lease[windowsLease] = false; }
+    }));
+    this.tail = run.then(() => { this.pending--; }, () => { this.pending--; });
+    return run;
+  }
+
+  drain(): Promise<void> { return this.tail; }
 }

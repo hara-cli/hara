@@ -120,7 +120,7 @@ function replyFrame(op: number, stdout: Buffer, nonce: Buffer, version: 1 | 2): 
   if (!validCredentialKey(key)) throw uncertain(op);
   return key;
 }
-function workerOptions() {
+export function windowsCredentialWorkerSpawnOptions() {
   // These are the explicit spawn options. Windows libuv also fills required
   // process variables from Core, including PATH and USERPROFILE when present.
   const env: NodeJS.ProcessEnv = {};
@@ -143,7 +143,7 @@ export class WindowsDpapiCredentialVault implements CredentialVault {
       if (!validWorkerFile(fs.lstatSync(bundle.path)) || fs.realpathSync.native(bundle.path) !== path.resolve(bundle.path)
         || createHash("sha256").update(readBoundedFile(bundle.path, 16 * 1024 * 1024)).digest("hex") !== bundle.sha256)
         throw new CredentialVaultError("unavailable", "helper_invalid");
-      const result = spawnSync(bundle.path, [], { ...workerOptions(), input: request, timeout: DEADLINE_MS, maxBuffer: MAX_REPLY });
+      const result = spawnSync(bundle.path, [], { ...windowsCredentialWorkerSpawnOptions(), input: request, timeout: DEADLINE_MS, maxBuffer: MAX_REPLY });
       stdout = Buffer.isBuffer(result.stdout) ? result.stdout : undefined;
       stderr = Buffer.isBuffer(result.stderr) ? result.stderr : undefined;
       if (result.error || result.status !== 0 || result.signal || !stdout || stderr?.length) throw uncertain(op);
@@ -160,7 +160,7 @@ export class WindowsDpapiCredentialVault implements CredentialVault {
   remove(ref: string): void { this.call(4, [{ ref, key: "" }]); }
 }
 
-async function verifyWorker(bundle: WindowsCredentialWorkerBundle) {
+export async function verifyWindowsCredentialWorker(bundle: WindowsCredentialWorkerBundle) {
   try {
     const { lstat, realpath, open } = fs.promises, info = await lstat(bundle.path);
     if (!validWorkerFile(info) || await realpath(bundle.path) !== path.resolve(bundle.path)) throw new Error();
@@ -187,7 +187,7 @@ function exchange(bundle: WindowsCredentialWorkerBundle, request: Buffer, nonce:
   call?: CredentialCall): Promise<string | undefined | typeof LOCK_BUSY> {
   return new Promise((resolve, reject) => {
     let child;
-    try { child = spawn(bundle.path, [], workerOptions()); }
+    try { child = spawn(bundle.path, [], windowsCredentialWorkerSpawnOptions()); }
     catch { request.fill(0); reject(new CredentialVaultError("unavailable", undefined, true)); return; }
     let settleDrain!: () => void;
     const drained = new Promise<void>(resolveDrain => { settleDrain = resolveDrain; });
@@ -264,7 +264,7 @@ export class AsyncWindowsDpapiCredentialVault implements AsyncCredentialVault {
     const backoffUntil = performance.now() + 1000;
     for (let attempt = 0; attempt < 3; attempt++) {
       if (signal.aborted) throw new CredentialVaultError("unavailable", undefined, true);
-      try { await beforeAbort(verifyWorker(bundle), signal); }
+      try { await beforeAbort(verifyWindowsCredentialWorker(bundle), signal); }
       catch (error) { throw new CredentialVaultError("unavailable", error instanceof CredentialVaultError ? error.reason : undefined, true); }
       assertCredentialCall(call);
       // Check the retry budget before dispatch. An exchange may acquire the lock and write.

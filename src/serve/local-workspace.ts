@@ -236,7 +236,7 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
     const exportArchive = method === "workspace.runtime.diagnostics.export" && host.supportsConversationDiagnostics();
     if (readDiagnostic || exportArchive) {
       const scope = exportArchive || client.conversationDiagnostics ? conversationDiagnosticScope(params) : undefined;
-      const result = scope && host.conversationDiagnostic(client.id, scope);
+      const result = scope && await host.conversationDiagnostic(client.id, scope);
       if (readDiagnostic)
         return result ? { state: "available", record: result.record } : { state: "unavailable" };
       if (!result) throw new Error("Conversation diagnostic unavailable");

@@ -47,3 +47,17 @@ The Host factory, permission/generation fences, migration failure preservation, 
 Linux explicit unsupported, descriptor and renderer separation are S2 gates. S1 does not modify the
 macOS vault or allow a renderer to pass a helper path. Installed-code integrity is the package/signing
 boundary; this does not claim to defend against an attacker who can replace the trusted Host code.
+
+## Conversation diagnostics ACL lease
+
+The packaged worker also accepts a disjoint length-prefixed `HDA1` request with a create
+flag and the resolved Workspace Host Home. The only leaf it can open for this protocol
+is `.hara/logs/conversations-v1`. It refuses redirects, pins the ancestor handles, and
+uses a protected current-token-user DACL on the leaf. Existing managed entries must
+have the same owner and an effective DACL with one full-access ACE for that SID.
+
+A five-byte response acknowledges the lease or a missing archive. For a lease the
+worker holds the exclusive zero-byte rotation mutex and directory handles until Core
+closes stdin. Core runs the common archive transaction during that lease. This
+protocol carries no diagnostic contents, ownership key, credential references, or
+DPAPI operations.

@@ -130,6 +130,7 @@ mod windows {
         } Ok(out)
     }
     struct Security { process_token: Owned, _token_bytes: Vec<usize>, sid: *const c_void, _sd: Local }
+    enum AclPolicy { Vault, ArchiveDirectory, ArchiveFile }
     impl Security {
         fn new() -> Result<Self> { unsafe {
             let mut token=null_mut();
@@ -151,28 +152,36 @@ mod windows {
             drop(text_mem); Ok(Self{process_token:token,_token_bytes:bytes,sid,_sd:Local(sd)})
         } }
         fn sa(&self) -> Sa { Sa{len:size_of::<Sa>() as u32,sd:self._sd.0,inherit:0} }
-        fn check(&self, h: Handle) -> Result<()> { unsafe {
+        fn check(&self, h: Handle) -> Result<()> { self.check_acl(h, AclPolicy::Vault) }
+        fn check_acl(&self, h: Handle, policy: AclPolicy) -> Result<()> { unsafe {
             let mut owner=null_mut(); let mut dacl=null_mut(); let mut sd=null_mut();
             if GetSecurityInfo(h,1,5,&mut owner,null_mut(),&mut dacl,null_mut(),&mut sd)!=0 { return Err(ACCESS); }
             let _sd=Local(sd); let mut control=0; let mut revision=0;
             if owner.is_null() || EqualSid(owner,self.sid)==0 || dacl.is_null()
-                || GetSecurityDescriptorControl(sd,&mut control,&mut revision)==0 || control&0x1004!=0x1004 { return Err(ACCESS); }
+                || GetSecurityDescriptorControl(sd,&mut control,&mut revision)==0 || control&4==0
+                || (!matches!(policy, AclPolicy::ArchiveFile) && control&0x1000==0) { return Err(ACCESS); }
             let mut ai: AclSize=zeroed();
             if GetAclInformation(dacl,(&mut ai as *mut AclSize).cast(),size_of::<AclSize>() as u32,2)==0 || ai.count!=1 { return Err(ACCESS); }
             let mut ace=null_mut();
             if GetAce(dacl,0,&mut ace)==0 { return Err(ACCESS); }
             let header=&*(ace.cast::<AceHeader>());
-            if header.kind!=0 || header.flags&0x10!=0 || header.size<20 { return Err(ACCESS); }
+            let valid_flags = match policy {
+                AclPolicy::Vault => header.flags&0x10==0,
+                AclPolicy::ArchiveDirectory => header.flags==0x03,
+                AclPolicy::ArchiveFile => header.flags&!0x13==0,
+            };
+            if header.kind!=0 || !valid_flags || header.size<20 { return Err(ACCESS); }
             let mask=std::ptr::read_unaligned(ace.cast::<u8>().add(4).cast::<u32>());
             if mask!=0x001f01ff || EqualSid(ace.cast::<u8>().add(8).cast(),self.sid)==0 { return Err(ACCESS); }
             Ok(())
         } }
     }
-    fn info(h: Handle, directory: bool) -> Result<Info> { unsafe {
+    fn info(h: Handle, directory: bool) -> Result<Info> { entry_info(h, directory, 1) }
+    fn entry_info(h: Handle, directory: bool, max_links: u32) -> Result<Info> { unsafe {
         let mut value: Info=zeroed();
         if GetFileInformationByHandle(h,&mut value)==0 { return Err(os_error()); }
         if value.attrs&0x400!=0 { return Err(if directory { HOST_BINDING } else { ACCESS }); }
-        if (value.attrs&0x10!=0)!=directory || (!directory && value.links!=1) { return Err(ACCESS); }
+        if (value.attrs&0x10!=0)!=directory || (!directory && !(1..=max_links).contains(&value.links)) { return Err(ACCESS); }
         Ok(value)
     } }
     fn open(path: &Path, access: u32, share: u32, creation: u32, directory: bool, security: Option<&Security>) -> Result<Owned> {
@@ -389,6 +398,90 @@ mod windows {
         if k.is_empty() || k.len()%2!=0 || k.len()>32768 { return false; }
         k.chunks_exact(2).all(|b|{let u=u16::from_le_bytes([b[0],b[1]]); !matches!(u,0..=0x20|0x7f|0xa0|0x1680|0x2000..=0x200a|0x2028|0x2029|0x202f|0x205f|0x3000|0xfeff)})
     }
+    const ARCHIVE_MUTEX: &str = "rotation.windows.lock";
+    const ARCHIVE_KEY: &str = "conversation-diagnostics-v1.key";
+
+    fn archive_id(value: &str) -> bool {
+        value.len() == 36 && value.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+    }
+
+    fn archive_home(input: &[u8]) -> Result<PathBuf> {
+        let raw = std::str::from_utf8(input).map_err(|_| INVALID)?;
+        let bytes = raw.as_bytes();
+        if bytes.len() < 4 || bytes.len() > 4096 || !bytes[0].is_ascii_alphabetic()
+            || bytes[1..3] != *b":\\" || raw[3..].split('\\').any(|part|
+                part.is_empty() || part.ends_with(['.', ' ']) || part.chars().any(|c|
+                    c.is_control() || matches!(c, ':' | '/' | '*' | '?' | '"' | '<' | '>' | '|')))
+        {
+            return Err(INVALID);
+        }
+        Ok(PathBuf::from(raw))
+    }
+
+    // Keep the namespace pinned and the writer lock held until the owning Core closes stdin.
+    // The helper handles only ACLs and the mutex. It never reads a diagnostic or its ownership key.
+    fn hold_archive(frame: &[u8], stdin: &mut impl Read) -> Result<()> {
+        let create = match frame.get(4) { Some(0) => false, Some(1) => true, _ => return Err(INVALID) };
+        let home = archive_home(frame.get(5..).ok_or(INVALID)?)?;
+        let sec = Security::new()?;
+        let mut parents = Vec::new();
+        let mut ancestors: Vec<_> = home.ancestors().collect();
+        ancestors.reverse();
+        for path in ancestors {
+            parents.push(open(path, 0x80, 1, 3, true, None)?);
+        }
+        let mut path = home;
+        for (name, leaf) in [(".hara", false), ("logs", false), ("conversations-v1", true)] {
+            path.push(name);
+            if create {
+                let made = unsafe { CreateDirectoryW(wide(path.as_os_str()).as_ptr(), &sec.sa()) };
+                if made == 0 && unsafe { GetLastError() } != 183 { return Err(os_error()); }
+            } else {
+                match std::fs::symlink_metadata(&path) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        let mut stdout = std::io::stdout().lock();
+                        stdout.write_all(b"HDA1\x01").and_then(|_| stdout.flush()).map_err(|_| UNAVAILABLE)?;
+                        return Ok(());
+                    }
+                    Err(_) => return Err(UNAVAILABLE),
+                    Ok(_) => {}
+                }
+            }
+            let handle = open(&path, 0x80, 1, 3, true, None)?;
+            if leaf { sec.check_acl(handle.0, AclPolicy::ArchiveDirectory)?; }
+            parents.push(handle);
+        }
+        let mutex = open(&path.join(ARCHIVE_MUTEX), GENERIC_READ, 0, 4, false, Some(&sec))?;
+        let mutex_info = info(mutex.0, false)?;
+        if mutex_info.size_hi != 0 || mutex_info.size_lo != 0 { return Err(ACCESS); }
+        for (index, entry) in std::fs::read_dir(&path).map_err(|_| UNAVAILABLE)?.enumerate() {
+            if index >= MAX_NAMESPACE_ENTRIES { return Err(UNAVAILABLE); }
+            let entry = entry.map_err(|_| UNAVAILABLE)?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let name = name.to_ascii_lowercase();
+            let record = name.strip_prefix("attempt-").and_then(|s| s.strip_suffix(".json")).is_some_and(archive_id);
+            let temporary = name.strip_prefix(".hara-private-").or_else(|| name.strip_prefix(".hara-claim-"))
+                .and_then(|s| s.strip_suffix(".tmp")).and_then(|s| s.split_once('-'))
+                .is_some_and(|(pid, id)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && archive_id(id));
+            if name != ARCHIVE_KEY && !record && !temporary { continue; }
+            let raw = unsafe { CreateFileW(wide(entry.path().as_os_str()).as_ptr(), READ_CONTROL | 0x80,
+                3, null(), 3, OPEN_REPARSE, null_mut()) };
+            if raw as isize == -1 { return Err(os_error()); }
+            let handle = Owned(raw);
+            // An interrupted publication can leave exactly two managed names for one inode.
+            // The archive format verifies ownership and both names before it removes either.
+            entry_info(handle.0, false, if record || temporary { 2 } else { 1 })?;
+            sec.check_acl(handle.0, AclPolicy::ArchiveFile)?;
+        }
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(b"HDA1\x00").and_then(|_| stdout.flush()).map_err(|_| UNAVAILABLE)?;
+        if stdin.read(&mut [0]).ok() != Some(0) { return Err(INVALID); }
+        drop(mutex);
+        drop(parents);
+        Ok(())
+    }
+
     fn execute(frame:&[u8], nonce:&mut [u8;16])->Result<Vec<Option<Secret>>> {
         let mut c=Cursor{bytes:frame,offset:0}; let magic=c.take(4)?; let fresh=magic==b"HVQ2";
         if !fresh && magic!=b"HVQ1" {return Err(INVALID);}
@@ -428,9 +521,14 @@ mod windows {
         let mut stdin=std::io::stdin().lock(); let mut size=[0u8;4];
         if stdin.read_exact(&mut size).is_err() {std::process::exit(65);}
         let n=u32::from_le_bytes(size) as usize;
-        if !(55..=MAX_FRAME).contains(&n) {std::process::exit(65);}
+        if !(5..=MAX_FRAME).contains(&n) {std::process::exit(65);}
         let mut frame=Secret(vec![0;n]); let mut trailing=[0u8;1];
-        if stdin.read_exact(&mut frame.0).is_err() || stdin.read(&mut trailing).ok()!=Some(0) {std::process::exit(65);}
+        if stdin.read_exact(&mut frame.0).is_err() {std::process::exit(65);}
+        if frame.0.starts_with(b"HDA1") {
+            if hold_archive(&frame.0, &mut stdin).is_err() { std::process::exit(65); }
+            return;
+        }
+        if n<55 || stdin.read(&mut trailing).ok()!=Some(0) {std::process::exit(65);}
         let mut nonce=[0;16]; let result=execute(&frame.0,&mut nonce);
         let v2=frame.0.starts_with(b"HVQ2");
         let mut response=Secret(if v2 {b"HVR2"} else {b"HVR1"}.to_vec()); response.0.extend_from_slice(&nonce);

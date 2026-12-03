@@ -20,7 +20,7 @@ import { parseWorkspaceAssistantPreview, type WorkspaceAssistantPreview } from "
 import { createPiReplyPreview } from "../agent-runtime/assistant-preview.js";
 import { MessageTimingRecorder, type MessageTimingIdentity, type MessageTimingInput, type MessageTimingReport } from "./message-timing.js";
 import { WorkspaceMessageTimingStore } from "./message-timing-store.js";
-import { WorkspaceConversationDiagnostics, type ConversationDiagnosticScope } from "./conversation-diagnostics.js";
+import { WindowsConversationDiagnostics, WorkspaceConversationDiagnostics, type ConversationDiagnosticScope } from "./conversation-diagnostics.js";
 import { connectionForObjective } from "./connection-effort.js";
 import { queryConnectionCatalog, type ConnectionCatalogQuery } from "./connection-catalog.js";
 import { WorkspaceMcpOwnerReview, type McpOwnerContext } from "./extension-owner-review.js";
@@ -241,7 +241,7 @@ export class LocalWorkspaceHost {
   private readonly jobs = new Map<string, LocalJob>();
   private readonly lifecycleChanges = new Set<string>();
   private readonly messageTimingEntries = new Map<string, MessageTimingEntry>();
-  private readonly conversationDiagnostics?: WorkspaceConversationDiagnostics;
+  private readonly conversationDiagnostics?: WorkspaceConversationDiagnostics | WindowsConversationDiagnostics;
   private readonly connectionProbes = new Set<string>();
   private readonly pending = new Map<string, PendingApproval>();
   private readonly extensionProposals = new Map<string, { clientId: string; workspaceId: string; generation: string; epoch: number; revision: number; expiresAt: number; change: ExtensionChange; catalogLock: string }>();
@@ -330,10 +330,11 @@ export class LocalWorkspaceHost {
     }
     if (options.mode && (options.realKeyFile || options.realKeySlice)) throw new Error("Workspace mode cannot inherit an acceptance Key lane");
     const opened = openLocalWorkspaceDevRoot(root, options.mode ?? "synthetic"); this.root = opened.root; this.home = opened.home; this.project = opened.project;
-    if (options.mode === "workspace" && process.platform !== "win32") {
+    if (options.mode === "workspace") {
       try {
-        this.conversationDiagnostics = new WorkspaceConversationDiagnostics(this.home);
-        this.conversationDiagnostics.prune();
+        this.conversationDiagnostics = process.platform === "win32"
+          ? new WindowsConversationDiagnostics(this.home) : new WorkspaceConversationDiagnostics(this.home);
+        void this.withConversationDiagnostics(false, archive => archive.prune())?.catch(() => {});
       } catch { /* Optional diagnostics cannot delay or prevent Workspace initialization. */ }
     }
     this.catalog = new LocalWorkspaceCatalog(this.home);
@@ -1868,10 +1869,9 @@ export class LocalWorkspaceHost {
     const save = (value: RuntimeStageReport): void => {
       try { store.save(value); job.stageSavedAt = Date.now(); }
       catch { /* Diagnostics are optional; corrupt/changed private state is preserved. */ }
-      const diagnostics = this.conversationDiagnostics;
-      if (!archive || !diagnostics) return;
+      if (!archive || !this.conversationDiagnostics) return;
       try {
-        job.context.storage.run(() => {
+        void this.withConversationDiagnostics(true, diagnostics => job.context.storage.run(() => {
           if (value.resourceGeneration !== currentWorkspaceResourceBinding()?.generation) return;
           const timing = this.messageTimingEntries.get(value.attemptId);
           const attempt = job.value.attempt;
@@ -1880,7 +1880,7 @@ export class LocalWorkspaceHost {
             endedAt: attempt?.attemptId === value.attemptId && attempt.runId === value.runId ? attempt.endedAt ?? undefined : undefined,
             assertScope: workspaceResourceCommitGuard(),
           });
-        });
+        }))?.catch(() => { /* Optional archive transaction. */ });
       } catch { /* Archive failures never change an accepted attempt or legacy diagnostics. */ }
     };
     if (force) { save(report); return; }
@@ -1946,13 +1946,19 @@ export class LocalWorkspaceHost {
     return Boolean(this.conversationDiagnostics && !this.options.boundaryCommandControl && !this.hasProtectedAgentCommands());
   }
 
-  conversationDiagnostic(clientId: string, scope: ConversationDiagnosticScope) {
+  private withConversationDiagnostics<T>(create: boolean, operation: (archive: WorkspaceConversationDiagnostics) => T): Promise<T | undefined> | undefined {
+    const diagnostics = this.conversationDiagnostics;
+    if (diagnostics instanceof WindowsConversationDiagnostics) return diagnostics.run(create, operation);
+    if (diagnostics) return Promise.resolve(operation(diagnostics));
+  }
+
+  async conversationDiagnostic(clientId: string, scope: ConversationDiagnosticScope) {
     try {
       const diagnostics = this.conversationDiagnostics, selected = this.clients.get(clientId);
       const context = this.contexts.get(scope.workspaceId);
       if (!diagnostics || !context || !selected || selected.workspaceId !== scope.workspaceId
         || context.storage.scope.authority.kind !== "local" || !this.supportsConversationDiagnostics()) return;
-      return context.storage.run(() => {
+      return await context.storage.run(async () => {
         const fence = workspaceResourceCommitGuard();
         const assertView = () => {
           fence?.();
@@ -1967,8 +1973,9 @@ export class LocalWorkspaceHost {
           if (conversation.read().sessionId !== scope.sessionId) throw new Error("Conversation diagnostic unavailable");
         };
         assertView();
-        const read = diagnostics.read(scope, { assertScope: assertView });
+        const read = await this.withConversationDiagnostics(false, archive => archive.read(scope, { assertScope: assertView }));
         if (!read) return;
+        assertView();
         const { stages } = read.record;
         const job = this.jobs.get(scope.runId);
         const active = stages.provenance?.coreInstanceId === this.runtimeStageCoreInstance && job && !job.closed
@@ -3591,6 +3598,7 @@ export class LocalWorkspaceHost {
     for (const job of this.jobs.values()) if (!job.closed) job.controller.abort();
     await Promise.all([...this.channels.values()].map(rooms => rooms.close()));
     await Promise.all([...this.jobs.values()].map(job => job.promise));
+    if (this.conversationDiagnostics instanceof WindowsConversationDiagnostics) await this.conversationDiagnostics.drain();
     for (const context of this.contexts.values()) context.boundaryAuthority?.close();
     this.boundaryReadTransports.close();
     await this.mcpOwnerReview.close();
