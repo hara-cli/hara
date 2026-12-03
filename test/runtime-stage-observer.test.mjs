@@ -100,6 +100,30 @@ test("Cursor shows paired session tool frames and leaves a missing or ambiguous 
  assert.deepEqual(toolEvents(f).filter(row => row.phase === "end").map(row => row.outcome), ["completed", "error"]);
  assert.doesNotMatch(JSON.stringify(toolEvents(f)), /PRIVATE_|github_pat_|session_private|call-[a-d]|\.env/);
 });
+
+test("Grok shows only verified ACP native tool transitions and safe single-location labels", () => {
+ const f = fixture("grok");
+ f.observer.onSpawn();
+ const accept = value => f.observer.onVerifiedGrokUpdate(value);
+ const call = (toolCallId, status, fields = {}) => ({ sessionUpdate: "tool_call", name: "read_file", status, toolCallId, ...fields });
+ const update = (toolCallId, status) => ({ sessionUpdate: "tool_call_update", status, toolCallId, rawOutput: "PRIVATE_OUTPUT" });
+ frame(f, { method: "session/update", params: { update: call("unverified-frame", "in_progress") } });
+ accept(call("mcp-shadow", "in_progress", { _meta: { "x.ai/tool": { name: "read_file", namespace: "mcp" } } }));
+ accept(call("name-in-title", "in_progress", { name: undefined, title: "read_file" }));
+ accept(call("pending", "pending", { locations: [{ path: "/absolute/project/guide.md" }], title: "PRIVATE_TITLE" }));
+ accept(update("orphan", "completed")); assert.equal(f.recorder.live(null).delivery, "buffered");
+ accept(update("pending", "in_progress"));
+ assert.deepEqual(f.recorder.live(null).active.map(row => row.targetLabel), ["guide.md"]);
+ f.advance(18);
+ accept(update("pending", "completed")); accept(update("pending", "failed"));
+ accept(call("ending-only", "failed", { locations: [{ path: "src/.ssh/id_rsa" }], rawInput: { path: "PRIVATE_ARG.md" } }));
+ accept(call("open", "in_progress", { locations: [{ path: "src/a" }, { path: "src/b" }] }));
+ f.controller.abort(); accept(update("open", "completed")); f.observer.finish(false);
+ assert.deepEqual(f.recorder.live(null).active, []);
+ assert.equal(f.recorder.live(null).steps, 3);
+ assert.deepEqual(toolEvents(f).filter(row => row.phase === "end").map(row => [row.outcome, row.durationMs]), [["completed", 18], ["error", 0]]);
+ assert.doesNotMatch(JSON.stringify(toolEvents(f)), /PRIVATE_|absolute\/project|id_rsa|mcp-shadow|ending-only/);
+});
 test("native lifecycle and completed messages never masquerade as a first token, including split JSON",()=>{
  const f=fixture();f.advance(5);f.observer.onSpawn();
  f.observer.onStdout('{"type":"thread.st');f.advance(8);f.observer.onStdout('arted","thread_id":"native-private-id","token":"PRIVATE_SECRET"}\n');

@@ -16,6 +16,7 @@ import { WorkspaceResources } from "../../dist/workspace/resources.js";
 import { WorkspaceSecureConnections } from "../../dist/workspace/secure-connections.js";
 import { MemoryCredentialVault } from "../../dist/workspace/credential-vault.js";
 import { WorkspaceSessionLease } from "../../dist/workspace/session-lease.js";
+import { RuntimeStageRecorder } from "../../dist/workspace/runtime-stage-events.js";
 import { captureWorkspaceProjectIdentity, freezeWorkspaceRunBinding, workspaceAgentBindingHash } from "../../dist/workspace/run-binding.js";
 import { createWorkspaceRunPermit, bindWorkspaceRunOptions, closeWorkspaceRunPermit, assertWorkspaceRunAdmission, workspaceRunNativeEvidence } from "../../dist/workspace/execution.js";
 import { sharedExpandedRuntimeProtection } from "../../dist/agent-runtime/expanded-policy-adapter.js";
@@ -67,8 +68,10 @@ if(id==="grok"){
  let remote,promptId;
  const finish=async()=>{
    if(mode==="native-write")try{fs.writeFileSync("native-result.txt","Synthetic native result");}catch{output({jsonrpc:"2.0",id:promptId,error:{code:-32000,message:"native write denied"}});return;}
+   if(mode==="trace-native")output({jsonrpc:"2.0",method:"session/update",params:{sessionId:"fixture-session",update:{sessionUpdate:"tool_call",toolCallId:"fixture-native-call",name:"read_file",status:"in_progress",locations:[{path:"src/README.md"}],rawInput:{secret:"PRIVATE_NATIVE_ARGS"}}}});
    const text=await callMcp(remote);
-   output({jsonrpc:"2.0",method:"session/update",params:{sessionId:"fixture-session",update:{sessionUpdate:"tool_call",title:mode==="native-write"?"write_file":"read_file",kind:mode==="native-write"?"edit":"read",status:"completed",rawInput:{secret:"PRIVATE_NATIVE_ARGS"}}}});
+   const terminalTool=mode==="trace-native"?{sessionUpdate:"tool_call_update",toolCallId:"fixture-native-call",status:"completed",rawOutput:"PRIVATE_NATIVE_OUTPUT"}:{sessionUpdate:"tool_call",title:mode==="native-write"?"write_file":"read_file",kind:mode==="native-write"?"edit":"read",status:"completed",rawInput:{secret:"PRIVATE_NATIVE_ARGS"}};
+   output({jsonrpc:"2.0",method:"session/update",params:{sessionId:"fixture-session",update:terminalTool}});
    output({jsonrpc:"2.0",method:"session/update",params:{sessionId:"fixture-session",update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text}}}});
    output({jsonrpc:"2.0",id:promptId,result:{stopReason:"end_turn"}});
  };
@@ -140,9 +143,13 @@ async function fixture(t, id, kind = "main", mode = "ok", tier = DEFAULT_TIER) {
   task.workspaceRunBinding = binding;
   const controller = new AbortController(), lease = WorkspaceSessionLease.acquire(storage, binding.sessionId); let calls = 0, wrapped = 0, closed = 0, collected = 0, owned = 0, drained = 0;
   const observations = [], liveEvidence = [];
+  const stages = mode === "trace-native" ? new RuntimeStageRecorder({ workspaceId: row.scope.workspaceId,
+    resourceGeneration: binding.agent.resourceBinding.generation, agentId: selected.agentId, sessionId: binding.sessionId,
+    runId: binding.runId, attemptId: lease.attemptId, historyStart: 0 },
+  { id, version: "1.2.3", loginSource: "host", model: null }) : undefined;
   const permit = createWorkspaceRunPermit({ binding, catalog, resources, storage, connections, lease, cwd: project, signal: controller.signal,
     provider: { id: "openai", model: binding.connection.model, async turn() { throw Error("provider fallback forbidden"); } },
-    toolNames: ["agent_list"], usage: { modelCalls: 0, toolCalls: 0, inputTokens: 0, outputTokens: 0 }, updateUsage() {} });
+    toolNames: ["agent_list"], usage: { modelCalls: 0, toolCalls: 0, inputTokens: 0, outputTokens: 0 }, updateUsage() {}, runtimeStages: stages });
   t.after(async () => { controller.abort(); await closeWorkspaceRunPermit(permit); });
   const options = bindWorkspaceRunOptions(permit, { ctx: { cwd: project, sessionId: binding.sessionId, sandbox: "off" },
     signal: controller.signal, approval: "auto-edit", approvalChannel: true, confirm: async () => false, hooks: false,
@@ -177,7 +184,7 @@ async function fixture(t, id, kind = "main", mode = "ok", tier = DEFAULT_TIER) {
   };
   const history = [{ role: "user", content: "List colleagues" }];
   const run = protect => storage.run(() => runConfiguredAgent(history, options, new AgentRuntimeRegistry(undefined, installer, models, undefined, protect ?? tracedProtection)));
-  return { id, run, testProtector, history, argv, project, originalCursor, binding, liveEvidence,
+  return { id, run, testProtector, history, argv, project, originalCursor, binding, liveEvidence, stages,
     evidence: () => workspaceRunNativeEvidence(permit), models, installer, observations, controller,
     state: () => ({ calls, wrapped, closed, collected, owned, drained }) };
 }
@@ -185,6 +192,18 @@ async function fixture(t, id, kind = "main", mode = "ok", tier = DEFAULT_TIER) {
 /** Partition the unchanged case matrix by runtime; keep original assertions and 120s file deadline. */
 export function registerExpandedRuntimeIntegration(selected) {
   assert.ok(["copilot", "cursor", "grok"].includes(selected));
+
+if (selected === "grok") test("Grok ACP through the protected run adapter records a native step and a separate governed MCP call", async t => {
+  const f = await fixture(t, "grok", "main", "trace-native"), result = await f.run(f.testProtector);
+  assert.equal(result.status, "completed", result.error);
+  const trace = f.stages.live(null);
+  assert.equal(trace.delivery, "live");
+  const native = trace.report.events.filter(row => row.kind === "tool_call" && row.source === "native_event");
+  assert.deepEqual(native.map(row => [row.phase, row.toolName, row.targetLabel, row.outcome]),
+    [["start", "read_file", "README.md", null], ["end", "read_file", "README.md", "completed"]]);
+  assert.equal(f.state().calls, 1);
+  assert.doesNotMatch(JSON.stringify(trace), /PRIVATE_NATIVE_|fixture-native-call|src\//);
+});
 
 for (const id of [selected]) for (const kind of ["main", "colleague"])
   test(id + " " + kind + " reaches the governed Hara MCP bridge with only a fake host login", async t => {

@@ -18,16 +18,23 @@ const cursorNames = new Map([
   ["readToolCall", "read_file"], ["writeToolCall", "write_file"], ["editToolCall", "edit_file"],
   ["listToolCall", "ls"], ["grepToolCall", "workspace_search"], ["shellToolCall", "shell"],
 ]);
+const grokNames = new Map([
+  ["read_file", "read_file"], ["write_file", "write_file"], ["edit_file", "edit_file"], ["list_dir", "ls"],
+  ["grep", "workspace_search"], ["shell", "shell"], ["bash", "bash"],
+]);
 const haraTool = (name: string) => /^(?:mcp__)?hara(?:_|[./:])/i.test(name);
+const targetLabel = (name: string | undefined, path: unknown) =>
+  name && typeof path === "string" && !path.includes("\uFFFD") ? runtimeToolTargetLabel(name, { path }) : undefined;
 
 /** Display metadata only. The adapter's tool policy and completion checks remain authoritative. */
 export function createNativeToolStages(recorder: RuntimeStageRecorder | undefined, runtime: string) {
-  if (!recorder || runtime !== "opencode" && runtime !== "copilot" && runtime !== "cursor") return;
+  if (!recorder || !["opencode", "copilot", "cursor", "grok"].includes(runtime)) return;
   let sessionId: string | undefined;
   const calls = new Map<string, { end: EndTool | null; variant?: string }>();
+  const pendingGrok = new Map<string, { name: string; label?: string }>();
   const start = (id: unknown, name: string | undefined, path: unknown, variant?: string) => {
     if (!wireId(id) || calls.has(id) || calls.size >= MAX_OBSERVED_TOOLS) return;
-    const label = name && typeof path === "string" && !path.includes("\uFFFD") ? runtimeToolTargetLabel(name, { path }) : undefined;
+    const label = targetLabel(name, path);
     const end = recorder.beginEvent("tool_call", { source: "native_event",
       ...(name ? { toolName: name } : {}), ...(label ? { targetLabel: label } : {}) });
     calls.set(id, { end, variant });
@@ -42,6 +49,34 @@ export function createNativeToolStages(recorder: RuntimeStageRecorder | undefine
   };
   return {
     frame(value: Record<string, unknown>) {
+      if (runtime === "grok") {
+        // The ACP adapter delivers only notifications for its active, verified session.
+        const id = value.toolCallId, status = value.status;
+        if (!wireId(id)) return;
+        if (value.sessionUpdate === "tool_call") {
+          const native = record(record(value._meta)?.["x.ai/tool"]);
+          const rawName = native?.name ?? value.name;
+          if (typeof rawName !== "string" || native?.namespace != null && native.namespace !== "grok_build") return;
+          const name = grokNames.get(rawName);
+          if (!name || calls.has(id) || pendingGrok.has(id) || calls.size + pendingGrok.size >= MAX_OBSERVED_TOOLS) return;
+          const path = Array.isArray(value.locations) && value.locations.length === 1 ? record(value.locations[0])?.path : undefined;
+          if (status === "pending" || status == null) {
+            pendingGrok.set(id, { name, label: targetLabel(name, path) });
+            return;
+          }
+          if (status !== "in_progress" && status !== "completed" && status !== "failed") return;
+          start(id, name, path);
+        } else if (value.sessionUpdate === "tool_call_update") {
+          if (status !== "in_progress" && status !== "completed" && status !== "failed") return;
+          const pending = pendingGrok.get(id);
+          if (pending) {
+            pendingGrok.delete(id);
+            start(id, pending.name, pending.label);
+          }
+        } else return;
+        if (status === "completed" || status === "failed") settle(id, status === "completed");
+        return;
+      }
       if (runtime === "cursor") {
         if (value.checkpoint === true || value.agentId !== undefined || value.agent_id != null) return;
         if (value.type === "system" && value.subtype === "init" && wireId(value.session_id)) sessionId ??= value.session_id;
@@ -87,6 +122,6 @@ export function createNativeToolStages(recorder: RuntimeStageRecorder | undefine
       start(part.id, openCodeNames.get(part.tool), record(state.input)?.filePath);
       settle(part.id, state.status === "completed");
     },
-    close() { for (const call of calls.values()) call.end?.(null); calls.clear(); },
+    close() { for (const call of calls.values()) call.end?.(null); calls.clear(); pendingGrok.clear(); },
   };
 }

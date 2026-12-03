@@ -134,9 +134,11 @@ for (const id of ids) test(id + " diagnostic and first-output stage use closed m
   assert.equal(JSON.parse(diagnostic.split("=")[1]).extensionsIsolation, "inherited");
   const marks = [], recorder = { beginEvent() { return () => {}; }, mark(kind, source) { marks.push([kind, source]); } };
   const observer = createRuntimeStageProcessObserver(recorder, id, new AbortController().signal); observer.onSpawn();
-  const frame = id === "copilot" ? { type: "assistant.message", data: { content: "fixture" } } : id === "cursor"
-    ? { type: "assistant", message: { content: [{ type: "text", text: "fixture" }] } } : { method: "session/update", params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "fixture" } } } };
-  observer.onStdout(JSON.stringify(frame) + "\n"); observer.finish(true); assert.ok(marks.some(([kind]) => kind === "first_output"));
+  const frame = id === "copilot" ? { type: "assistant.message", data: { content: "fixture" } }
+    : { type: "assistant", message: { content: [{ type: "text", text: "fixture" }] } };
+  if (id === "grok") observer.onVerifiedGrokUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "fixture" } });
+  else observer.onStdout(JSON.stringify(frame) + "\n");
+  observer.finish(true); assert.ok(marks.some(([kind]) => kind === "first_output"));
 });
 
 test("native scheduling/wakeup/background tools are refused, while Hara Scheduler stays governed", () => {
