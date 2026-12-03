@@ -38,13 +38,14 @@ export function claimWorkspaceFileLinkNativePipe(fd: typeof WORKSPACE_FILE_LINK_
     copy = openSync(`/dev/fd/${fd}`, constants.O_WRONLY | DARWIN_O_CLOEXEC);
     const current = fstatSync(copy, { bigint: true });
     if (!current.isFIFO() || inherited.dev !== current.dev || inherited.ino !== current.ino) throw new Error();
+    // Darwin can report the runtime's kqueue as a FIFO when no writer was inherited.
+    closePipeFd(fd);
     return { close, write(frame) {
       if (copy === undefined) return false;
       try { return writeSync(copy, frame) === frame.length; }
       finally { close(); }
     } };
   } catch { close(); return; }
-  finally { closePipeFd(fd); }
 }
 
 function rootIdentity(path: string) {

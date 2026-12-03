@@ -15,12 +15,13 @@ const onMac = { skip: process.platform !== "darwin", timeout: 45_000 };
 const statusPath = "/workspace-file-links/native-v1/status";
 const cwd = fileURLToPath(new URL("..", import.meta.url));
 const loaders = process.execArgv.flatMap((flag, index) => flag === "--require" ? [flag, process.execArgv[index + 1]] : []);
-const bootstrap = `
+const bootstrap = (expectInheritedFifo) => `
   import { fstatSync } from "node:fs";
   import { registerHooks } from "node:module";
   function statFd3() { try { return fstatSync(3, { bigint: true }); } catch { return undefined; } }
   const inherited = statFd3();
-  if (inherited?.isFIFO() && process.argv.includes("--file-links-native-fd")) {
+  if (${expectInheritedFifo}) {
+    if (!inherited?.isFIFO()) throw new Error("The fixture must inherit its FIFO writer");
     registerHooks({ resolve(specifier, context, nextResolve) {
       if (specifier === "../serve/local-workspace.js") {
         const current = statFd3();
@@ -48,10 +49,11 @@ function fixture(t) {
 }
 
 async function launch(value, { optIn = true, descriptor } = {}) {
-  const args = [...loaders, "--input-type=module", "--eval", bootstrap, "workspace", "serve", "--root", value.root, "--port", "0"];
+  const useFifo = optIn && descriptor === undefined;
+  const args = [...loaders, "--input-type=module", "--eval", bootstrap(useFifo), "workspace", "serve", "--root", value.root, "--port", "0"];
   if (optIn) args.push("--file-links-native-fd", "3");
   let readEnd, writeEnd;
-  if (optIn && descriptor === undefined) {
+  if (useFifo) {
     // libuv's "pipe" can be a socketpair. A private FIFO gives the child the same descriptor type as Rust's pipe(2).
     const fifo = join(mkdtempSync(join(value.directory, "pipe-")), "offer");
     execFileSync("/usr/bin/mkfifo", ["-m", "600", fifo]);
@@ -197,4 +199,10 @@ test("ordinary launches and non-pipe descriptors do not offer a native credentia
   const socketpair = await launch(value, { descriptor: "pipe" });
   assert.deepEqual(await socketpair.stop(), [0, null]);
   assert.equal(socketpair.frame, "");
+});
+
+test("an opt-in without an inherited writer leaves the runtime's fd 3 intact through SIGTERM", onMac, async t => {
+  const started = await launch(fixture(t), { descriptor: "ignore" });
+  assert.deepEqual(await started.stop(), [0, null], started.output.stderr);
+  assert.equal(started.frame, "");
 });
