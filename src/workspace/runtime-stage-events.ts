@@ -266,7 +266,7 @@ export class RuntimeStageRecorder {
     this.append({ kind: "retry", phase: "mark", offsetMs: this.offset(), durationMs: null, call: null, toolName: null, outcome: null, source: "host", errorKind: error, ...rateLimit });
   }
   beginEvent(kind: SpanKind, input: { call?: number; toolName?: string; source?: RuntimeStageSource; targetLabel?: string; command?: boolean } = {}):
-    (outcome?: RuntimeStageOutcome | null, error?: RuntimeStageErrorKind | null) => void {
+    (outcome?: RuntimeStageOutcome | null, error?: RuntimeStageErrorKind | null) => number | undefined {
     if (this.closed) return () => {};
     if (!spanKinds.includes(kind) || !plain(input) || Object.keys(input).some(key => !["call", "toolName", "source", "targetLabel", "command"].includes(key))
       || input.call !== undefined && (!integer(input.call) || input.call === 0)
@@ -287,7 +287,7 @@ export class RuntimeStageRecorder {
       this.active.set(event.seq, { event, lastActivityMs: started, quietAfterMs });
     }
     let ended = false;
-    return (outcome = "completed", error = null): void => {
+    return (outcome = "completed", error = null): number | undefined => {
       if (ended || this.closed) return;
       if (outcome !== null && !outcomes.includes(outcome)) return invalid();
       ended = true;
@@ -295,8 +295,8 @@ export class RuntimeStageRecorder {
       if (event) this.active.delete(event.seq);
       // The transport closed without an observed tool result. Retain the start and clear its live state.
       if (outcome === null) return;
-      this.append({ kind, phase: "end", offsetMs, durationMs: offsetMs - started, call, toolName: name, ...target,
-        outcome, source: origin, errorKind: error === null ? null : errorKind(error) ? error : "runtime_failed" });
+      return this.append({ kind, phase: "end", offsetMs, durationMs: offsetMs - started, call, toolName: name, ...target,
+        outcome, source: origin, errorKind: error === null ? null : errorKind(error) ? error : "runtime_failed" })?.seq;
     };
   }
   noteModelActivity(): void {

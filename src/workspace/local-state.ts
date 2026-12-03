@@ -1,6 +1,6 @@
 // Host-private primitives for the opt-in local Workspace lane. Never resolve HOME or cwd here.
 import { join } from "node:path";
-import { withPrivateStateLockSync, writePrivateStateFileSync } from "../security/private-state.js";
+import { removePrivateStateFile, withPrivateStateLockSync, writePrivateStateFileSync } from "../security/private-state.js";
 import {
   currentWorkspaceResourceBinding, inspectWorkspaceResourceFile, workspaceResourceCommitGuard,
   workspaceStateHome, type WorkspaceResourceStorage, type WorkspaceResourceBinding,
@@ -42,10 +42,10 @@ export function deepFreeze<T>(value: T): Readonly<T> {
 export class WorkspaceJsonState<T> {
   private validationBinding?: Readonly<WorkspaceResourceBinding>;
   constructor(readonly storage: WorkspaceResourceStorage, private readonly filename: string,
-    private readonly parse: (value: unknown) => T, private readonly empty: () => T) {
+    private readonly parse: (value: unknown) => T, private readonly empty: () => T, private readonly maxBytes = 4 * 1024 * 1024) {
     if (!/^[a-z][a-z0-9-]{0,79}\.json$/.test(filename)) throw new Error("invalid private Workspace state filename");
   }
-  private file() { return inspectWorkspaceResourceFile(join(workspaceStateHome(), ".hara", this.filename), 4 * 1024 * 1024); }
+  private file() { return inspectWorkspaceResourceFile(join(workspaceStateHome(), ".hara", this.filename), this.maxBytes); }
   /** JSON validators compare provenance with this original structural tuple, not a new authority
    * grant. The actual file read/write and enclosing storage operation keep their fresh fences.
    * Clear synchronously even if a validator throws/returns a Promise; no fact survives an await. */
@@ -66,7 +66,7 @@ export class WorkspaceJsonState<T> {
     const file = this.file();
     return { file, value: this.decode(file.snapshot) };
   }
-  read(): T { return this.storage.readJson(this.filename, snapshot => structuredClone(this.decode(snapshot))); }
+  read(): T { return this.storage.readJson(this.filename, snapshot => structuredClone(this.decode(snapshot)), this.maxBytes); }
   /** Read-only absence observations serialize with the SAME CAS lock; no revision/file write. */
   withReadLock<R>(read: () => R): R {
     return this.storage.run(() => withPrivateStateLockSync(workspaceStateHome(), [], this.filename.slice(0, -5), () => {
@@ -85,13 +85,23 @@ export class WorkspaceJsonState<T> {
       const changed = { ...change(value), revision: expectedRevision + 1 };
       const next = this.validate(() => this.parse(changed));
       const result = JSON.stringify(next) + "\n";
-      if (Buffer.byteLength(result) > 4 * 1024 * 1024) throw new Error("Workspace state is full");
+      if (Buffer.byteLength(result) > this.maxBytes) throw new Error("Workspace state is full");
       const assertResource = workspaceResourceCommitGuard();
       writePrivateStateFileSync(file, result, {
         ...(file.snapshot ? { expectedText: file.snapshot.text } : { expectedMissing: true }),
         assertCurrent() { assertResource?.(); file.assertCurrent(); },
       });
       return structuredClone(next);
+    }));
+  }
+  /** Use only for optional state whose owning record was removed. */
+  remove(): void {
+    this.storage.run(() => withPrivateStateLockSync(workspaceStateHome(), [], this.filename.slice(0, -5), () => {
+      const file = this.file();
+      if (!file.snapshot) return;
+      workspaceResourceCommitGuard()?.();
+      file.assertCurrent();
+      removePrivateStateFile(file.path, file.snapshot, file.directory);
     }));
   }
   binding() {

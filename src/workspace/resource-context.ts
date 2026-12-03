@@ -413,7 +413,7 @@ export class WorkspaceResourceStorage {
   /** Host-private single JSON read. The mapper is synchronous validation only: return data only
    * after fresh scope/authority checks around the verified open/read and mapper. This avoids
    * re-entering the whole scope merely to project a path inside another read wrapper. */
-  readJson<T>(filename: string, decode: (snapshot: ReturnType<typeof readPrivateStateFileSnapshotSync>) => T): T {
+  readJson<T>(filename: string, decode: (snapshot: ReturnType<typeof readPrivateStateFileSnapshotSync>) => T, maxBytes = 4 * 1024 * 1024): T {
     if (!/^[a-z][a-z0-9-]{0,79}\.json$/.test(filename)) throw new Error("invalid private Workspace state filename");
     const context = this.context;
     if (!context) throw new Error("Workspace resources are not initialized");
@@ -424,7 +424,7 @@ export class WorkspaceResourceStorage {
       // framed: the enclosing run() fences fully before it returns anything to its own caller.
       const file = bindResourceFile(join(context.home, ".hara", filename));
       try {
-        const snapshot = readPrivateStateFileSnapshotSync(file.path, 4 * 1024 * 1024);
+        const snapshot = readPrivateStateFileSnapshotSync(file.path, maxBytes);
         assertPrivateStateDirectory(file.directory);
         const result = decode(snapshot);
         if (result !== null && (typeof result === "object" || typeof result === "function")

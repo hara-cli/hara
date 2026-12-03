@@ -21,6 +21,8 @@ import { createPiReplyPreview } from "../agent-runtime/assistant-preview.js";
 import { MessageTimingRecorder, type MessageTimingIdentity, type MessageTimingInput, type MessageTimingReport } from "./message-timing.js";
 import { WorkspaceMessageTimingStore } from "./message-timing-store.js";
 import { WindowsConversationDiagnostics, WorkspaceConversationDiagnostics, type ConversationDiagnosticScope } from "./conversation-diagnostics.js";
+import { isConversationWorkV1, observeWorkRead, workProjectKey, WorkspaceChatWorkCollector, type ConversationWorkV1, type WorkToolDetail } from "./chat-work.js";
+import { WorkspaceChatWorkStore } from "./chat-work-store.js";
 import { connectionForObjective } from "./connection-effort.js";
 import { queryConnectionCatalog, type ConnectionCatalogQuery } from "./connection-catalog.js";
 import { WorkspaceMcpOwnerReview, type McpOwnerContext } from "./extension-owner-review.js";
@@ -65,7 +67,7 @@ import { WorkspaceRequestJournal, type WorkspaceRequestOrigin } from "./request-
 import { openLocalWorkspaceDevRoot } from "./local-dev-root.js";
 import { localWorkspaceFileTools, withWorkspaceToolReceipts } from "./local-tools.js";
 import { WorkspaceFolderGrants } from "./folder-grants.js";
-import { workspaceFileLinkMessageRef, workspaceSavedFileLinkCandidates, type WorkspaceFileLinkMessageRef } from "./file-link-source.js";
+import { workspaceFileLinkMessageRef, workspaceSavedFileLinkCandidates, type WorkspaceFileLinkMessageRef, type WorkspaceFileLinkSource, type WorkspaceWorkCardLinkRef } from "./file-link-source.js";
 import { isWorkspaceOpenedFileLink, WorkspaceFileLinkTickets, type WorkspaceFileLinkBasis, type WorkspaceFileLinkView } from "./file-link-tickets.js";
 import { WorkspaceFolderAccess, type FolderAccessDecision } from "./folder-access.js";
 import { createWorkspaceSyntheticProvider, SYNTHETIC_CONNECTION } from "./synthetic-provider.js";
@@ -211,6 +213,7 @@ interface LocalJob {
   receipts?: WorkspaceContextReceipts;
   messageTiming?: MessageTimingRecorder;
   runtimeStages?: RuntimeStageRecorder; stageStore?: WorkspaceRuntimeStageStore; stageSavedAt?: number;
+  chatWork?: { collector: WorkspaceChatWorkCollector; historyStart: number };
   stageSavePending?: { report: RuntimeStageReport; handle: ReturnType<typeof setImmediate> };
   interaction?: WorkspaceUserInteraction;
   startContext?: ReturnType<typeof prepareWorkspaceStartContext>;
@@ -256,6 +259,8 @@ export class LocalWorkspaceHost {
   private readonly mcpOwnerReview: WorkspaceMcpOwnerReview;
   private readonly clients = new Map<string, { workspaceId: string | null; agentId: string | null; channelId?: string; epoch: number }>();
   private readonly fileLinkTickets = new WorkspaceFileLinkTickets();
+  private readonly chatWorkClients = new Set<string>();
+  private readonly chatWorkLinkViews = new Map<string, Map<string, { view: WorkspaceFileLinkView; indexes: Set<number> }>>();
   private readonly channels = new Map<string, WorkspaceLocalChannels>();
   private closing = false;
   private updateLease: { clientId: string; id: string } | null = null;
@@ -842,8 +847,18 @@ export class LocalWorkspaceHost {
     return workspaceFileLinkMessageRef(this.fileLinkConversation(view).conversation.history, historyIndex);
   }
 
-  private fileLinkTarget(view: WorkspaceFileLinkView, source: WorkspaceFileLinkMessageRef, start: number, actualPath?: string) {
+  private fileLinkTarget(view: WorkspaceFileLinkView, source: WorkspaceFileLinkSource, start: number, actualPath?: string) {
     const { conversation, agentEpoch, grants } = this.fileLinkConversation(view);
+    if ("attemptId" in source) {
+      if (!this.chatWorkClients.has(view.clientId)) throw new Error("Workspace file link unavailable");
+      const card = new WorkspaceChatWorkStore(this.context(view.workspaceId).storage, view.agentId, view.sessionId).read(source.attemptId, conversation.history);
+      const proof = card?.tools.find(tool => tool.endSeq === source.index)?.file;
+      if (!proof || card?.reply.digest !== source.digest || card.agentEpoch !== agentEpoch) throw new Error("Workspace file link unavailable");
+      const target = grants.workFileLinkTarget(view.agentId, proof.ref.root, proof.ref.rel);
+      if (!target || canonical(target.proof) !== canonical(proof) || actualPath !== undefined && actualPath !== target.path)
+        throw new Error("Workspace file link unavailable");
+      return { candidate: { path: target.path, line: 1, start, end: start + 1 }, agentEpoch, grant: target.grant, proof };
+    }
     const candidate = workspaceSavedFileLinkCandidates(conversation.history, source).find(row => row.start === start);
     if (!candidate || (actualPath !== undefined && actualPath !== candidate.path)) throw new Error("Workspace file link unavailable");
     const grant = grants.fileLinkTarget(view.agentId, actualPath ?? candidate.path);
@@ -851,18 +866,19 @@ export class LocalWorkspaceHost {
     return { candidate, agentEpoch, grant };
   }
 
-  prepareFileLink(view: WorkspaceFileLinkView, source: WorkspaceFileLinkMessageRef, start: number) {
+  prepareFileLink(view: WorkspaceFileLinkView, source: WorkspaceFileLinkSource, start: number) {
     const { candidate, agentEpoch, grant } = this.fileLinkTarget(view, source, start);
     return { ...grant, agentEpoch, start: candidate.start, end: candidate.end, line: candidate.line };
   }
 
-  registerFileLink(view: WorkspaceFileLinkView, source: WorkspaceFileLinkMessageRef, start: number,
+  registerFileLink(view: WorkspaceFileLinkView, source: WorkspaceFileLinkSource, start: number,
     basis: WorkspaceFileLinkBasis, observed: unknown, expires?: number) {
     const savedSource = Object.freeze({ ...source });
-    const { candidate, agentEpoch, grant } = this.fileLinkTarget(view, savedSource, start);
+    const { candidate, agentEpoch, grant, proof } = this.fileLinkTarget(view, savedSource, start);
     if (basis.agentEpoch !== agentEpoch || basis.grantId !== grant.grantId || basis.grantRevision !== grant.grantRevision || !isWorkspaceOpenedFileLink(observed)
       || observed.actualPath !== candidate.path || observed.rootDevice !== grant.rootDevice || observed.rootInode !== grant.rootInode
-      || observed.volumeId !== grant.volumeId) throw new Error("Workspace file link unavailable");
+      || observed.volumeId !== grant.volumeId || proof && (observed.leafDevice !== proof.leafDevice || observed.leafInode !== proof.leafInode
+        || observed.modifiedNs !== proof.modifiedNs || observed.changedNs !== proof.changedNs)) throw new Error("Workspace file link unavailable");
     return this.fileLinkTickets.register({ ...view, messageDigest: savedSource.digest, grantId: grant.grantId, grantRevision: grant.grantRevision },
       { root: grant.root, components: grant.components, line: candidate.line, expected: observed }, (_phase, scope, actualPath) => {
         const current = this.fileLinkTarget(scope, savedSource, start, actualPath);
@@ -874,7 +890,83 @@ export class LocalWorkspaceHost {
   issueFileLink(view: WorkspaceFileLinkView, linkId: string) { return this.fileLinkTickets.issue(linkId, view); }
   openFileLink(view: WorkspaceFileLinkView, ticketId: string) { return this.fileLinkTickets.open(ticketId, view); }
   confirmFileLink(view: WorkspaceFileLinkView, ticketId: string, observed: unknown) { this.fileLinkTickets.confirm(ticketId, view, observed); }
-  invalidateFileLinkView(clientId: string): void { this.fileLinkTickets.invalidate(scope => scope.clientId === clientId); }
+  invalidateFileLinkView(clientId: string): void {
+    this.chatWorkLinkViews.delete(clientId);
+    this.fileLinkTickets.invalidate(scope => scope.clientId === clientId);
+  }
+
+  supportsChatWork(): boolean {
+    if (this.options.mode !== "workspace" || this.options.boundaryTransports || this.options.boundaryCommandControl) return false;
+    try { return !this.hasProtectedAgentCommands(); } catch { return false; }
+  }
+
+  setChatWorkCapability(clientId: string, enabled: boolean): void {
+    if (enabled) this.chatWorkClients.add(clientId);
+    else {
+      this.chatWorkClients.delete(clientId);
+      this.chatWorkLinkViews.delete(clientId);
+      for (const job of this.jobs.values()) if (job.clientId === clientId) job.chatWork?.collector.discard();
+    }
+  }
+
+  conversationWork(clientId: string, scope: Omit<ConversationDiagnosticScope, "channelId"> & { historyIndex: number }, fileLinks: boolean): ConversationWorkV1 | null {
+    try {
+      if (!this.chatWorkClients.has(clientId) || !this.supportsChatWork() || this.closing || this.updateLease) return null;
+      const view = this.selectedFileLinkView(clientId, { workspaceId: scope.workspaceId, generation: scope.resourceGeneration,
+        agentId: scope.agentId, sessionId: scope.sessionId });
+      const context = this.context(scope.workspaceId);
+      if (context.storage.scope.authority.kind !== "local") return null;
+      const result = context.storage.run(() => {
+        this.assertGeneration(scope.workspaceId, view.generation);
+        const agent = context.resources.agents.get(scope.agentId);
+        if (agent?.state !== "active") return null;
+        const conversation = new WorkspaceConversationStore(context.storage, agent.agentId).read();
+        if (conversation.sessionId !== scope.sessionId) return null;
+        const card = new WorkspaceChatWorkStore(context.storage, agent.agentId, conversation.sessionId).read(scope.attemptId, conversation.history);
+        if (!card || card.runId !== scope.runId || card.reply.historyIndex !== scope.historyIndex || card.agentEpoch !== agent.agentEpoch) return null;
+        const report = new WorkspaceRuntimeStageStore(context.storage, scope.sessionId, scope.agentId).list()
+          .find(row => row.attemptId === scope.attemptId && row.runId === scope.runId && row.state !== "running");
+        const ended = new Set(report?.events.filter(row => row.kind === "tool_call" && row.phase === "end"
+          && row.outcome === "completed" && row.source === "host").map(row => row.seq));
+        const tools: WorkToolDetail[] = [];
+        for (const tool of card.tools) {
+          if (!ended.has(tool.endSeq)) continue;
+          const proof = tool.file;
+          const target = proof && fileLinks && agent.runtime.id === "pi" && agent.kind === "colleague"
+            ? context.folderGrants?.workFileLinkTarget(agent.agentId, proof.ref.root, proof.ref.rel) : undefined;
+          const ref = target && canonical(target.proof) === canonical(proof) ? proof?.ref : undefined;
+          if (ref || tool.query) tools.push({ endSeq: tool.endSeq, ...(ref ? { ref } : {}), ...(tool.query ? { query: tool.query } : {}) });
+        }
+        const workRoot = card.changeSet ? workProjectKey(captureWorkspaceProjectIdentity(this.runProject(context, agent, conversation, false))) : undefined;
+        const changeSet = card.changeSet?.files.every(file => file.root === workRoot) ? card.changeSet : undefined;
+        this.selectedFileLinkView(clientId, view, view.viewEpoch);
+        const result: ConversationWorkV1 = { version: 1, attemptId: scope.attemptId, tools, ...(changeSet ? { changeSet } : {}) };
+        return (tools.length || changeSet) && isConversationWorkV1(result) ? result : null;
+      });
+      const indexes = result?.tools.filter(tool => tool.ref).map(tool => tool.endSeq) ?? [];
+      if (indexes.length) {
+        let views = this.chatWorkLinkViews.get(clientId);
+        if (!views) this.chatWorkLinkViews.set(clientId, views = new Map());
+        views.set(scope.attemptId, { view, indexes: new Set(indexes) });
+        while (views.size > MAX_RUNTIME_STAGE_REPORTS) views.delete(views.keys().next().value!);
+      } else this.chatWorkLinkViews.get(clientId)?.delete(scope.attemptId);
+      return result;
+    } catch { return null; }
+  }
+
+  chatWorkReference(clientId: string, attemptId: string, index: number): string | null {
+    try {
+      const selection = this.chatWorkLinkViews.get(clientId)?.get(attemptId);
+      if (!selection?.indexes.has(index)) return null;
+      const { view } = selection;
+      const { conversation } = this.fileLinkConversation(view);
+      const card = new WorkspaceChatWorkStore(this.context(view.workspaceId).storage, view.agentId, view.sessionId).read(attemptId, conversation.history);
+      if (!card) return null;
+      const source: WorkspaceWorkCardLinkRef = { attemptId, kind: "tool", index, digest: card.reply.digest };
+      this.fileLinkTarget(view, source, 0);
+      return this.fileLinkTickets.referencesFor(view, source, [{ start: 0, end: 1 }])[0]?.referenceId ?? null;
+    } catch { return null; }
+  }
 
   list() {
     const value = this.catalog.read();
@@ -962,7 +1054,7 @@ export class LocalWorkspaceHost {
   setExtensionOwnerReviewCapability(clientId: string, supported: boolean): void {
     if (supported) this.ownerReviewClients.add(clientId); else { this.ownerReviewClients.delete(clientId); this.mcpOwnerReview.dismiss(clientId); }
   }
-  disconnect(clientId: string): void { this.invalidateFileLinkView(clientId); this.setLiveTraceCapability(clientId, false); this.setPausedCloseoutCapability(clientId, false); this.setFolderAccessCapability(clientId, false); this.previewClients.delete(clientId); this.ownerReviewClients.delete(clientId); this.extensionClients.delete(clientId); this.dismissApprovals(clientId); this.clients.delete(clientId); if (this.updateLease?.clientId === clientId) this.updateLease = null; }
+  disconnect(clientId: string): void { this.invalidateFileLinkView(clientId); this.setChatWorkCapability(clientId, false); this.setLiveTraceCapability(clientId, false); this.setPausedCloseoutCapability(clientId, false); this.setFolderAccessCapability(clientId, false); this.previewClients.delete(clientId); this.ownerReviewClients.delete(clientId); this.extensionClients.delete(clientId); this.dismissApprovals(clientId); this.clients.delete(clientId); if (this.updateLease?.clientId === clientId) this.updateLease = null; }
   private localChannels(workspaceId: string) {
     const context = this.context(workspaceId);
     let rooms = this.channels.get(workspaceId);
@@ -1146,7 +1238,11 @@ export class LocalWorkspaceHost {
       if (access?.taskGrant(change.grantId)) {
         if (store.list(agentId).revision !== change.expectedRevision) throw new Error("Workspace folder grants changed; refresh the list");
         access.removeTaskGrant(change.grantId);
-      } else store.remove(agentId, change.grantId, change.expectedRevision);
+      } else {
+        store.remove(agentId, change.grantId, change.expectedRevision);
+        try { new WorkspaceConversationStore(context.storage, agentId).removeChatWorkGrant(change.grantId); }
+        catch { /* Grant revocation is authoritative; stale proofs will still never pass read-back. */ }
+      }
     }
     if (change) this.changed(workspaceId, agentId);
     const kept = store.list(agentId);
@@ -2488,7 +2584,14 @@ export class LocalWorkspaceHost {
       read: (id: string, path: string) => {
         const fence = (file: string) => { assertCurrent(); assertAgentBoundaryFileAccess(file, "read"); };
         const grant = access?.taskGrant(id);
-        return grant ? store.readConfirmed(grant, path, fence) : store.read(agent.agentId, id, path, fence);
+        if (grant) return store.readConfirmed(grant, path, fence);
+        const before = job.chatWork && store.workFileLinkTarget(agent.agentId, id, path)?.proof;
+        const snapshot = store.read(agent.agentId, id, path, fence);
+        if (before && snapshot) observeWorkRead(() => {
+          const after = store.workFileLinkTarget(agent.agentId, id, path)?.proof;
+          if (after && canonical(after) === canonical(before) && String(snapshot.dev) === after.leafDevice && String(snapshot.ino) === after.leafInode) return after;
+        });
+        return snapshot;
       },
     } : undefined;
     const tools = [...(job.extensionAttempt?.tools ?? []), ...localWorkspaceFileTools(job.binding.project.root, assertCurrent, { legacyProject: job.context.project,
@@ -3134,6 +3237,13 @@ export class LocalWorkspaceHost {
       const owned = job, tree = new WorkspaceTreeBudget(context.storage, binding.lineage.rootRunId ?? binding.runId, binding.budget, binding.lineage.depth === 1);
       const liveContentView = !parent && !parentSignal && !scheduledConnection && !commandExecution && !this.realKey
         && origin.source === "ui" && origin.channel === "rpc" && this.liveTraceViewCurrent(owned);
+      const selected = this.clients.get(clientId);
+      if (!parent && !parentSignal && !scheduledConnection && !commandExecution && !channel && !followUpQuestion && !this.realKey
+        && origin.source === "ui" && origin.channel === "rpc" && this.chatWorkClients.has(clientId)
+        && context.storage.scope.authority.kind === "local" && selected?.workspaceId === workspaceId && selected.agentId === agentId
+        && !selected.channelId && selected.epoch === selectionEpoch && this.supportsChatWork()) {
+        owned.chatWork = { collector: new WorkspaceChatWorkCollector(binding.project, connection.apiKey), historyStart: value.history.length };
+      }
       if (liveContentView && (binding.agent.runtimeId === "codex" || binding.agent.runtimeId === "pi")
         && reasoningSummaryPreference && this.reasoningSummaryClients.get(clientId) === reasoningSummaryPreference) owned.reasoningSummary = new LiveReasoningSummary();
       const livePlanAdmitted = liveContentView && binding.agent.runtimeId === "kimi" && livePlanSubscription
@@ -3201,7 +3311,7 @@ export class LocalWorkspaceHost {
         } : undefined,
         onRateLimit: !parent && !channel && !scheduledConnection && !commandExecution && !this.realKey && binding.budget.mode === "interactive"
           && origin.source === "ui" && origin.channel === "rpc" ? (outcome, observedAt, replaySafe) => this.waitForRateLimit(owned, outcome, observedAt, replaySafe) : undefined,
-        runtimeStages: owned.runtimeStages, messageTiming: owned.messageTiming,
+        runtimeStages: owned.runtimeStages, chatWork: owned.chatWork?.collector, messageTiming: owned.messageTiming,
         onNativeRisks: events => {
           owned.lease.assertCurrent();
           new WorkspaceNativeRiskStore(context.storage, agentId, store.sessionId).save(binding.runId, events);
@@ -3475,6 +3585,7 @@ export class LocalWorkspaceHost {
         job.runtimeStages?.finish(state, state === "error" ? runtimeStageErrorKind(job.outcome?.status === "error" ? job.outcome.error : job.error) : undefined);
         this.saveRuntimeStages(job, true, drained);
       } catch { /* A diagnostic failure never rewrites the task outcome. */ }
+      this.saveChatWork(job, drained);
       if (job.liveTraceTimer) {
         clearInterval(job.liveTraceTimer);
         this.publishLiveTrace(job);
@@ -3486,6 +3597,26 @@ export class LocalWorkspaceHost {
       if (this.jobs.get(job.id) === job) this.jobs.delete(job.id);
       this.changed(job.workspaceId, job.agentId);
     }
+  }
+  private saveChatWork(job: LocalJob, drained: boolean): void {
+    const work = job.chatWork;
+    if (!work) return;
+    try {
+      if (!drained || job.signal.aborted || !job.runtimeStages || !this.chatWorkClients.has(job.clientId)) return;
+      if (job.runtimeStages.snapshot().state === "running") return;
+      job.store.retainChatWork(job.id, job.lease.attemptId, work.historyStart, () => {
+        const capture = work.collector.finish();
+        const grants = job.context.folderGrants;
+        const tools = capture.tools.flatMap(tool => {
+          if (!tool.file) return [tool];
+          const { ref } = tool.file;
+          const target = grants?.workFileLinkTarget(job.agentId, ref.root, ref.rel);
+          return target && canonical(target.proof) === canonical(tool.file) ? [tool] : [];
+        });
+        return { ...capture, tools, agentEpoch: job.binding.agent.agentEpoch };
+      });
+    } catch { /* Optional metadata; do not expose contents or change the outcome. */ }
+    finally { work.collector.discard(); job.chatWork = undefined; }
   }
   private noteCredentialFailure(job: LocalJob, error: unknown) {
     if (job.context.connections instanceof WorkspaceSecureConnections && /\b401\b|authentication_error|invalid.api.key/i.test(String(error))) {

@@ -9,7 +9,7 @@ interface Op {
 }
 
 /** Longest-common-subsequence line diff. O(n*m) — guarded by a size cap in renderDiff. */
-function lcsDiff(a: string[], b: string[]): Op[] {
+export function lcsDiff(a: string[], b: string[]): Op[] {
   const n = a.length;
   const m = b.length;
   const dp: Int32Array[] = Array.from({ length: n + 1 }, () => new Int32Array(m + 1));

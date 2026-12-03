@@ -10,6 +10,7 @@ import { exact, plain, positive, text, UUID, WorkspaceJsonState } from "./local-
 import type { WorkspaceResourceStorage } from "./resource-context.js";
 import { WorkspaceFolderReadAccessDenied } from "./folder-reference.js";
 import { workspaceFileLinkPathComponents } from "./file-link-source.js";
+import { workRelativePath, type WorkFileLinkProof } from "./chat-work.js";
 import { isFolderCredentialFile } from "./folder-model-safety.js";
 
 export const FOLDER_GRANTS_CAPABILITY = "workspace.folder-grants.read.v1";
@@ -194,6 +195,23 @@ export class WorkspaceFolderGrants {
         return { grantId: grant.id, grantRevision: revision, root: root.path, rootLabel: basename(root.path), components,
           volumeId: root.volumeId.slice("apfs:".length), rootDevice: String(root.dev), rootInode: String(root.inode) };
       });
+    } catch { return; }
+  }
+
+  /** Work-card source is a kept grant and a verified relative path, never renderer-supplied authority. */
+  workFileLinkTarget(agentId: string, grantId: string, rel: string) {
+    if (!workRelativePath(rel)) return;
+    try {
+      const entry = this.state.read().grants.find(row => row.id === grantId && row.agentId === agentId);
+      if (!entry) return;
+      const path = join(entry.path, ...rel.split("/"));
+      const grant = this.fileLinkTarget(agentId, path);
+      if (!grant || grant.grantId !== grantId || realpathSync.native(path) !== path) return;
+      const leaf = lstatSync(path, { bigint: true });
+      if (!leaf.isFile() || leaf.isSymbolicLink() || leaf.nlink !== 1n || String(leaf.dev) !== grant.rootDevice) return;
+      const proof: WorkFileLinkProof = { ref: { root: grantId, rel }, grantRevision: grant.grantRevision,
+        leafDevice: String(leaf.dev), leafInode: String(leaf.ino), modifiedNs: String(leaf.mtimeNs), changedNs: String(leaf.ctimeNs) };
+      return { grant, path, proof };
     } catch { return; }
   }
 

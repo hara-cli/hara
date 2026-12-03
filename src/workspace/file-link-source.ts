@@ -8,6 +8,9 @@ const SHA256 = /^[a-f0-9]{64}$/u;
 const COMPONENT = /^[\p{L}\p{N}_-][\p{L}\p{N}\p{M}_. -]*$/u;
 
 export interface WorkspaceFileLinkMessageRef { historyIndex: number; digest: string }
+/** Constructed by the Host only. Native registered links carry the saved reply's digest. */
+export interface WorkspaceWorkCardLinkRef { attemptId: string; kind: "tool"; index: number; digest: string }
+export type WorkspaceFileLinkSource = WorkspaceFileLinkMessageRef | WorkspaceWorkCardLinkRef;
 export interface WorkspaceFileLinkCandidate {
   path: string;
   line: number;

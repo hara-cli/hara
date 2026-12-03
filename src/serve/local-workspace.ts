@@ -40,6 +40,7 @@ import { MediaImportSessions, parseMediaImportChunk } from "../workspace/media-i
 import { offerWorkspaceFileLinkNative, WORKSPACE_FILE_LINK_NATIVE_PREFIX, WORKSPACE_FILE_LINK_NATIVE_STATUS, type WorkspaceFileLinkNativePipe } from "../workspace/file-link-native.js";
 import { readWorkspaceFileLinkNativeBody, WORKSPACE_FILE_LINKS_CAPABILITY, workspaceFileLinkReferenceRequest, WorkspaceFileLinkTransport } from "../workspace/file-link-transport.js";
 import { CONVERSATION_DIAGNOSTICS_CAPABILITY, type ConversationDiagnosticScope } from "../workspace/conversation-diagnostics.js";
+import { WORKSPACE_CHAT_WORK_CAPABILITY, workSeq, workUuid } from "../workspace/chat-work.js";
 
 const CAPABILITY = "workspace.local-dev.v2";
 function tokenMatches(actual: unknown, expected: string): boolean {
@@ -71,7 +72,7 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
   // in the generic transport discovery receipt or returned ServeHandle. CLI defaults stay closed.
   if (input.agentBoundaries?.ownerCredential === token) throw new AgentBoundaryContractError("AUTHORITY_UNVERIFIED", "authority.bootstrap");
   const boundaryTransports = input.agentBoundaries ? new AgentBoundaryTransports(input.agentBoundaries.ownerCredential) : undefined;
-  type Client = { id: string; initialized: boolean; credentialEpoch: number; conversationDiagnostics?: boolean; fileLinks?: boolean;
+  type Client = { id: string; initialized: boolean; credentialEpoch: number; conversationDiagnostics?: boolean; fileLinks?: boolean; chatWork?: boolean;
     reasoningSummary?: boolean; boundaryTransport?: AgentBoundaryTransport };
   const origins = new Set(["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost", ...(input.allowedOrigins ?? [])]);
   const dispatch: typeof dispatchMethod = (client, method, params, rpcId, receivedAt) => {
@@ -169,9 +170,11 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
       boundaryTransports?.disconnect(client.boundaryTransport); client.boundaryTransport = undefined; client.initialized = false; client.credentialEpoch++;
       client.conversationDiagnostics = false;
       client.fileLinks = false;
+      client.chatWork = false;
       client.reasoningSummary = false;
       fileLinks.disconnect(client.id);
       host.invalidateFileLinkView(client.id);
+      host.setChatWorkCapability(client.id, false);
       host.setFolderAccessCapability(client.id, false);
       host.setLiveTraceCapability(client.id, false);
       host.setAssistantPreviewCapability(client.id, false);
@@ -203,6 +206,9 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
         && params.clientCapabilities.includes(CONVERSATION_DIAGNOSTICS_CAPABILITY);
       client.fileLinks = Array.isArray(params.clientCapabilities) && params.clientCapabilities.includes(WORKSPACE_FILE_LINKS_CAPABILITY)
         && nativeFileLinks?.isCurrent() === true && fileLinks.attach(params.fileLinkBindingId, client.id);
+      client.chatWork = supportsLiveContent && host.supportsChatWork() && Array.isArray(params.clientCapabilities)
+        && params.clientCapabilities.includes(WORKSPACE_CHAT_WORK_CAPABILITY);
+      host.setChatWorkCapability(client.id, client.chatWork);
       const initialized = { name: "hara", version: input.version, protocol: 1, provider: input.mode === "workspace" ? "workspace" : mode.syntheticOnly ? "synthetic" : "openai",
         model: mode.budget?.model ?? (input.mode === "workspace" ? "workspace-selected" : "hara-synthetic-v1"), cwd: host.project,
         instanceId: receipt.instanceId,
@@ -211,6 +217,7 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
       if (supportsDiagnostics) initialized.capabilities.push(CONVERSATION_DIAGNOSTICS_CAPABILITY);
       if (supportsLiveContent) initialized.capabilities.push(WORKSPACE_PUBLIC_REASONING_CAPABILITY, WORKSPACE_LIVE_PLAN_CAPABILITY);
       if (client.fileLinks) initialized.capabilities.push(WORKSPACE_FILE_LINKS_CAPABILITY);
+      if (client.chatWork) initialized.capabilities.push(WORKSPACE_CHAT_WORK_CAPABILITY);
       return initialized;
     }
     if (!client.initialized) throw new Error("unauthorized");
@@ -231,6 +238,19 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
         catch { /* The caller does not receive Host or filesystem details. */ }
       }
       return { references: [] };
+    }
+    if (method === "workspace.chat-work.read") {
+      const { historyIndex, ...identity } = params;
+      if (!client.chatWork || Object.hasOwn(params, "channelId") || typeof historyIndex !== "number"
+        || !Number.isSafeInteger(historyIndex) || historyIndex < 0 || historyIndex >= 4000) return null;
+      const scope = conversationDiagnosticScope(identity);
+      return scope ? host.conversationWork(client.id, { ...scope, historyIndex }, Boolean(client.fileLinks && nativeFileLinks?.isCurrent())) : null;
+    }
+    if (method === "workspace.chat-work.reference") {
+      if (!client.chatWork || !client.fileLinks || nativeFileLinks?.isCurrent() !== true ||
+        !exact(params, ["attemptId", "kind", "index"]) || params.kind !== "tool" || !workUuid(params.attemptId) || !workSeq(params.index)) return null;
+      const referenceId = host.chatWorkReference(client.id, params.attemptId, params.index);
+      return referenceId ? { referenceId } : null;
     }
     const readDiagnostic = method === "workspace.conversation-diagnostics.read";
     const exportArchive = method === "workspace.runtime.diagnostics.export" && host.supportsConversationDiagnostics();

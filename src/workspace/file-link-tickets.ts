@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isAbsolute, join, parse, resolve } from "node:path";
-import { exact, plain, UUID } from "./local-state.js";
-import type { WorkspaceFileLinkMessageRef } from "./file-link-source.js";
+import { canonical, exact, plain, UUID } from "./local-state.js";
+import type { WorkspaceFileLinkSource } from "./file-link-source.js";
 
 const LINK_MS = 5 * 60_000;
 const TICKET_MS = 30_000;
@@ -50,7 +50,7 @@ export interface WorkspaceFileLinkTarget {
 export interface WorkspaceFileLinkBasis { agentEpoch: number; grantId: string; grantRevision: number }
 type Reference = {
   scope: Readonly<WorkspaceFileLinkScope>;
-  source: Readonly<WorkspaceFileLinkMessageRef>;
+  source: Readonly<WorkspaceFileLinkSource>;
   start: number;
   end: number;
   until: number;
@@ -99,11 +99,11 @@ export class WorkspaceFileLinkTickets {
   private readonly tickets = new Map<string, Ticket>();
   constructor(private readonly now: () => number = () => performance.now()) {}
 
-  referencesFor(scope: WorkspaceFileLinkView, source: WorkspaceFileLinkMessageRef, spans: readonly { start: number; end: number }[]) {
+  referencesFor(scope: WorkspaceFileLinkView, source: WorkspaceFileLinkSource, spans: readonly { start: number; end: number }[]) {
     const now = this.now();
     this.expire(now);
     const reusable = [...this.references].filter(([, row]) => sameView(row.scope, scope)
-      && row.source.historyIndex === source.historyIndex && row.source.digest === source.digest && !row.basis);
+      && !row.basis && canonical(row.source) === canonical(source));
     let available = this.available(scope.clientId);
     const rows: { referenceId: string; start: number; end: number }[] = [];
     for (const { start, end } of spans) {

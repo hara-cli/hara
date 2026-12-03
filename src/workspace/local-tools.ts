@@ -11,6 +11,7 @@ import type { Tool } from "../tools/registry.js";
 import { exact, plain, text } from "./local-state.js";
 import { assertFolderModelText, containsFolderCredentialValue, folderModelLabel, FolderCredentialBlocked, isFolderCredentialFile } from "./folder-model-safety.js";
 import { WorkspaceFolderReadAccessDenied } from "./folder-reference.js";
+import { observeWorkWrite } from "./chat-work.js";
 
 class WorkspaceFileToolError extends Error {
   constructor(readonly code: "EINVAL" | "EACCES", message: string) { super(message); }
@@ -118,11 +119,20 @@ export function localWorkspaceFileTools(project: string, assertCurrent: () => vo
         try { previous = snapshotAt(path); }
         catch (error: any) { if (error?.code !== "ENOENT") throw error; }
         const finishWrite = managed?.beginWrite?.();
-        try { await atomicWriteText(path, input.content, { expected: previous?.text ?? null, ...(previous ? { expectedIdentity: previous } : {}), boundary,
-          signal: ctx.signal, assertCurrent: () => { target(input.path, input.root, true); } }); } finally { finishWrite?.(); }
-        managed?.onWrite();
-        const verified = read({ path: input.path, ...(input.root ? { root: input.root } : {}) }); ctx.verifiedChange?.(verified.sha256);
-        return JSON.stringify({ path: verified.path, sha256: verified.sha256, bytes: verified.bytes, written: true });
+        try {
+          const written = await atomicWriteText(path, input.content, { expected: previous?.text ?? null, ...(previous ? { expectedIdentity: previous } : {}), boundary,
+            signal: ctx.signal, assertCurrent: () => { target(input.path, input.root, true); } }).finally(() => finishWrite?.());
+          managed?.onWrite();
+          const verified = snapshotAt(target(input.path, input.root));
+          assertLive();
+          if (!verified) throw new Error("Workspace file does not exist");
+          const matches = written.target === path && !written.warnings?.length && written.dev === verified.dev && written.ino === verified.ino
+            && written.mode === verified.mode && written.nlink === verified.nlink && verified.text === input.content;
+          observeWorkWrite(path, previous ?? null, matches ? verified : undefined);
+          const sha256 = createHash("sha256").update(verified.text).digest("hex");
+          ctx.verifiedChange?.(sha256);
+          return JSON.stringify({ path: input.path, sha256, bytes: Buffer.byteLength(verified.text), written: true });
+        } catch (error) { observeWorkWrite(path, previous ?? null); throw error; }
       } },
     { name: "workspace_verify", description: "Read exact file bytes and compare with expected UTF-8 content; return file hash as evidence.", kind: "read",
       input_schema: { type: "object", properties: { ...schema.properties, expectedContent: { type: "string" } }, required: ["path", "expectedContent"] },

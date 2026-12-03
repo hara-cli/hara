@@ -7,6 +7,8 @@ import { workspaceRunMatchesTask } from "./run-binding.js";
 import { sameWorkspaceResourceBinding, type WorkspaceResourceBinding, type WorkspaceResourceStorage } from "./resource-context.js";
 import { canonical, exact, plain, positive, UUID, WorkspaceJsonState } from "./local-state.js";
 import { channelSessionId } from "./channel-session.js";
+import { WorkspaceChatWorkStore, type SavedConversationWork } from "./chat-work-store.js";
+import { workspaceFileLinkMessageRef } from "./file-link-source.js";
 
 export type WorkspaceAttemptState = "running" | "draining" | "completed" | "cancelled" | "interrupted" | "blocked";
 export interface WorkspaceAttempt {
@@ -122,6 +124,22 @@ export class WorkspaceConversationStore {
       runUsage: { modelCalls: 0, toolCalls: 0, inputTokens: 0, outputTokens: 0 }, pastTasks: [], requests: [] }));
   }
   read(): WorkspaceConversation { return this.state.read(); }
+  retainChatWork(runId: string, attemptId: string, historyStart: number,
+    capture: () => Pick<SavedConversationWork, "agentEpoch" | "tools" | "changeSet">): void {
+    if (this.sessionId !== this.agentId.slice(3)) return;
+    // Share the conversation lock with save/clear so a late completion cannot recreate a cleared card.
+    this.state.withReadLock(() => {
+      const value = this.read(), attempt = value.attempt;
+      if (attempt?.attemptId !== attemptId || attempt.runId !== runId || !attempt.endedAt || value.history.length <= historyStart) return;
+      const reply = workspaceFileLinkMessageRef(value.history, value.history.length - 1);
+      if (reply) new WorkspaceChatWorkStore(this.storage, this.agentId, this.sessionId).save(
+        { ...capture(), attemptId, runId, reply }, value.history);
+    });
+  }
+  removeChatWorkGrant(grantId: string): void {
+    if (this.sessionId !== this.agentId.slice(3)) return;
+    this.state.withReadLock(() => new WorkspaceChatWorkStore(this.storage, this.agentId, this.sessionId).removeGrant(grantId));
+  }
   private prepare(value: WorkspaceConversation): WorkspaceConversation {
     if (value.sessionId !== this.sessionId || value.agentId !== this.agentId) throw new Error("conversation ownership cannot change");
     const safe = redactSensitiveValue(value).value;
@@ -172,6 +190,8 @@ export class WorkspaceConversationStore {
           || canonical(value.pastTasks.at(-1)?.task) !== canonical(previous.task)
           || canonical(value.pastTasks.at(-1)?.usage) !== canonical(previous.runUsage)) throw new Error("previous Workspace task must be archived atomically");
       } else if (canonical(value.pastTasks) !== canonical(previous.pastTasks)) throw new Error("retained Workspace task history cannot be rewritten");
+      if (this.sessionId === this.agentId.slice(3) && previous.history.length && !safe.history.length)
+        new WorkspaceChatWorkStore(this.storage, this.agentId, this.sessionId).clear();
       return safe;
     });
   }

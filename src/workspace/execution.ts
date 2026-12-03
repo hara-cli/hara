@@ -38,6 +38,7 @@ import type { ToolResult } from "../providers/types.js";
 import type { WorkspaceContextObservation } from "./context-audit.js";
 import { describeWorkspaceToolFailure, WorkspaceExecutionAudit, type WorkspaceExecutionError } from "./execution-audit.js";
 import type { RuntimeStageRecorder } from "./runtime-stage-events.js";
+import type { WorkspaceChatWorkCollector } from "./chat-work.js";
 import type { WorkspaceUserInteraction, WorkspaceUserQuestion } from "./user-interaction.js";
 
 export interface WorkspaceRunPermit { readonly binding: Readonly<WorkspaceRunBinding> }
@@ -91,6 +92,7 @@ interface PermitState {
   onRateLimit?: (outcome: WorkspaceProviderOutcome, observedAt: number, replaySafe: boolean) => Promise<(() => void) | undefined>;
   rateLimitRetryCheck?: () => void;
   runtimeStages?: RuntimeStageRecorder;
+  chatWork?: WorkspaceChatWorkCollector;
   messageTiming?: MessageTimingRecorder;
   firstStageToken: boolean;
   onRuntimeStageChanged?: () => void;
@@ -177,6 +179,7 @@ export function createWorkspaceRunPermit(input: {
   onRateLimit?: PermitState["onRateLimit"];
   /** Host-created diagnostic recorder, never accepted from model/RPC data. */
   runtimeStages?: RuntimeStageRecorder;
+  chatWork?: WorkspaceChatWorkCollector;
   messageTiming?: MessageTimingRecorder;
   onRuntimeStageChanged?(): void;
   onNativeRisks?(risks: readonly RuntimeRiskEvent[]): void;
@@ -365,7 +368,7 @@ export function createWorkspaceRunPermit(input: {
     interaction: input.interaction, questionFollowUp: input.questionFollowUp, retryActionKey: input.retryActionKey, onQuestion: input.onQuestion, onInteractionChanged: input.onInteractionChanged, interactionUsage: input.interactionUsage, startedAt: started, toolTail: Promise.resolve(),
     audit: new WorkspaceExecutionAudit(input.storage, binding.runId, binding.agent.agentId), onProviderFailure: input.onProviderFailure, onRateLimit: input.onRateLimit,
     onPausedCloseout: input.onPausedCloseout,
-    runtimeStages: input.runtimeStages, messageTiming: input.messageTiming, firstStageToken: false, onRuntimeStageChanged: input.onRuntimeStageChanged,
+    runtimeStages: input.runtimeStages, chatWork: input.chatWork, messageTiming: input.messageTiming, firstStageToken: false, onRuntimeStageChanged: input.onRuntimeStageChanged,
     ...(input.modelHistory ? { modelHistory: { ...input.modelHistory,
       prefixDigest: createHash("sha256").update(canonical(input.modelHistory.history.slice(0, input.modelHistory.start))).digest("hex") } } : {}) };
   for (const value of Object.values(state.usage)) if (!Number.isSafeInteger(value) || value < 0) throw new Error("invalid Workspace persisted usage");
@@ -651,13 +654,15 @@ export function executeWorkspaceTool<T>(permit: WorkspaceRunPermit, name: string
     const endStage = runtimeStageObserve(state, () => state.runtimeStages?.beginEvent("tool_call", {
       call: state.usage.toolCalls, toolName: name, ...(targetLabel ? { targetLabel } : {}), ...(tool?.kind === "exec" ? { command: true } : {}),
     }));
+    const work = state.chatWork?.span(name);
     let outcome: "completed" | "error" | "cancelled" = "error", errorKind: WorkspaceExecutionError = "thrown";
     let failureError: unknown;
     try {
       state.assertLive();
-      const result = state.boundaryExecution
-        ? await state.boundaryExecution.runTool(name, toolInput, toolCallId, input => execute(input), toolFailed)
-        : await execute(toolInput);
+      const dispatch = () => state.boundaryExecution
+        ? state.boundaryExecution.runTool(name, toolInput, toolCallId, input => execute(input), toolFailed)
+        : execute(toolInput);
+      const result = await (work ? work.run(dispatch) : dispatch());
       const failed = Boolean(toolFailed?.(result) || (typeof result === "string" && /^Error:/i.test(result)));
       state.interaction?.observe(name, result, failed, confirmedRetry && !state.signal.aborted);
       outcome = failed ? "error" : "completed"; errorKind = failed ? "tool_error" : null; return result;
@@ -673,8 +678,9 @@ export function executeWorkspaceTool<T>(permit: WorkspaceRunPermit, name: string
     } finally {
       if (state.signal.aborted) { outcome = "cancelled"; errorKind = "cancelled"; }
       const toolFailure = outcome === "error" ? describeWorkspaceToolFailure(tool, targetLabel, failureError) : undefined;
-      runtimeStageObserve(state, () => endStage?.(outcome, outcome === "error"
+      const endSeq = runtimeStageObserve(state, () => endStage?.(outcome, outcome === "error"
         ? toolFailure?.cause === "permission" ? "runtime_permission_denied" : "runtime_failed" : undefined));
+      if (outcome === "completed") work?.end(endSeq);
       state.audit.finish(auditIndex, performance.now() - callStarted, outcome, errorKind, null, toolFailure);
     }
   });
