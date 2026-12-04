@@ -22,13 +22,19 @@ const grokNames = new Map([
   ["read_file", "read_file"], ["write_file", "write_file"], ["edit_file", "edit_file"], ["list_dir", "ls"],
   ["grep", "workspace_search"], ["shell", "shell"], ["bash", "bash"],
 ]);
+const agyNames = new Map([
+  ["File", "read_file"], ["read_file", "read_file"], ["view_file", "read_file"],
+  ["write_file", "write_file"], ["write_to_file", "write_file"], ["edit_file", "edit_file"], ["replace_file_content", "edit_file"],
+  ["list_dir", "ls"], ["find_by_name", "workspace_search"], ["grep_search", "workspace_search"], ["grep", "workspace_search"],
+  ["run_command", "shell"], ["shell", "shell"], ["bash", "bash"],
+]);
 const haraTool = (name: string) => /^(?:mcp__)?hara(?:_|[./:])/i.test(name);
 const targetLabel = (name: string | undefined, path: unknown) =>
   name && typeof path === "string" && !path.includes("\uFFFD") ? runtimeToolTargetLabel(name, { path }) : undefined;
 
 /** Display metadata only. The adapter's tool policy and completion checks remain authoritative. */
 export function createNativeToolStages(recorder: RuntimeStageRecorder | undefined, runtime: string) {
-  if (!recorder || !["opencode", "copilot", "cursor", "grok"].includes(runtime)) return;
+  if (!recorder || !["opencode", "copilot", "cursor", "grok", "agy"].includes(runtime)) return;
   let sessionId: string | undefined;
   const calls = new Map<string, { end: EndTool | null; variant?: string }>();
   const pendingGrok = new Map<string, { name: string; label?: string }>();
@@ -49,6 +55,24 @@ export function createNativeToolStages(recorder: RuntimeStageRecorder | undefine
   };
   return {
     frame(value: Record<string, unknown>) {
+      if (runtime === "agy") {
+        // The ACP adapter delivers only notifications for its active, verified session.
+        const id = value.toolCallId, status = value.status;
+        if (!wireId(id)) return;
+        if (value.sessionUpdate === "tool_call") {
+          const rawTitle = typeof value.title === "string" ? value.title.split(/[ (]/, 1)[0] : undefined;
+          const rawName = typeof value.name === "string" ? value.name : rawTitle;
+          const name = rawName ? agyNames.get(rawName) : undefined;
+          if (!name || calls.has(id) || calls.size >= MAX_OBSERVED_TOOLS) return;
+          const input = record(value.rawInput);
+          const path = Array.isArray(value.locations) && value.locations.length === 1
+            ? record(value.locations[0])?.path
+            : input?.path ?? input?.filePath ?? input?.AbsolutePath ?? input?.TargetFile;
+          start(id, name, path);
+        } else if (value.sessionUpdate !== "tool_call_update") return;
+        if (status === "completed" || status === "failed") settle(id, status === "completed");
+        return;
+      }
       if (runtime === "grok") {
         // The ACP adapter delivers only notifications for its active, verified session.
         const id = value.toolCallId, status = value.status;

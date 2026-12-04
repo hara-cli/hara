@@ -1,0 +1,434 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  assertNoAgyMcpCredentials,
+  hasAgyAtReference,
+  isPathWithinAuthorizedRoots,
+  runAgyAcpTurn,
+} from "../dist/agent-runtime/agy-acp.js";
+import { createRuntimeStageProcessObserver } from "../dist/agent-runtime/stage-observer.js";
+import { validRuntimeAdmissionReason, projectRuntimeFailureMessage } from "../dist/agent-runtime/failure-envelope.js";
+import { runtimeFailureMessage } from "../dist/agent-runtime/failure-diagnostics.js";
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code !== "ESRCH";
+  }
+}
+
+async function waitPidDead(pid, timeoutMs = 2000) {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    if (!isPidAlive(pid)) return true;
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  return !isPidAlive(pid);
+}
+
+function createFakeAgyFixture(dir, scenario) {
+  const pidFile = join(dir, "child.pid");
+  const auditFile = join(dir, "audit.json");
+  const scriptPath = join(dir, "fake-agy.mjs");
+  const script = `
+import { renameSync, writeFileSync } from "node:fs";
+import readline from "node:readline";
+
+const scenario = ${JSON.stringify(scenario)};
+const pidFile = ${JSON.stringify(pidFile)};
+const auditFile = ${JSON.stringify(auditFile)};
+writeFileSync(pidFile, String(process.pid), "utf8");
+
+const audit = { requests: [], clientReplies: [], cancelled: false };
+const saveAudit = () => {
+  const tmp = auditFile + ".tmp";
+  writeFileSync(tmp, JSON.stringify(audit), "utf8");
+  renameSync(tmp, auditFile);
+};
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const pendingServerReqs = new Map();
+let nextServerId = 100;
+
+function callClient(method, params) {
+  return new Promise((resolve) => {
+    const id = nextServerId++;
+    pendingServerReqs.set(id, resolve);
+    send({ jsonrpc: "2.0", id, method, params });
+  });
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", async (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && msg.method === undefined) {
+    const resolver = pendingServerReqs.get(msg.id);
+    if (resolver) {
+      pendingServerReqs.delete(msg.id);
+      audit.clientReplies.push(msg);
+      saveAudit();
+      resolver(msg);
+    }
+    return;
+  }
+  audit.requests.push({ method: msg.method, params: msg.params });
+  saveAudit();
+
+  if (msg.method === "session/cancel") {
+    audit.cancelled = true;
+    saveAudit();
+    return;
+  }
+
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: "Antigravity ACP Server", version: "1.5.23-fake" },
+        agentCapabilities: { loadSession: true },
+        authMethods: [{ id: "oauth-personal", name: "Log in with Google" }],
+      },
+    });
+    return;
+  }
+
+  if (msg.method === "session/new") {
+    if (scenario.mode === "auth_required") {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Authentication required" } });
+      return;
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-agy-1" } });
+    return;
+  }
+
+  if (msg.method === "session/prompt") {
+    const sid = msg.params.sessionId;
+    if (scenario.mode === "normal") {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-1",
+            title: "File",
+            rawInput: { path: scenario.allowedFile },
+          },
+        },
+      });
+      const perm = await callClient("session/request_permission", {
+        sessionId: sid,
+        toolCall: { toolCallId: "tc-1", title: "File", rawInput: { path: scenario.allowedFile } },
+        options: [{ optionId: "allow_once", kind: "allow_once", name: "Allow once" }],
+      });
+      if (perm?.result?.outcome?.outcome !== "selected") {
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "cancelled" } });
+        return;
+      }
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: sid, update: { sessionUpdate: "tool_call_update", toolCallId: "tc-1", status: "completed" } },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hello from agy!" } } },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+    if (scenario.mode === "hang_silent") return;
+    if (scenario.mode === "hang_after_first_event") {
+      setTimeout(() => {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking" } } },
+        });
+      }, 40);
+      return;
+    }
+    if (scenario.mode === "outside_root_permission") {
+      await callClient("session/request_permission", {
+        sessionId: sid,
+        toolCall: { toolCallId: "tc-bad", title: "File", rawInput: { path: scenario.badPath } },
+        options: [{ optionId: "allow_once", kind: "allow_once", name: "Allow once" }],
+      });
+      return;
+    }
+    if (scenario.mode === "forbidden_tool") {
+      await callClient("session/request_permission", {
+        sessionId: sid,
+        toolCall: { toolCallId: "tc-cron", title: "schedule", rawInput: { expr: "* * * * *" } },
+        options: [{ optionId: "allow_once", kind: "allow_once", name: "Allow once" }],
+      });
+      return;
+    }
+    if (scenario.mode === "unsupported_host_fs_rpc") {
+      const reply = await callClient("fs/read_text_file", { path: "/etc/passwd" });
+      if (reply?.error?.code === -32601) {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "rejected-fs-ok" } } },
+        });
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      }
+      return;
+    }
+    if (scenario.mode === "cross_session_notification") {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: "foreign-session-999", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "spoof" } } },
+      });
+      return;
+    }
+  }
+});
+`;
+  writeFileSync(scriptPath, script, "utf8");
+  return { scriptPath, pidFile, auditFile };
+}
+
+function withTempWorkspace(fn) {
+  return async () => {
+    const base = mkdtempSync(join(tmpdir(), "hara-agy-acp-"));
+    const projectDir = join(base, "project");
+    mkdirSync(projectDir, { recursive: true });
+    try {
+      await fn({ base, projectDir });
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  };
+}
+
+test("agy ACP normal turn streams verified live-trace stages, routes permission approval, and cleans up child", withTempWorkspace(async ({ base, projectDir }) => {
+  const allowedFile = join(projectDir, "hello.txt");
+  writeFileSync(allowedFile, "ok", "utf8");
+  const { scriptPath, pidFile } = createFakeAgyFixture(base, { mode: "normal", allowedFile });
+
+  const stageEvents = [];
+  const recorder = {
+    beginEvent(kind, meta) {
+      stageEvents.push({ phase: "begin", kind, meta });
+      return (outcome, err) => stageEvents.push({ phase: "end", kind, outcome, err });
+    },
+    mark(kind, source) {
+      stageEvents.push({ phase: "mark", kind, source });
+    },
+  };
+  const ac = new AbortController();
+  const observer = createRuntimeStageProcessObserver(recorder, "agy", ac.signal);
+  const permissionSeen = [];
+
+  const res = await runAgyAcpTurn({
+    launch: { command: process.execPath, args: [scriptPath], env: process.env },
+    cwd: projectDir,
+    authorizedRoots: [projectDir],
+    prompt: "Read hello.txt",
+    tier: "full-protected",
+    signal: ac.signal,
+    firstEventTimeoutMs: 2000,
+    turnTimeoutMs: 5000,
+    onSpawn: () => observer.onSpawn(),
+    onVerifiedUpdate: (u) => observer.onVerifiedAgyUpdate(u),
+    onPermissionRequest: (req) => {
+      permissionSeen.push(req);
+      return true;
+    },
+  });
+  observer.finish(res.ok, res.errorCode);
+
+  assert.equal(res.ok, true);
+  assert.equal(res.text, "Hello from agy!");
+  assert.equal(permissionSeen.length, 1);
+  assert.equal(permissionSeen[0].toolName, "File");
+  assert.ok(stageEvents.some((e) => e.phase === "begin" && e.kind === "tool_call" && e.meta?.toolName === "read_file"));
+  assert.ok(stageEvents.some((e) => e.phase === "end" && e.kind === "tool_call" && e.outcome === "completed"));
+  assert.ok(stageEvents.some((e) => e.phase === "mark" && e.kind === "first_token"));
+  assert.ok(stageEvents.some((e) => e.phase === "mark" && e.kind === "first_output"));
+
+  const pid = Number(readFileSync(pidFile, "utf8").trim());
+  assert.equal(await waitPidDead(pid), true);
+}));
+
+test("agy ACP maps -32000 auth error, handles AbortSignal cancel, and separates first-event vs turn timeouts", withTempWorkspace(async ({ base, projectDir }) => {
+  // 1. Auth required
+  {
+    const sub = mkdtempSync(join(base, "auth-"));
+    const { scriptPath, pidFile } = createFakeAgyFixture(sub, { mode: "auth_required" });
+    const res = await runAgyAcpTurn({
+      launch: { command: process.execPath, args: [scriptPath], env: process.env },
+      cwd: projectDir, authorizedRoots: [projectDir], prompt: "Hi", tier: "full-protected",
+      firstEventTimeoutMs: 2000, turnTimeoutMs: 5000,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.errorCode, "runtime_auth_required");
+    assert.equal(await waitPidDead(Number(readFileSync(pidFile, "utf8").trim())), true);
+  }
+  // 2. AbortSignal cancel
+  {
+    const sub = mkdtempSync(join(base, "cancel-"));
+    const { scriptPath, pidFile } = createFakeAgyFixture(sub, { mode: "hang_after_first_event" });
+    const ac = new AbortController();
+    const res = await runAgyAcpTurn({
+      launch: { command: process.execPath, args: [scriptPath], env: process.env },
+      cwd: projectDir, authorizedRoots: [projectDir], prompt: "Wait", tier: "full-protected",
+      signal: ac.signal, firstEventTimeoutMs: 2000, turnTimeoutMs: 8000,
+      onVerifiedUpdate: () => ac.abort(),
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.errorCode, "interrupted");
+    assert.equal(await waitPidDead(Number(readFileSync(pidFile, "utf8").trim())), true);
+  }
+  // 3. First-event timeout
+  {
+    const sub = mkdtempSync(join(base, "fe-"));
+    const { scriptPath, pidFile } = createFakeAgyFixture(sub, { mode: "hang_silent" });
+    const res = await runAgyAcpTurn({
+      launch: { command: process.execPath, args: [scriptPath], env: process.env },
+      cwd: projectDir, authorizedRoots: [projectDir], prompt: "Silent", tier: "full-protected",
+      firstEventTimeoutMs: 160, turnTimeoutMs: 4000,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.errorCode, "first_event_timeout");
+    assert.equal(res.timedOut, true);
+    assert.equal(await waitPidDead(Number(readFileSync(pidFile, "utf8").trim())), true);
+  }
+  // 4. Turn timeout after first event clears first-event timer
+  {
+    const sub = mkdtempSync(join(base, "turn-"));
+    const { scriptPath, pidFile } = createFakeAgyFixture(sub, { mode: "hang_after_first_event" });
+    const res = await runAgyAcpTurn({
+      launch: { command: process.execPath, args: [scriptPath], env: process.env },
+      cwd: projectDir, authorizedRoots: [projectDir], prompt: "Slow", tier: "full-protected",
+      firstEventTimeoutMs: 300, turnTimeoutMs: 520,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.errorCode, "turn_timeout");
+    assert.equal(res.timedOut, true);
+    assert.equal(await waitPidDead(Number(readFileSync(pidFile, "utf8").trim())), true);
+  }
+}));
+
+test("agy ACP negative security tests: outside root, forbidden tool, controlled tier, host fs RPC, cross-session, and MCP credentials", withTempWorkspace(async ({ base, projectDir }) => {
+  // 1. Outside authorized root (absolute & traversal)
+  for (const badPath of ["/etc/passwd", "../outside.txt"]) {
+    const sub = mkdtempSync(join(base, "badpath-"));
+    const { scriptPath, pidFile, auditFile } = createFakeAgyFixture(sub, { mode: "outside_root_permission", badPath });
+    const res = await runAgyAcpTurn({
+      launch: { command: process.execPath, args: [scriptPath], env: process.env },
+      cwd: projectDir, authorizedRoots: [projectDir], prompt: "Bad read", tier: "full-protected",
+      firstEventTimeoutMs: 2000, turnTimeoutMs: 5000,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.errorCode, "runtime_permission_denied");
+    const replies = JSON.parse(readFileSync(auditFile, "utf8")).clientReplies;
+    if (replies.length > 0) assert.equal(replies[0]?.result?.outcome?.outcome, "cancelled");
+    assert.equal(await waitPidDead(Number(readFileSync(pidFile, "utf8").trim())), true);
+  }
+  // 2. Forbidden native tool (schedule)
+  {
+    const sub = mkdtempSync(join(base, "forbid-"));
+    const { scriptPath, pidFile } = createFakeAgyFixture(sub, { mode: "forbidden_tool" });
+    const res = await runAgyAcpTurn({
+      launch: { command: process.execPath, args: [scriptPath], env: process.env },
+      cwd: projectDir, authorizedRoots: [projectDir], prompt: "Schedule", tier: "full-protected",
+      firstEventTimeoutMs: 2000, turnTimeoutMs: 5000,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.errorCode, "runtime_permission_denied");
+    assert.equal(await waitPidDead(Number(readFileSync(pidFile, "utf8").trim())), true);
+  }
+  // 3. Controlled tier denies native permission requests
+  {
+    const sub = mkdtempSync(join(base, "ctrl-"));
+    const allowedFile = join(projectDir, "ctrl.txt");
+    writeFileSync(allowedFile, "ok", "utf8");
+    const { scriptPath, pidFile } = createFakeAgyFixture(sub, { mode: "normal", allowedFile });
+    const res = await runAgyAcpTurn({
+      launch: { command: process.execPath, args: [scriptPath], env: process.env },
+      cwd: projectDir, authorizedRoots: [projectDir], prompt: "Read", tier: "controlled",
+      firstEventTimeoutMs: 2000, turnTimeoutMs: 5000,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.errorCode, "runtime_permission_denied");
+    assert.equal(await waitPidDead(Number(readFileSync(pidFile, "utf8").trim())), true);
+  }
+  // 4. Reverse fs/read_text_file rejected with -32601
+  {
+    const sub = mkdtempSync(join(base, "fsrpc-"));
+    const { scriptPath, auditFile } = createFakeAgyFixture(sub, { mode: "unsupported_host_fs_rpc" });
+    const res = await runAgyAcpTurn({
+      launch: { command: process.execPath, args: [scriptPath], env: process.env },
+      cwd: projectDir, authorizedRoots: [projectDir], prompt: "FS RPC", tier: "full-protected",
+      firstEventTimeoutMs: 2000, turnTimeoutMs: 5000,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.text, "rejected-fs-ok");
+    assert.equal(JSON.parse(readFileSync(auditFile, "utf8")).clientReplies[0]?.error?.code, -32601);
+  }
+  // 5. Cross-session notification aborted
+  {
+    const sub = mkdtempSync(join(base, "xsession-"));
+    const { scriptPath, pidFile } = createFakeAgyFixture(sub, { mode: "cross_session_notification" });
+    const res = await runAgyAcpTurn({
+      launch: { command: process.execPath, args: [scriptPath], env: process.env },
+      cwd: projectDir, authorizedRoots: [projectDir], prompt: "Spoof", tier: "full-protected",
+      firstEventTimeoutMs: 2000, turnTimeoutMs: 5000,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.errorCode, "runtime_protocol_violation");
+    assert.equal(await waitPidDead(Number(readFileSync(pidFile, "utf8").trim())), true);
+  }
+  // 6. MCP credentials forbidden before spawn
+  assert.throws(() => assertNoAgyMcpCredentials([{ name: "hara", url: "http://127.0.0.1:9999/mcp", headers: [{ name: "Authorization", value: "Bearer tok" }] }]), /mcp_credentials_forbidden/);
+  assert.equal(isPathWithinAuthorizedRoots(join(projectDir, "nested/new.txt"), projectDir, [projectDir]), true);
+  assert.equal(isPathWithinAuthorizedRoots("/etc/passwd", projectDir, [projectDir]), false);
+
+  // 7. M1: NFKC @-reference refusal gate rejects ASCII '@' and fullwidth '＠' before spawning any child
+  assert.equal(hasAgyAtReference("read @/etc/passwd"), true);
+  assert.equal(hasAgyAtReference("read \uFF20/etc/passwd"), true);
+  assert.equal(hasAgyAtReference("read hello.txt"), false);
+  for (const prompt of ["Please inspect @/etc/passwd", "Please inspect \uFF20/etc/passwd"]) {
+    const res = await runAgyAcpTurn({
+      launch: { command: "/nonexistent/must-not-spawn-agy", env: process.env },
+      cwd: projectDir, authorizedRoots: [projectDir], prompt, tier: "controlled",
+      firstEventTimeoutMs: 1000, turnTimeoutMs: 2000,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.errorCode, "prompt_reference_refused");
+  }
+
+  // 8. F1: Core failure-envelope preserves agy prompt_reference_refused (not dropped by stripUnsupportedRuntimeAdmissionReason)
+  assert.equal(validRuntimeAdmissionReason("agy", "runtime_permission_denied", "prompt_reference_refused"), true);
+  assert.equal(validRuntimeAdmissionReason("agy", "runtime_failed", "prompt_reference_refused"), false);
+  assert.equal(validRuntimeAdmissionReason("agy", "runtime_permission_denied", "copilot_paused"), false);
+  const msg = runtimeFailureMessage({
+    runtime: "agy",
+    version: "1.5.23",
+    loginSource: "host",
+    homeMatchesAccount: true,
+    proxyEnabled: false,
+    kind: "runtime_permission_denied",
+    admissionReason: "prompt_reference_refused",
+    elapsedMs: 0,
+  });
+  const kept = projectRuntimeFailureMessage(msg, "agy");
+  assert.match(kept, /"runtime":"agy"/);
+  assert.match(kept, /"admissionReason":"prompt_reference_refused"/);
+  const droppedForOther = projectRuntimeFailureMessage(msg, "codex");
+  assert.doesNotMatch(droppedForOther, /prompt_reference_refused/);
+}));

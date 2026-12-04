@@ -13,6 +13,7 @@ import { registeredCliDriver } from "./registered-cli.js";
 import { expandedCliDriver } from "./expanded-cli.js";
 import { openCodeCliDriver } from "./opencode-cli.js";
 import { jsonCliDriver } from "./json-cli.js";
+import { agyCliDriver } from "./agy-cli.js";
 import type { JsonCliPolicyFactory } from "./json-cli-policy.js";
 
 /** Host-owned code only. Imported persona text and renderer fields cannot register a driver or grant
@@ -48,7 +49,7 @@ export class AgentRuntimeRegistry {
   constructor(drivers?: readonly GovernedAgentRuntimeDriver[], private readonly installer?: WorkspaceRuntimeInstaller,
     models?: WorkspaceRuntimeModels, jsonCliPolicyFactory?: JsonCliPolicyFactory, expandedProtection: ExpandedRuntimeProtection = sharedExpandedRuntimeProtection) {
     const selected = drivers ?? [{ id: "hara", run: runAgent }, { id: "pi", run: (history: NeutralMsg[], options: RunOpts) => runPiAgent(history, options, installer) }];
-    for (const driver of [...selected, ...(installer ? [registeredCliDriver("codex", installer, models), registeredCliDriver("claude", installer, models), openCodeCliDriver(installer, models), jsonCliDriver("gemini", installer, models, jsonCliPolicyFactory), jsonCliDriver("kimi", installer, models, jsonCliPolicyFactory), ...(["copilot", "cursor", "grok"] as const).map(id => expandedCliDriver(id, installer, models, expandedProtection))] : [])]) {
+    for (const driver of [...selected, ...(installer ? [registeredCliDriver("codex", installer, models), registeredCliDriver("claude", installer, models), openCodeCliDriver(installer, models), ...(process.platform === "darwin" ? [agyCliDriver(installer)] : []), jsonCliDriver("gemini", installer, models, jsonCliPolicyFactory), jsonCliDriver("kimi", installer, models, jsonCliPolicyFactory), ...(["copilot", "cursor", "grok"] as const).map(id => expandedCliDriver(id, installer, models, expandedProtection))] : [])]) {
       if (!AGENT_RUNTIME_IDS.includes(driver.id) || this.drivers.has(driver.id) || typeof driver.run !== "function") {
         throw new Error("invalid or duplicate governed Agent Runtime driver");
       }
@@ -58,9 +59,9 @@ export class AgentRuntimeRegistry {
 
   private option(id: AgentRuntimeId, row?: { state: string; generalAgentDriverAvailable: boolean; use?: string }): AgentRuntimeOption {
     const driver = this.drivers.has(id);
-    const available = id === "agy" ? false
-      : id === "codex" || id === "claude" || id === "opencode" || id === "gemini" || id === "kimi" || id === "copilot" || id === "cursor" || id === "grok" ? Boolean(driver && row?.generalAgentDriverAvailable) : driver;
-    const reason = available ? undefined : id === "agy" ? "general_agent_adapter_pending"
+    const available = id === "codex" || id === "claude" || id === "opencode" || id === "agy" || id === "gemini" || id === "kimi" || id === "copilot" || id === "cursor" || id === "grok"
+      ? Boolean(driver && row?.generalAgentDriverAvailable) : driver;
+    const reason = available ? undefined : !driver ? "general_agent_adapter_pending"
       : row?.state === "integrity_failed" ? "integrity_failed"
       : row?.state === "not_installed" ? "not_installed"
       : row?.state === "detecting" ? "detection_pending"
@@ -69,7 +70,7 @@ export class AgentRuntimeRegistry {
     const external = id !== "hara" && id !== "pi";
     const confirmation = !external || available ? "none" as const
       : row?.use === "confirm_update" ? "update" as const : row?.use === "confirm_first_use" ? "first_use" as const : "none" as const;
-    const selectable = id !== "agy" && driver && (available || confirmation !== "none");
+    const selectable = driver && (available || confirmation !== "none");
     return { id, label: LABELS[id], available, ...(reason ? { reason: reason as AgentRuntimeOption["reason"] } : {}), recommended: id === "pi", selectable, confirmation };
   }
   options(): AgentRuntimeOption[] {
@@ -77,7 +78,7 @@ export class AgentRuntimeRegistry {
     return AGENT_RUNTIME_IDS.map(id => this.option(id, installed?.find(option => option.runtimeId === id)));
   }
   private selectedOption(id: AgentRuntimeId): AgentRuntimeOption {
-    if (id === "hara" || id === "pi" || id === "agy") return this.option(id);
+    if (id === "hara" || id === "pi") return this.option(id);
     const row = typeof this.installer?.availability === "function" ? this.installer.availability(id)
       : this.installer?.list().options.find(option => option.runtimeId === id);
     return this.option(id, row);
@@ -94,7 +95,7 @@ export class AgentRuntimeRegistry {
     assertWorkspaceRunAdmission(options.workspaceRun, options, runtimeId);
     const availability = this.selectedOption(runtimeId);
     if (!availability?.available) {
-      if (this.installer && (runtimeId === "codex" || runtimeId === "claude" || runtimeId === "opencode" || runtimeId === "gemini" || runtimeId === "kimi" || runtimeId === "copilot" || runtimeId === "cursor" || runtimeId === "grok")) {
+      if (this.installer && (runtimeId === "codex" || runtimeId === "claude" || runtimeId === "opencode" || runtimeId === "agy" || runtimeId === "gemini" || runtimeId === "kimi" || runtimeId === "copilot" || runtimeId === "cursor" || runtimeId === "grok")) {
         return Promise.resolve({ status: "error", error: runtimeFailureMessage({ ...this.installer.failureContext(runtimeId),
           kind: availability?.reason === "not_installed" || availability?.reason === "not_registered" ? "not_installed" : "runtime_failed", elapsedMs: 0 }) });
       }

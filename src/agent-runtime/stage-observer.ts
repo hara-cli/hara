@@ -21,7 +21,7 @@ const observe = <T>(fn: () => T): T | undefined => { try { return fn(); } catch 
 /** Observe only protocol discriminators and content presence in a bounded temporary line
  * buffer. A lifecycle frame is never a token, and content is never retained in the report. */
 export function createRuntimeStageProcessObserver(recorder: RuntimeStageRecorder | undefined,
-  runtime: "codex" | "claude" | "opencode" | "gemini" | "kimi" | "copilot" | "cursor" | "grok", signal: AbortSignal,
+  runtime: "codex" | "claude" | "opencode" | "gemini" | "kimi" | "copilot" | "cursor" | "grok" | "agy", signal: AbortSignal,
   claudeOptions?: ClaudeLiveTraceOptions) {
   let closed = false, spawned = false, ready = false, sawOutput = false, sawToken = false;
   let line = "", dropping = false;
@@ -71,10 +71,20 @@ export function createRuntimeStageProcessObserver(recorder: RuntimeStageRecorder
         mark("first_token", "native_event"); mark("first_output", "native_event");
       }
     },
+    onVerifiedAgyUpdate(update: unknown) {
+      if (closed || signal.aborted || runtime !== "agy" || !recorder || !update || typeof update !== "object" || Array.isArray(update)) return;
+      const value = update as Record<string, unknown>;
+      observe(() => tools?.frame(value));
+      const content = value.content;
+      if (value.sessionUpdate === "agent_message_chunk" && content && typeof content === "object"
+        && "type" in content && content.type === "text" && "text" in content && typeof content.text === "string" && content.text) {
+        mark("first_token", "native_event"); mark("first_output", "native_event");
+      }
+    },
     onStdout(chunk: string) {
       if (closed) return;
       if (runtime === "claude") { claude?.onStdout(chunk); return; }
-      if (signal.aborted || runtime === "grok" || !recorder) return;
+      if (signal.aborted || runtime === "grok" || runtime === "agy" || !recorder) return;
       for (const part of chunk.split(/(?<=\n)/u)) {
         const ends = part.endsWith("\n");
         if (!dropping && line.length + part.length <= 65_536) line += part;

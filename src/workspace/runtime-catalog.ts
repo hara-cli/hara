@@ -3,7 +3,7 @@ import type { RuntimeArtifact, OptionalRuntimeId, RuntimeTarget } from "./runtim
 export const OPTIONAL_RUNTIMES = ["opencode", "codex", "claude", "agy", "gemini", "kimi", "copilot", "cursor", "grok"] as const;
 export const OPTIONAL_RUNTIME_PACKAGES = Object.freeze({ kimi: "@moonshot-ai/kimi-code" });
 export const RUNTIME_LABELS = { opencode: "OpenCode", codex: "Codex", claude: "Claude Code", agy: "Antigravity", gemini: "Gemini CLI", kimi: "Kimi Code", copilot: "GitHub Copilot", cursor: "Cursor", grok: "Grok Build" } as const;
-export const HOST_LOGIN_ONLY_RUNTIMES: readonly string[] = ["opencode", "gemini", "kimi", "copilot", "cursor", "grok"];
+export const HOST_LOGIN_ONLY_RUNTIMES: readonly string[] = ["opencode", "agy", "gemini", "kimi", "copilot", "cursor", "grok"];
 export const MANUAL_RUNTIME_INSTALL_URLS: Partial<Record<OptionalRuntimeId, string>> = {
   copilot: "https://docs.github.com/en/copilot/how-tos/set-up/install-copilot-cli",
   cursor: "https://cursor.com/docs/cli/installation",

@@ -39,7 +39,8 @@ interface RuntimeLaunchBinding {
   realPath: string; fingerprint: string; version: string; registrationHash: string;
 }
 const generalAgentAvailable = (runtimeId: OptionalRuntimeId, registered: boolean, loginSource: RuntimeLoginSource): boolean =>
-  registered && (runtimeId === "codex" || runtimeId === "claude" || HOST_LOGIN_ONLY_RUNTIMES.includes(runtimeId) && loginSource === "host");
+  registered && (runtimeId === "agy" ? process.platform === "darwin" && loginSource === "host"
+    : runtimeId === "codex" || runtimeId === "claude" || HOST_LOGIN_ONLY_RUNTIMES.includes(runtimeId) && loginSource === "host");
 /**
  * Display/selection projection only. `ready` is the sole value that is also execution authority, and it
  * is derived from the same confirmed-file check as `generalAgentDriverAvailable`. The two `confirm_*`
@@ -53,7 +54,7 @@ function projectRuntimeUse(runtimeId: OptionalRuntimeId, facts: UseFacts): { use
   const unavailable = (unavailableReason: RuntimeUnavailableReason) => ({ use: "unavailable" as const, unavailableReason });
   if (facts.legacy) return unavailable("legacy_unsupported");
   if (facts.valid) {
-    if (runtimeId === "agy") return unavailable("adapter_pending");
+    if (runtimeId === "agy" && process.platform !== "darwin") return unavailable("adapter_pending");
     if (facts.available) return { use: "ready" };
     // A registered host-only runtime with a legacy isolated login can be fixed by confirming the host login.
     if (facts.registered) return HOST_LOGIN_ONLY_RUNTIMES.includes(runtimeId) ? { use: "confirm_first_use" } : unavailable("host_login_required");
@@ -314,7 +315,7 @@ export class WorkspaceRuntimeInstaller {
     this.copilotRetry = pending;
     notify();
   }
-  registerLocal(runtimeId: OptionalRuntimeId, fingerprint: string, loginSource: RuntimeLoginSource = runtimeId === "agy" ? "isolated" : "host"): void {
+  registerLocal(runtimeId: OptionalRuntimeId, fingerprint: string, loginSource: RuntimeLoginSource = "host"): void {
     if (this.closed) return fail();
     // A confirmed legacy binding may switch login source after restart, before a fresh discovery.
     // Its stored path and fingerprint are re-inspected just like a newly detected binary.
@@ -323,7 +324,7 @@ export class WorkspaceRuntimeInstaller {
     const current = found && inspectLocalRuntime(found.path, true);
     if (!found || !current || current.realPath !== found.realPath || current.fingerprint !== fingerprint) return fail();
     if (runtimeId === "kimi" && !isKimiCodeExecutable(found.path, found.version)) throw new Error(KIMI_LEGACY_MESSAGE);
-    if (!isLoginSource(loginSource) || runtimeId === "agy" && loginSource !== "isolated"
+    if (!isLoginSource(loginSource)
       || HOST_LOGIN_ONLY_RUNTIMES.includes(runtimeId) && loginSource !== "host") return fail();
     if (loginSource === "isolated" && runtimeId === "codex") this.privateHome(runtimeId);
     const state = this.locals.read();
@@ -355,7 +356,7 @@ export class WorkspaceRuntimeInstaller {
    * same fingerprint is the only way a legacy isolated binding can gain host access.
    */
   setLoginSource(runtimeId: unknown, source: unknown): RuntimeLoginSource {
-    if (!optionalRuntimeId(runtimeId) || !isLoginSource(source) || runtimeId === "agy" && source !== "isolated"
+    if (!optionalRuntimeId(runtimeId) || !isLoginSource(source)
       || HOST_LOGIN_ONLY_RUNTIMES.includes(runtimeId) && source !== "host") throw new Error("Invalid runtime login source");
     const local = this.locals.read().entries.some(row => row.runtimeId === runtimeId);
     if (!local && !this.state.read().entries.some(row => row.artifact.runtimeId === runtimeId)) return fail();
@@ -414,13 +415,18 @@ export class WorkspaceRuntimeInstaller {
     const row = local.entries.find(row => row.runtimeId === runtimeId), checked = row && inspectLocalRuntime(row.path, true);
     if (!row || !checked || checked.realPath !== row.realPath || checked.fingerprint !== row.fingerprint) return fail();
     if (runtimeId === "kimi" && !isKimiCodeExecutable(row.path, row.version)) throw new Error(KIMI_LEGACY_MESSAGE);
-    const identity = runtimeLoginIdentity("local", row, runtimeId === "agy" ? undefined : this.loginConfirmation(runtimeId, local)),
+    const identity = runtimeLoginIdentity("local", row, this.loginConfirmation(runtimeId, local)),
       verified = { command: row.path, ...checked, version: row.version, ...identity };
-    if (runtimeId === "agy") return { ...verified, env: { HOME: this.options.discovery?.home ?? userInfo().homedir,
-      USERPROFILE: this.options.discovery?.home ?? userInfo().homedir, PATH: `${dirname(row.path)}:${this.options.discovery?.path ?? process.env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin"}`,
-      DISABLE_AUTOUPDATER: "1", HARA_UPDATE_CHECK: "0" } };
     const { loginSource } = identity;
     if (HOST_LOGIN_ONLY_RUNTIMES.includes(runtimeId) && loginSource !== "host") return fail();
+    if (runtimeId === "agy") {
+      // Borrowed from Raft (drivers/antigravity.ts:20-27): strip SSH session markers so agy
+      // never switches to its separate SSH file-based token store instead of the host login.
+      const home = this.options.discovery?.home ?? this.accountHome();
+      const env: NodeJS.ProcessEnv = { ...this.hostEnv(row.path), HOME: home, USERPROFILE: home };
+      delete env.SSH_CLIENT; delete env.SSH_CONNECTION; delete env.SSH_TTY;
+      return { ...verified, env };
+    }
     if (loginSource === "host") return { ...verified, env: this.hostEnv(row.path) };
     const privateHome = this.privateHome(runtimeId);
     return { ...verified, env: { HOME: privateHome, USERPROFILE: privateHome, CODEX_HOME: join(privateHome, ".codex"),
@@ -460,7 +466,7 @@ export class WorkspaceRuntimeInstaller {
     return this.resolveUnproxied(runtimeId, installed.artifact.version, installed.artifact.sha256);
   }
   /** Host-attested directories, revalidated against the exact installed command and login selection. */
-  executionPolicyDirectories(runtimeId: "codex" | "claude" | "opencode" | "gemini" | "kimi" | "copilot" | "cursor" | "grok",
+  executionPolicyDirectories(runtimeId: "codex" | "claude" | "opencode" | "agy" | "gemini" | "kimi" | "copilot" | "cursor" | "grok",
     launched: { command: string; env: NodeJS.ProcessEnv; loginSource: RuntimeLoginSource }) {
     const current = this.resolveBoundUnproxied(runtimeId);
     if (current.command !== launched.command || current.loginSource !== launched.loginSource || current.env.HOME !== launched.env.HOME
@@ -470,12 +476,13 @@ export class WorkspaceRuntimeInstaller {
     const accountHome = this.accountHome(), home = current.env.HOME; if (!home) return fail();
     const runtimeHome = runtimeId === "claude" ? current.env.CLAUDE_CONFIG_DIR ?? join(home, ".claude")
       : runtimeId === "codex" ? current.env.CODEX_HOME ?? join(home, ".codex")
+      : runtimeId === "agy" ? join(home, ".gemini/antigravity-cli")
       : runtimeId === "gemini" ? join(home, ".gemini") : runtimeId === "kimi" ? join(home, ".kimi-code")
       : runtimeId === "opencode" ? join(current.env.XDG_DATA_HOME ?? join(home, ".local/share"), "opencode") : join(home, "." + runtimeId);
     return Object.freeze({ accountHome, runtimeHome, protectedStateRoots: Object.freeze([this.storage.runtimeProtectedStateRoot()]) });
   }
   /** Diagnostic metadata only: no login files, environment dump, paths or version probe. */
-  failureContext(runtimeId: "codex" | "claude" | "opencode" | "gemini" | "kimi" | "copilot" | "cursor" | "grok",
+  failureContext(runtimeId: "codex" | "claude" | "opencode" | "agy" | "gemini" | "kimi" | "copilot" | "cursor" | "grok",
     launched?: { env: NodeJS.ProcessEnv; loginSource: RuntimeLoginSource }): RuntimeFailureContext {
     let version: string | null = null, loginSource: RuntimeFailureContext["loginSource"] = "unknown";
     try {
@@ -588,7 +595,6 @@ export class WorkspaceRuntimeInstaller {
     const proposal = this.proposals.get(id);
     if (!proposal || proposal.controllerId !== controllerId || Date.parse(proposal.card.expiresAt) <= Date.now()) return fail();
     proposal.assertCurrent();
-    if (approved && proposal.card.runtimeId === "agy" && loginSource !== "isolated") throw new Error("Agy requires isolated login");
     if (approved && HOST_LOGIN_ONLY_RUNTIMES.includes(proposal.card.runtimeId) && loginSource !== "host") throw new Error("This runtime requires host login");
     this.proposals.delete(id); // single use, including a refusal
     if (!approved) return { operationId: null, state: "declined" };

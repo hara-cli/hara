@@ -3,7 +3,7 @@ import { expandedExtensionsIsolation } from "./expanded-isolation.js";
 import { RUNTIME_FAILURE_KINDS, validRuntimeAdmissionReason, type RuntimeAdmissionReason, type RuntimeFailureKind } from "./failure-envelope.js";
 export { RUNTIME_FAILURE_KINDS, type RuntimeFailureKind } from "./failure-envelope.js";
 export interface RuntimeFailureContext {
-  runtime: "codex" | "claude" | "opencode" | "pi" | "gemini" | "kimi" | "copilot" | "cursor" | "grok";
+  runtime: "codex" | "claude" | "opencode" | "pi" | "agy" | "gemini" | "kimi" | "copilot" | "cursor" | "grok";
   version: string | null;
   loginSource: "host" | "isolated" | "unknown";
   homeMatchesAccount: boolean | null;
@@ -87,7 +87,7 @@ const MAX_DATE_MS = 8_640_000_000_000_000;
 export function runtimeFailureMessage(input: RuntimeFailureContext & {
   kind: RuntimeFailureKind; admissionReason?: RuntimeAdmissionReason; elapsedMs: number; retryAtMs?: number; consecutiveFailures?: number; errorFirstLine?: string; rpc?: RuntimeRpcDiagnostic;
 }): string {
-  if (!["codex", "claude", "opencode", "pi", "gemini", "kimi", "copilot", "cursor", "grok"].includes(input.runtime)) throw new Error("Invalid diagnostic runtime");
+  if (!["codex", "claude", "opencode", "pi", "agy", "gemini", "kimi", "copilot", "cursor", "grok"].includes(input.runtime)) throw new Error("Invalid diagnostic runtime");
   const diagnostic: RuntimeFailureDiagnostic = {
     runtime: input.runtime,
     ...(input.runtime === "codex" ? runtimeRpcDiagnostic(input.rpc) : {}),

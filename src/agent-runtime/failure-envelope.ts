@@ -13,7 +13,7 @@ export type RuntimeAdmissionReason = "prompt_reference_refused" | "instruction_i
 export function validRuntimeAdmissionReason(runtime: unknown, kind: unknown, value: unknown): value is RuntimeAdmissionReason {
   if (value === "instruction_import_unverified") return kind === "runtime_failed" && (runtime === "claude" || runtime === "gemini");
   return kind === "runtime_permission_denied" && (value === "copilot_paused" && runtime === "copilot"
-    || value === "prompt_reference_refused" && (runtime === "gemini" || runtime === "cursor"));
+    || value === "prompt_reference_refused" && (runtime === "gemini" || runtime === "cursor" || runtime === "agy"));
 }
 
 export function isRuntimeFailureKind(value: unknown): value is RuntimeFailureKind {

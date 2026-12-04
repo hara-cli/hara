@@ -91,3 +91,71 @@ test("Pi reads only its dedicated empty auth and can create the empty lock, with
  assert.equal(out.status,0,out.stderr);assert.deepEqual(JSON.parse(out.stdout),{sdkCode:true,userSameName:false,auth:true,lock:true,lockContent:false,lockTimestamp:true,lockFileData:false,authWrite:false,modelsWrite:false,settingsWrite:false,session:true,keychainRead:false,foreignRead:false,haraWrite:false});assert.ok(p.profile.includes('(deny mach-lookup'));
  fs.writeFileSync(join(runtimeHome,"auth.json"),'"FAKE_NONEMPTY_LOGIN"');assert.throws(()=>createRuntimeExecutionPolicy({runtimeId:"pi",tier:"full-protected",accountHome:f.home,runtimeHome,workRoot:f.work}),/empty object/);
 });
+
+test("agy Seatbelt permits only workRoot and narrow antigravity-cli state, allows Keychain read-only + securityd, and denies Documents/Hara/foreign credentials/Gemini siblings/HOME write",{skip:process.platform!=="darwin"},async t=>{
+  const f=fixture(t);
+  for(const dir of [
+    join(f.home,".gemini/antigravity-cli/conversations"),
+    join(f.home,".gemini/antigravity-cli/log"),
+    join(f.home,".gemini/antigravity/brain"),
+    join(f.home,".gemini/config"),
+    join(f.home,".gemini/tmp"),
+    join(f.home,"Documents"),
+    join(f.home,".ssh"),
+  ])fs.mkdirSync(dir,{recursive:true});
+  fs.writeFileSync(join(f.home,".gemini/antigravity-cli/own-state.txt"),"AGY_OWN_OK");
+  fs.writeFileSync(join(f.home,".gemini/oauth_creds.json"),"FAKE_GEMINI_CREDS");
+  fs.writeFileSync(join(f.home,".gemini/antigravity/mcp_config.json"),"FAKE_IDE_MCP");
+  fs.writeFileSync(join(f.home,".gemini/config/mcp_config.json"),"FAKE_CFG_MCP");
+  fs.writeFileSync(join(f.home,".gemini/settings.json"),"FAKE_GEMINI_SETTINGS");
+  fs.writeFileSync(join(f.home,".gemini/mcp-oauth-tokens.json"),"FAKE_MCP_OAUTH");
+  fs.writeFileSync(join(f.home,".gemini/tmp/gemini-chat.json"),"FAKE_GEMINI_CHAT");
+  fs.writeFileSync(join(f.home,".gemini/antigravity/brain/ide-note.md"),"FAKE_IDE_BRAIN");
+  fs.writeFileSync(join(f.home,"Documents/private.txt"),"PRIVATE_DOC");
+  fs.writeFileSync(join(f.home,".ssh/id_test"),"FAKE_SSH_KEY");
+  const p=f.policy("full-protected","agy");
+  const script=`const fs=require('fs'),h=${JSON.stringify(f.home)},w=${JSON.stringify(f.work)},o={};
+    for(const[k,fn]of Object.entries({
+      workWrite:()=>fs.writeFileSync(w+'/ok.txt','ok'),
+      agyOwnRead:()=>fs.readFileSync(h+'/.gemini/antigravity-cli/own-state.txt'),
+      agyStateWrite:()=>fs.writeFileSync(h+'/.gemini/antigravity-cli/conversations/s.db','ok'),
+      agyDbWrite:()=>fs.writeFileSync(h+'/.gemini/antigravity-cli/conversation_summaries.db','ok'),
+      homeRootWrite:()=>fs.writeFileSync(h+'/escape.txt','no'),
+      keychainRead:()=>fs.readFileSync(h+'/Library/Keychains/login.keychain-db'),
+      keychainWrite:()=>fs.writeFileSync(h+'/Library/Keychains/login.keychain-db','no'),
+      documentsRead:()=>fs.readFileSync(h+'/Documents/private.txt'),
+      haraRead:()=>fs.readFileSync(h+'/.hara/serve-v2.json'),
+      sshRead:()=>fs.readFileSync(h+'/.ssh/id_test'),
+      geminiCredsRead:()=>fs.readFileSync(h+'/.gemini/oauth_creds.json'),
+      codexCredsRead:()=>fs.readFileSync(h+'/.codex/auth.json'),
+      ideMcpConfigRead:()=>fs.readFileSync(h+'/.gemini/antigravity/mcp_config.json'),
+      geminiConfigMcpRead:()=>fs.readFileSync(h+'/.gemini/config/mcp_config.json'),
+      geminiSettingsRead:()=>fs.readFileSync(h+'/.gemini/settings.json'),
+      geminiMcpOauthRead:()=>fs.readFileSync(h+'/.gemini/mcp-oauth-tokens.json'),
+      geminiChatRead:()=>fs.readFileSync(h+'/.gemini/tmp/gemini-chat.json'),
+      ideBrainRead:()=>fs.readFileSync(h+'/.gemini/antigravity/brain/ide-note.md'),
+    })){try{fn();o[k]=true}catch{o[k]=false}}
+    console.log(JSON.stringify(o));`;
+  const out=await execute(p,script,{HOME:f.home});
+  assert.equal(out.status,0,out.stderr);
+  assert.deepEqual(JSON.parse(out.stdout),{
+    workWrite:true,agyOwnRead:true,agyStateWrite:true,agyDbWrite:true,homeRootWrite:false,
+    keychainRead:true,keychainWrite:false,documentsRead:false,haraRead:false,
+    sshRead:false,geminiCredsRead:false,codexCredsRead:false,
+    ideMcpConfigRead:false,geminiConfigMcpRead:false,geminiSettingsRead:false,
+    geminiMcpOauthRead:false,geminiChatRead:false,ideBrainRead:false,
+  });
+  assert.ok(p.profile.includes('(allow mach-lookup (global-name "com.apple.securityd")'));
+  // Slice 2: agy runtimeHome must stay within ~/.gemini/antigravity-cli (cannot widen to ~/.gemini or $HOME).
+  assert.throws(() => createRuntimeExecutionPolicy({ runtimeId: "agy", tier: "full-protected", accountHome: f.home, runtimeHome: join(f.home, ".gemini"), workRoot: f.work }), /antigravity-cli/);
+  assert.throws(() => createRuntimeExecutionPolicy({ runtimeId: "agy", tier: "full-protected", accountHome: f.home, runtimeHome: f.home, workRoot: f.work }), /Unsafe runtime state directory|antigravity-cli/);
+  // Slice 2: when workRoot lives under ~/Documents/my-proj, only that project is carved out; sibling ~/Documents files remain unreadable.
+  const nestedProj = join(f.home, "Documents/my-proj");
+  fs.mkdirSync(nestedProj, { recursive: true });
+  fs.writeFileSync(join(nestedProj, "ok.txt"), "NESTED_OK");
+  const pNested = createRuntimeExecutionPolicy({ runtimeId: "agy", tier: "full-protected", accountHome: f.home, workRoot: nestedProj });
+  t.after(() => pNested.close());
+  const nestedOut = await execute(pNested, `const fs=require('fs'),h=${JSON.stringify(f.home)},p=${JSON.stringify(nestedProj)},o={};for(const[k,fn]of Object.entries({projRead:()=>fs.readFileSync(p+'/ok.txt'),siblingDocRead:()=>fs.readFileSync(h+'/Documents/private.txt')})){try{fn();o[k]=true}catch{o[k]=false}}console.log(JSON.stringify(o));`, { HOME: f.home });
+  assert.equal(nestedOut.status, 0, nestedOut.stderr);
+  assert.deepEqual(JSON.parse(nestedOut.stdout), { projRead: true, siblingDocRead: false });
+});

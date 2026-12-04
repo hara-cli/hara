@@ -601,7 +601,7 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
       // A new binding defaults to the host login; `isolated` must be asked for explicitly because it is
       // the mode that makes the user sign in again. The renderer's confirmation card is the human gate.
       if (params.loginSource !== undefined && params.loginSource !== "host" && params.loginSource !== "isolated") throw new Error("Invalid runtime login source");
-      host.registerLocalRuntime(workspaceId, params.runtimeId, params.fingerprint, params.loginSource === "isolated" || params.loginSource === undefined && params.runtimeId === "agy" ? "isolated" : "host");
+      host.registerLocalRuntime(workspaceId, params.runtimeId, params.fingerprint, params.loginSource === "isolated" ? "isolated" : "host");
       return { registered: true }; }
     // Switching back and forth reuses `registerLocal` with the same verified fingerprint and a different
     // `loginSource`; no second method name is introduced for the same confirmed decision.

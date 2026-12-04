@@ -12,8 +12,8 @@ import { redactSensitiveText } from "../security/secrets.js";
 import { ControlledReadScope, ControlledReadScopeUnavailable } from "./controlled-read-scope.js";
 
 export type RuntimePermissionTier = "full-protected" | "controlled";
-export type RegisteredPolicyRuntime = "pi" | "codex" | "claude" | "opencode" | "gemini" | "copilot" | "cursor" | "kimi" | "grok";
-const RUNTIMES: readonly string[] = ["pi", "codex", "claude", "opencode", "gemini", "copilot", "cursor", "kimi", "grok"];
+export type RegisteredPolicyRuntime = "pi" | "codex" | "claude" | "opencode" | "agy" | "gemini" | "copilot" | "cursor" | "kimi" | "grok";
+const RUNTIMES: readonly string[] = ["pi", "codex", "claude", "opencode", "agy", "gemini", "copilot", "cursor", "kimi", "grok"];
 export const isRuntimePermissionTier = (value: unknown): value is RuntimePermissionTier => value === "full-protected" || value === "controlled";
 
 /** Jeff 2026-11-08 (decision B): macOS keeps Seatbelt write protection with no unprotected fallback.
@@ -236,19 +236,19 @@ export class RuntimeExecutionPolicy {
     }
     const roots: Record<RegisteredPolicyRuntime, string> = {
       pi: join(home, ".pi/agent"), codex: join(home, ".codex"), claude: join(home, ".claude"), opencode: join(home, ".local/share/opencode"),
-      gemini: join(home, ".gemini"), copilot: join(home, ".copilot"), cursor: join(home, ".cursor"), kimi: join(home, ".kimi-code"), grok: join(home, ".grok"),
+      agy: join(home, ".gemini/antigravity-cli"), gemini: join(home, ".gemini"), copilot: join(home, ".copilot"), cursor: join(home, ".cursor"), kimi: join(home, ".kimi-code"), grok: join(home, ".grok"),
     };
     const runtimeHome = input.runtimeHome ? physical(input.runtimeHome) : physical(roots[input.runtimeId]);
     const dirs: Record<RegisteredPolicyRuntime, string[]> = {
       pi: ["sessions", "log", "tmp"], codex: ["sessions", "archived_sessions", "log", "tmp", "shell_snapshots", "thread-writer-locks"],
       claude: ["projects", "todos", "debug", "session-env", "shell-snapshots", "file-history", "cache", "plans", "paste-cache"],
-      opencode: ["."], gemini: ["tmp", "history"], copilot: ["session-state", "logs"], cursor: ["chats"], kimi: ["sessions", "logs", "locks/sessions"], grok: ["sessions", "logs"],
+      opencode: ["."], agy: ["conversations", "implicit", "log", "cache", "mcp", "brain"], gemini: ["tmp", "history"], copilot: ["session-state", "logs"], cursor: ["chats"], kimi: ["sessions", "logs", "locks/sessions"], grok: ["sessions", "logs"],
     };
     const writes = authProbe ? [] : dirs[input.runtimeId].map(name => physical(join(runtimeHome, name)));
     if (input.runtimeId === "opencode") writes.push(physical(join(home, ".cache/opencode")), physical(join(home, ".local/state/opencode")));
     if (input.runtimeId === "cursor") writes.push(physical(join(home, ".cursor-agent/sessions")));
     const authNames: Record<RegisteredPolicyRuntime, string[]> = {
-      pi: ["auth.json"], codex: ["auth.json"], claude: [".credentials.json"], opencode: ["auth.json"], gemini: ["oauth_creds.json", "google_accounts.json"],
+      pi: ["auth.json"], codex: ["auth.json"], claude: [".credentials.json"], opencode: ["auth.json"], agy: [], gemini: ["oauth_creds.json", "google_accounts.json"],
       copilot: ["config.json"], cursor: ["cli-config.json"], kimi: ["config.toml", "credentials/kimi-code.json"], grok: ["user-settings.json", "auth.json"],
     };
     const allCredentials = Object.entries(roots).flatMap(([id, root]) => authNames[id as RegisteredPolicyRuntime].map(name => physical(join(root, name))));
@@ -257,6 +257,9 @@ export class RuntimeExecutionPolicy {
     allCredentials.push(physical(join(home, ".config/gh/hosts.yml")), physical(join(home, ".claude.json")));
     if (input.runtimeId === "claude" && runtimeHome === physical(roots.claude) && input.loginSource !== "isolated") ownCredentials.push(physical(join(home, ".claude.json")));
     if (runtimeHome === sep || runtimeHome === home || contains(runtimeHome, this.workRoot)) throw new Error("Unsafe runtime state directory");
+    if (input.runtimeId === "agy" && !contains(physical(roots.agy), runtimeHome)) {
+      throw new Error("Agy runtimeHome must stay within ~/.gemini/antigravity-cli");
+    }
     const piAuth = input.runtimeId === "pi" ? physical(join(runtimeHome, "auth.json")) : undefined;
     if (piAuth) {
       if (!input.runtimeHome || contains(this.workRoot, runtimeHome) || contains(physical(join(home, ".pi")), runtimeHome)) throw new Error("Pi requires a dedicated empty-auth agent directory");
@@ -288,7 +291,27 @@ export class RuntimeExecutionPolicy {
         if (dirname(p) === p) break;
       }
     }
-    const foreignRoots = Object.entries(roots).filter(([id]) => id !== input.runtimeId).map(([, root]) => physical(root));
+    // agy stores its runtime state under ~/.gemini/antigravity-cli (a child of roots.gemini).
+    // Keep ~/.gemini denied for agy except its own antigravity-cli subtree so sibling Gemini/IDE
+    // files (antigravity/mcp_config.json, config/mcp_config.json, settings.json, mcp-oauth-tokens.json,
+    // Gemini conversations, IDE brain) remain unreadable.
+    const foreignRoots = Object.entries(roots)
+      .filter(([id]) => id !== input.runtimeId && !(input.runtimeId === "agy" && id === "gemini"))
+      .map(([, root]) => physical(root));
+    const agyGeminiSiblingDeny = input.runtimeId === "agy"
+      ? [`(deny file-read-data (require-all (subpath ${quote(physical(roots.gemini))}) (require-not (subpath ${quote(runtimeHome)}))))`]
+      : [];
+    // Deny ~/Documents, ~/Desktop, ~/Downloads for agy; if a project root lives inside one of them,
+    // carve out only that project root via require-not instead of exposing the entire sibling folder.
+    const agyPrivateUserDirRules = input.runtimeId === "agy"
+      ? ["Documents", "Desktop", "Downloads"].map(name => physical(join(home, name))).flatMap(dir => {
+          if (projectRoots.some(project => contains(project, dir))) return [];
+          const nestedProjects = projectRoots.filter(project => contains(dir, project));
+          if (!nestedProjects.length) return [`(deny file-read-data (subpath ${quote(dir)}))`];
+          const exceptions = nestedProjects.map(project => `(require-not (subpath ${quote(project)}))`).join(" ");
+          return [`(deny file-read-data (require-all (subpath ${quote(dir)}) ${exceptions}))`];
+        })
+      : [];
     const foreignCredentials = allCredentials.filter(path => !ownCredentials.includes(path) && path !== piAuth);
     const generic = '#"(^|/)(auth[.]json|[.]credentials[.]json|oauth_creds[.]json|credentials([.][^/]*)?|[.]git-credentials|[.]netrc|[.]env([.][^/]*)?)$"';
     const readableExceptions = [...ownCredentials, ...(piAuth ? [piAuth] : [])].map(path => `(require-not (literal ${quote(path)}))`).join(" ");
@@ -307,6 +330,8 @@ export class RuntimeExecutionPolicy {
       "(deny file-link)",
       `(deny file-write*\n  ${protectedPaths}\n  ${quotedSubpaths([...secretDirs, ...keychains])}\n  ${literals([...allCredentials, ...ownCredentials])}\n  (regex ${generic}))`,
       `(deny file-read-data\n  ${quotedSubpaths([...secretDirs, ...foreignRoots, ...pluginRoots])}\n  ${literals(foreignCredentials)}\n  (require-all (regex ${generic}) ${genericReadExceptions}))`,
+      ...agyGeminiSiblingDeny,
+      ...agyPrivateUserDirRules,
       // Jeff 2026-11-03: native host login uses the original Keychain and securityd ACL, no copy.
       `${input.runtimeId === "pi" ? "(deny" : "(allow"} mach-lookup (global-name "com.apple.securityd") (global-name "com.apple.secd") (global-name "com.apple.securityd.xpc"))`,
       ...(input.runtimeId === "pi" ? [`(deny file-read-data ${quotedSubpaths(keychains)})`] : []),
@@ -331,6 +356,12 @@ export class RuntimeExecutionPolicy {
       lines.push(`(allow file-write-create (require-all (literal ${quote(runtimeHome)}) (vnode-type DIRECTORY)))`,
         `(allow file-write* (literal ${quote(join(runtimeHome, "session_index.jsonl"))}) (literal ${quote(join(runtimeHome, "workspaces.json"))}) (regex ${quote(workspaceTemp)}))`,
         `(allow file-write* (require-all (literal ${quote(join(runtimeHome, "locks"))}) (vnode-type DIRECTORY)))`);
+    }
+    // Jeff 2026-12-04: agy host login mirrors existing native runtimes (Keychain read-only + securityd,
+    // no arbitrary HOME write). Permit only its closed conversation/summary DB basenames under antigravity-cli.
+    if (input.runtimeId === "agy") {
+      const prefix = runtimeHome.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      lines.push(`(allow file-write* (regex ${quote("^" + prefix + "/(conversation_summaries[.]db(-wal|-shm|-journal)?|jetbox_summaries_proto[.]pb([.]tmp.*)?|jetski_state[.]pbtxt([.]tmp.*)?|installation_id)$")}))`);
     }
     if (input.runtimeId === "gemini") {
       const prefix = runtimeHome.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
