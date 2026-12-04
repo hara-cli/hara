@@ -14,6 +14,7 @@ import { claudeCliMcpFixture, until } from "./helpers/claude-cli-mcp.mjs";
 
 const CAPABILITY = "workspace.runtime.claude-outcome.v1";
 const LIVE_TRACE = "workspace.live-trace.v1";
+const SUPPLEMENT = "workspace.session.claude-supplement.v1";
 const darwin = process.platform === "darwin" ? undefined : "requires macOS Seatbelt";
 const settled = view => ["completed", "blocked", "cancelled"].includes(view.conversation.state);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -71,12 +72,17 @@ async function fakeClaude() {
   const metadata = join(home, ".claude/debug/hara-fixture.json");
   if (fs.existsSync(join(home, ".claude/debug"))) {
     notes.launchCount = fs.existsSync(metadata) ? JSON.parse(fs.readFileSync(metadata, "utf8")).launchCount + 1 : 1;
+    if (mode === "stdin-closed") {
+      notes.stdinAtEof = fs.fstatSync(0).isCharacterDevice() && !process.stdin.isTTY && fs.readSync(0, Buffer.alloc(1), 0, 1, null) === 0;
+      notes.argvPrint = args[0] === "-p" && args[1]?.includes("Hello.") && args.slice(2).every(arg =>
+        !["--input-format", "--permission-prompt-tool", "--replay-user-messages", "--resume", "--continue"].includes(arg));
+    }
     fs.writeFileSync(metadata, JSON.stringify(notes));
     fs.writeFileSync(join(home, ".claude/debug/last-model-input"), args[1]);
   }
   const emit = fields => console.log(JSON.stringify({ ...fields, session_id: "fixture-primary" }));
   emit({ type: "system", subtype: "init" });
-  if (mode === "live-trace") {
+  if (mode === "live-trace" || mode === "stdin-closed") {
     const path = join(cwd, "指南.md");
     emit({ type: "assistant", parent_tool_use_id: null, message: { role: "assistant", content: [
       { type: "tool_use", id: "toolu_live_read", name: "Read", input: { file_path: path } },
@@ -135,6 +141,24 @@ test("the Workspace publishes the current Claude tool before its program ends", 
   assert.equal(files(f, "provider-outcome-").length, 0);
   for (const path of files(f, "").filter(path => /\.(json|jsonl)$/u.test(path)))
     assert.doesNotMatch(fs.readFileSync(path, "utf8"), /CLAUDE_TRACE_[A-Z]+_SENTINEL|toolu_live_read|fixture-primary/u);
+});
+
+test("an offered Claude supplement capability leaves the unverified input channel closed", { skip: darwin }, async t => {
+  const f = await fixture(t, "stdin-closed", [CAPABILITY, LIVE_TRACE, SUPPLEMENT]);
+  assert(!f.init.capabilities.includes(SUPPLEMENT));
+  await f.read();
+  await f.send("Hello.");
+  const view = await until(f.read, value => value.conversation.liveTrace?.active.some(row => row.toolName === "read_file"));
+  const { runId, attemptId, sessionId } = view.conversation.liveTrace.report;
+  assert.equal(f.meta().argvPrint, true);
+  assert.equal(f.meta().stdinAtEof, true);
+  await assert.rejects(f.request("workspace.session.supplement", { ...f.scope, agentId: f.main.agentId,
+    runId, attemptId, sessionId, requestId: randomUUID(), message: "Unsent fixture text" }), /unsupported Workspace method/u);
+  fs.writeFileSync(f.command + ".release", "");
+  const done = await until(f.read, settled);
+  assert.equal(f.meta().launchCount, 1);
+  assert.doesNotMatch(JSON.stringify(done.conversation.history), /Unsent fixture text/u);
+  assert(done.conversation.history.some(entry => entry.role === "assistant" && entry.text === "Fixture reply"));
 });
 
 test("Claude login query shares the launch environment, stays read-only, and gates the native error projection", { skip: darwin }, async t => {
