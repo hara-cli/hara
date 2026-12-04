@@ -13,6 +13,7 @@ import {
   type Stats,
 } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { sensitiveFileError } from "./security/sensitive-files.js";
 import { optionalPosixOpenFlag } from "./fs-open-flags.js";
@@ -258,6 +259,54 @@ export function readVerifiedRegularFileSnapshotSync(
     mode: snapshot.mode,
     nlink: snapshot.nlink,
   };
+}
+
+/** Darwin fcntl.h, not exported by Node. Covers every component and must be used without O_NOFOLLOW. */
+export const DARWIN_O_NOFOLLOW_ANY = 0x20000000;
+
+/** Read through Host-owned paths in the controlled native macOS tier. Keep every directory
+ * descriptor open and verify the complete chain before returning the bounded leaf bytes. */
+export function readControlledWorkspaceFileSync(root: string, path: string, maxBytes: number, options: VerifiedRegularFileReadOptions): string {
+  const tail = relative(root, path);
+  if (process.platform !== "darwin" || !tail || isAbsolute(tail) || tail === ".." || tail.startsWith(".." + sep))
+    throw new Error("Workspace file read boundary is unavailable");
+  const action = options.action ?? "read";
+  if (options.protectSensitive !== false) {
+    const denied = sensitiveFileError(path, action);
+    if (denied) throw new ProtectedContextFileError(denied);
+  }
+  const flags = constants.O_RDONLY | constants.O_NONBLOCK | DARWIN_O_NOFOLLOW_ANY;
+  const stamp = (info: BigIntStats) => [info.dev, info.ino, info.mode, info.nlink, info.size, info.mtimeNs, info.ctimeNs].join(":");
+  const held: { path: string; fd: number; stamp: string }[] = [];
+  const assertHeld = () => {
+    for (const row of held) {
+      if (stamp(fstatSync(row.fd, { bigint: true })) !== row.stamp || stamp(lstatSync(row.path, { bigint: true })) !== row.stamp
+        || realpathSync.native(row.path) !== row.path) throw new Error("Workspace file read identity changed");
+    }
+  };
+  let device: bigint | undefined;
+  const capture = (path: string, directory: boolean) => {
+    const observed = lstatSync(path, { bigint: true });
+    if (directory ? !observed.isDirectory() : !observed.isFile() || observed.nlink !== 1n) throw new NonRegularFileError(path);
+    if (device !== undefined && observed.dev !== device) throw new Error("Workspace file device changed");
+    const fd = openSync(path, flags | (directory ? constants.O_DIRECTORY : 0));
+    held.push({ path, fd, stamp: stamp(observed) });
+    return { fd, observed };
+  };
+  try {
+    device = capture(root, true).observed.dev;
+    let cursor = root;
+    const parts = tail.split(sep);
+    for (const part of parts.slice(0, -1)) { cursor = join(cursor, part); capture(cursor, true); }
+    const leaf = capture(path, false);
+    assertHeld();
+    const limit = checkedContextLimit(maxBytes);
+    if (leaf.observed.size > BigInt(limit)) throw new FileReadLimitError(path, limit);
+    const bytes = readFdBytesSync(leaf.fd, Math.min(limit + 1, Number(leaf.observed.size) + 1));
+    if (bytes.length !== Number(leaf.observed.size)) throw new Error("Workspace file size changed");
+    assertHeld();
+    return decodeUtf8Strict(bytes, path);
+  } finally { for (const row of held.reverse()) closeSync(row.fd); }
 }
 
 /** Binary-safe synchronous counterpart for bounded local presentation assets. It retains the same

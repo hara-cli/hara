@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep, join, dirname } from "node:path";
 import { atomicWriteText, bindAtomicWritePath, bindHaraPrivateStateWritePath } from "../fs-write.js";
-import { readVerifiedRegularFileSnapshotSync } from "../fs-read.js";
+import { readControlledWorkspaceFileSync, readVerifiedRegularFileSnapshotSync } from "../fs-read.js";
 import type { Tool } from "../tools/registry.js";
 import { exact, plain, text } from "./local-state.js";
 import { assertFolderModelText, containsFolderCredentialValue, folderModelLabel, FolderCredentialBlocked, isFolderCredentialFile } from "./folder-model-safety.js";
@@ -36,7 +36,8 @@ interface FolderRead {
 }
 
 /** Host-scoped project tools. A kept folder grant is accepted by workspace_read only. */
-export function localWorkspaceFileTools(project: string, assertCurrent: () => void, managed?: { legacyProject: string; ownHome: string; onWrite: () => void; beginWrite?: () => () => void }, folderRead?: FolderRead): Tool[] {
+export function localWorkspaceFileTools(project: string, assertCurrent: () => void, managed?: { legacyProject: string; ownHome: string; onWrite: () => void; beginWrite?: () => () => void },
+  folderRead?: FolderRead, controlledRead = false): Tool[] {
   const assertLive = () => { assertAgentBoundaryEffectCurrent(); assertCurrent(); };
   const selectedRoot = (root: unknown) => {
     if (root === undefined || root === "home") return project;
@@ -84,10 +85,13 @@ export function localWorkspaceFileTools(project: string, assertCurrent: () => vo
   const schema = { type: "object" as const, properties: { path: { type: "string" }, ...(managed ? { root: { type: "string", enum: ["home", "legacy"] } } : {}) }, required: ["path"] };
   const read = (input: unknown) => {
     if (!plain(input) || !exact(input, ["path", ...(Object.hasOwn(input, "root") && managed ? ["root"] : [])])) throw new WorkspaceFileToolError("EINVAL", "invalid Workspace read input");
-    const path = target(input.path, input.root), snapshot = snapshotAt(path);
+    const path = target(input.path, input.root);
+    const contents = controlledRead
+      ? readControlledWorkspaceFileSync(selectedRoot(input.root), path, 128 * 1024, { protectSensitive: !managedStateFile(path) })
+      : snapshotAt(path)?.text;
     assertLive();
-    if (!snapshot) throw new Error("Workspace file does not exist");
-    return { path: input.path as string, text: snapshot.text, sha256: createHash("sha256").update(snapshot.text).digest("hex"), bytes: Buffer.byteLength(snapshot.text) };
+    if (contents === undefined) throw new Error("Workspace file does not exist");
+    return { path: input.path as string, text: contents, sha256: createHash("sha256").update(contents).digest("hex"), bytes: Buffer.byteLength(contents) };
   };
   const grants = folderRead?.references().map(({ id, path }) => ({ id, label: folderModelLabel(path, folderRead.apiKey) })) ?? [];
   const readSchema = folderRead ? { ...schema, properties: { ...schema.properties, grantId: { type: "string" } } } : schema;

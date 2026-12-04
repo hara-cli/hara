@@ -173,6 +173,8 @@ export function createRegisteredCliMcpTurn(input: {
   prepareContinuation?(): Promise<void>;
   /** Engines without a verified literal input mode reject an at sign anywhere in the assembled prompt. */
   atReferenceBlockReason?(): string;
+  /** A Host-only launch gate. A held result never creates a tool endpoint. */
+  beforeEndpoint?(): Promise<string | undefined>;
   launch(endpoint: WorkspaceMcpEndpoint, prompt: string, activity: () => void, args: TurnArgs): Promise<ExternalCommandCaptureResult>;
 }) {
   const stopped = new AbortController();
@@ -223,6 +225,12 @@ export function createRegisteredCliMcpTurn(input: {
           const errorMsg = input.atReferenceBlockReason();
           await close();
           return { text: "", toolUses: [], stop: "error", errorMsg };
+        }
+        if (input.beforeEndpoint) {
+          const held = await input.beforeEndpoint();
+          if (held) { await close(); return { text: "", toolUses: [], stop: "error", errorMsg: held }; }
+          input.assertCurrent();
+          if (closed || args.signal?.aborted || input.signal.aborted) return { text: "", toolUses: [], stop: "error", errorMsg: "interrupted" };
         }
         endpoint = await (input.createEndpoint ?? createWorkspaceMcpEndpoint)({ signal: AbortSignal.any([input.signal, stopped.signal]), assertCurrent: input.assertCurrent,
           bearerToken: input.bearerToken,

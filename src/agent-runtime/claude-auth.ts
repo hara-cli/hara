@@ -2,7 +2,7 @@ import type { WorkspaceRuntimeInstaller } from "../workspace/runtime-install.js"
 import { withWorkspaceClaudeAuthProbe, type WorkspaceRunPermit } from "../workspace/execution.js";
 import { runExternalCommandCapture } from "../external-sessions/process.js";
 import { claudeRestrictedSettingsArgs, claudeRuntimeEnvironment, parseClaudeObject } from "./claude-cli.js";
-import { createRuntimeExecutionPolicy } from "./execution-policy.js";
+import { createRuntimeExecutionPolicy, type RuntimeExecutionPolicyInput } from "./execution-policy.js";
 import { WORKSPACE_MCP_TOKEN_ENV } from "./registered-cli-mcp.js";
 import { workspaceRuntimePolicyInput } from "./workspace-native-policy.js";
 
@@ -31,11 +31,11 @@ export function claudeEnvironmentWithoutMcp(source: NodeJS.ProcessEnv): NodeJS.P
 }
 
 export async function probeWorkspaceClaudeAuth(permit: WorkspaceRunPermit, installer: WorkspaceRuntimeInstaller,
-  prepared: Prepared, cwd: string, signal: AbortSignal): Promise<ClaudeAuthVisibility> {
+  prepared: Prepared, cwd: string, signal: AbortSignal, controlledInput?: RuntimeExecutionPolicyInput): Promise<ClaudeAuthVisibility> {
   // The fixed argv and the status schema have been checked against this supported CLI.
   if (!canProbeWorkspaceClaudeAuth(prepared)) return "unknown";
   const env = claudeEnvironmentWithoutMcp(prepared.env);
-  const policy = createRuntimeExecutionPolicy(workspaceRuntimePolicyInput(permit, "claude", prepared, "attempt", installer), { claudeAuthProbe: true });
+  const policy = createRuntimeExecutionPolicy(controlledInput ?? workspaceRuntimePolicyInput(permit, "claude", prepared, "attempt", installer), { claudeAuthProbe: true });
   return withWorkspaceClaudeAuthProbe(permit, policy, async () => {
     const launch = policy.wrap({ command: prepared.command, env, args: [...claudeRestrictedSettingsArgs(), "auth", "status", "--json"] });
     launch.env = claudeRuntimeEnvironment(launch.env, policy.tempRoot);

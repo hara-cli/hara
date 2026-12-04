@@ -5,7 +5,8 @@ import { claudeFirstMessage, claudeRestrictedSettingsArgs, claudeRuntimeEnvironm
 import { canProbeWorkspaceClaudeAuth, claudeEnvironmentWithoutMcp, probeWorkspaceClaudeAuth } from "./claude-auth.js";
 import { claudeRuntimeFailureKind } from "./claude-outcome.js";
 import { runtimeWriteProtection, workspaceRunPermissionTier } from "./execution-policy.js";
-import { newWorkspaceNativePolicy, endWorkspaceNativePolicy, observeWorkspaceNativeItem } from "./workspace-native-policy.js";
+import { beginWorkspaceNativePolicy, controlledReadFailure, newWorkspaceNativePolicy, endWorkspaceNativePolicy,
+  observeWorkspaceNativeItem, prepareWorkspaceControlledRead } from "./workspace-native-policy.js";
 import { classifyRuntimeFailure, runtimeFailureMessage } from "./failure-diagnostics.js";
 import { runtimeFailureKind } from "./failure-envelope.js";
 import { runtimeFailureTracker } from "./failure-tracker.js";
@@ -86,21 +87,28 @@ export function registeredCliDriver(id: "codex" | "claude", installer: Workspace
     if (!permit || permit.binding.agent.runtimeId !== id || permit.binding.agent.taskId !== binding.taskId) {
       return { status: "error", error: "Agent Runtime '" + id + "' requires its exact Workspace run permit" };
     }
-    const assertCurrent = () => assertWorkspaceRunAdmission(permit, options, id);
+    const assertAdmitted = () => assertWorkspaceRunAdmission(permit, options, id);
+    const strict = id === "claude" && installer.requiresControlledNativeRead(id, workspaceRunPermissionTier(permit));
+    const readCancellation = strict ? new AbortController() : undefined;
+    const signal = readCancellation ? AbortSignal.any([options.signal!, readCancellation.signal]) : options.signal!;
+    let readAdmission: Awaited<ReturnType<typeof prepareWorkspaceControlledRead>> | undefined;
+    const assertCurrent = () => readAdmission ? readAdmission.assertCurrent() : assertAdmitted();
     const assertClaudeView = id === "claude" ? workspaceClaudeAuthViewGuard(permit) : undefined;
     let claudeProbeStarted = false;
     let terminalClaudeFailure: WorkspaceClaudeFailure | undefined;
     assertCurrent();
     if (options.signal?.aborted) return { status: "error", error: "Agent Runtime execution cancelled" };
     const objective = options.taskIntake?.task.objective ?? history.slice().reverse().find(message => message.role === "user")?.content ?? "";
-    const selection = models ? await models.launchSelection(id, objective).catch(() => {
+    const savedStrict = strict ? models?.selection(id) : undefined;
+    const selection = savedStrict ? { ...savedStrict, effort: launchableSavedEffort(savedStrict.effort), effortSource: "default" as const }
+      : models ? await models.launchSelection(id, objective).catch(() => {
       const saved = models.selection(id); return { ...saved, effort: launchableSavedEffort(saved.effort),
         effortSource: saved.effort === ENGINE_DEFAULT_EFFORT ? "default" as const : saved.effort != null && saved.effort !== "auto" ? "user" as const : "auto" as const };
     }) : null;
     assertCurrent();
     const model = selection?.modelId ?? null, effort = selection?.effort ?? null;
     try { workspaceRunRuntimeStages(permit)?.setRuntime({ effortSource: selection?.effortSource ?? "default" }); } catch { /* Observation only. */ }
-    if (effort && models && !(await models.effortLaunchable(id))) {
+    if (effort && models && !strict && !(await models.effortLaunchable(id))) {
       return { status: "error", error: "Agent Runtime '" + id + "' does not support reasoning effort; no level was applied" };
     }
     let successfulUse: (() => void) | undefined;
@@ -112,7 +120,19 @@ export function registeredCliDriver(id: "codex" | "claude", installer: Workspace
     }
     let hostSeed: { ledger: WorkspaceContextCompactions; summary: ContextSummary; source: NonNullable<ReturnType<typeof workspaceCompactionSource>>; tokens: number; historyBoundary: number; sourceKey: string } | undefined;
     const native = createRegisteredCliMcpTurn({
-      signal: options.signal!, assertCurrent, jsonEvents: id === "codex",
+      signal, assertCurrent, jsonEvents: id === "codex",
+      ...(readCancellation ? { async beforeEndpoint() {
+        try {
+          readAdmission = await prepareWorkspaceControlledRead(permit, "claude", installer, signal, assertAdmitted, readCancellation);
+          if (!assertClaudeView || !canProbeWorkspaceClaudeAuth(readAdmission.resolved)) return controlledReadFailure(installer, "claude");
+          assertClaudeView();
+          const visibility = await probeWorkspaceClaudeAuth(permit, installer, readAdmission.resolved, options.ctx.cwd, signal, readAdmission.input);
+          assertClaudeView();
+          installer.assertPreparedBoundCurrent("claude", readAdmission.resolved);
+          assertCurrent();
+          return visibility === "configured" ? undefined : controlledReadFailure(installer, "claude");
+        } catch { return controlledReadFailure(installer, "claude"); }
+      } } : {}),
       ...(id === "claude" && workspaceRunPermissionTier(permit) === "controlled"
         ? { createEndpoint: (input: WorkspaceMcpAttemptInput) => createWorkspaceMcpEndpoint(input, options.extraTools) } : {}),
       ...(session ? { bearerToken: session.token, createEndpoint: session.createEndpoint.bind(session),
@@ -154,9 +174,14 @@ export function registeredCliDriver(id: "codex" | "claude", installer: Workspace
         }
         // Resolve at the actual physical launch, after context preparation; recheck the installed binary.
         let resolved;
-        try { resolved = await installer.prepareBound(id, native.signal); assertCurrent(); }
+        try {
+          if (strict && !readAdmission) throw new Error("Controlled read admission is missing");
+          resolved = readAdmission?.resolved ?? await installer.prepareBound(id, native.signal);
+          if (readAdmission) installer.assertPreparedBoundCurrent(id, resolved);
+          assertCurrent();
+        }
         catch (error) { return { ok: false, stdout: "", code: null, timedOut: false,
-          runtimeFailure: runtimeFailureMessage({ ...installer.failureContext(id),
+          runtimeFailure: strict ? controlledReadFailure(installer, "claude") : runtimeFailureMessage({ ...installer.failureContext(id),
             kind: runtimeProxyFailure(error) ? "runtime_proxy" : "runtime_failed", elapsedMs: 0 }) }; }
         const recordSuccessfulUse = installer.captureSuccessfulUse(id, resolved.command);
         const stages = workspaceRunRuntimeStages(permit);
@@ -168,7 +193,7 @@ export function registeredCliDriver(id: "codex" | "claude", installer: Workspace
         if (held) return { ok: false, stdout: "", code: null, timedOut: false, runtimeFailure: held };
         const started = Date.now();
         const signal = id === "claude" && turnArgs.signal ? AbortSignal.any([native.signal, turnArgs.signal]) : native.signal;
-        const checkClaudeLogin = assertClaudeView && !claudeProbeStarted && canProbeWorkspaceClaudeAuth(resolved);
+        const checkClaudeLogin = !strict && assertClaudeView && !claudeProbeStarted && canProbeWorkspaceClaudeAuth(resolved);
         let hostLoginUndetected = false;
         if (checkClaudeLogin) {
           claudeProbeStarted = true;
@@ -191,7 +216,8 @@ export function registeredCliDriver(id: "codex" | "claude", installer: Workspace
           hostToolOverrides: id === "codex" && resolved.loginSource === "host" && resolved.env.HOME
             ? codexHostToolOverrides(resolved.env.HOME, resolved.env.CODEX_HOME, options.ctx.cwd, serverName) : [],
           mcp: { serverName, url: endpoint.url, timeoutMs: Number(options.timeoutMs) || 120_000 } });
-        const policy = newWorkspaceNativePolicy(permit, id, resolved, installer);
+        const policy = readAdmission?.policy ?? newWorkspaceNativePolicy(permit, id, resolved, installer);
+        if (readAdmission) beginWorkspaceNativePolicy(permit, policy);
         const observer = createRuntimeStageProcessObserver(stages, id, signal,
           id === "claude" && process.platform === "darwin" && resolved.version === "2.1.336" && assertClaudeView
             ? { projectRoot: policy.workRoot, env, assertCurrent: assertClaudeView } : undefined);
@@ -212,6 +238,7 @@ export function registeredCliDriver(id: "codex" | "claude", installer: Workspace
           const launch = policy.wrap({ command: resolved.command, env, args });
           const firstMessage = id === "claude" ? claudeFirstMessage(prompt) : undefined;
           if (firstMessage) launch.env = claudeRuntimeEnvironment(launch.env, policy.tempRoot);
+          if (readAdmission) assertCurrent();
           const result = await runExternalCommandCapture(launch, launch.args, {
             cwd: options.ctx.cwd, signal, waitForClose: true, governedDeadline: permit.binding.budget.mode === "interactive", failureKind: "runtime",
             stdinOnce: firstMessage?.frame,
@@ -270,7 +297,10 @@ export function registeredCliDriver(id: "codex" | "claude", installer: Workspace
         ? { status: "halted", stopReason: "native_context_limit", error: "Native context limit reached. Open a new session to continue." } : outcome;
     } finally {
       try { await native.close(history); }
-      finally { if (session) { try { recordWorkspaceRuntimeUsage(permit, session.takeUsage()); } finally { await session.release(); } } }
+      finally {
+        await readAdmission?.close();
+        if (session) { try { recordWorkspaceRuntimeUsage(permit, session.takeUsage()); } finally { await session.release(); } }
+      }
     }
   } };
 }

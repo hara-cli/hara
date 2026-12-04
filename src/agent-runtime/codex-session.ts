@@ -116,7 +116,7 @@ export class CodexSessionPool {
       session = new GovernedCodexSession(this.installer, permit, () => { if (this.sessions.get(key) === session) this.sessions.delete(key); });
       this.sessions.set(key, session);
     }
-    session.claim(permit, assertCurrent); return session;
+    await session.claim(permit, assertCurrent); return session;
   }
   async close(): Promise<void> {
     this.closed = true;
@@ -191,10 +191,13 @@ export class GovernedCodexSession {
     }
     this.value.origin = this.origin;
   }
-  claim(permit: WorkspaceRunPermit, assertCurrent: () => void): void {
+  async claim(permit: WorkspaceRunPermit, assertCurrent: () => void): Promise<void> {
     assertCurrent();
     if (this.busy || this.closing) throw new Error("Codex conversation is busy or draining; no second writer was started");
-    if (!workspaceProjectIdentityMatches(this.project, projectIdentity(permit))) throw new Error("Codex project origin changed; no fallback was selected");
+    if (!workspaceProjectIdentityMatches(this.project, projectIdentity(permit))) {
+      await this.dispose();
+      throw new CodexSessionOriginMismatchError();
+    }
     this.settling = undefined; this.attemptEndpoint = undefined; this.nativeSucceeded = false;
     this.permit = permit; this.busy = true; clearTimeout(this.idleTimer); this.idleTimer = undefined;
     if (!this.client) this.token = randomBytes(32).toString("hex");
@@ -436,8 +439,14 @@ export class GovernedCodexSession {
     if (!this.busy || this.active || input.signal.aborted) throw new Error("Codex attempt unavailable");
     if (this.needsNewSession) return { ok: false, code: 1, timedOut: false, stdout: "", errorCode: "codex_context_limit_open_new_session" };
     this.attemptEndpoint = endpoint;
-    const resolved = await this.installer.prepareBound("codex", input.signal);
-    if (input.cwd !== this.project.root || origin(resolved, this.projectOrigin) !== this.origin) throw new Error("Codex login origin changed; no fallback was selected");
+    let resolved;
+    try {
+      resolved = await this.installer.prepareBound("codex", input.signal);
+      if (input.cwd !== this.project.root || origin(resolved, this.projectOrigin) !== this.origin) throw new CodexSessionOriginMismatchError();
+    } catch (error) {
+      try { await endpoint.close(); } finally { await this.dispose(); }
+      throw error;
+    }
     const policyInput = workspaceRuntimePolicyInput(this.permit, "codex", resolved, "resident", this.installer);
     const { standing, turnParts, digest: standingHash } = codexStandingContext(args, input.model, input.effort,
       policyInput.tier, this.permit.binding.agent.configRevision);

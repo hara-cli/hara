@@ -6,8 +6,12 @@ import { workspaceStateHome } from "../workspace/resource-context.js";
 import { createRuntimeExecutionPolicy, runtimeExecutionPolicyKey, workspaceRunPermissionTier,
   type RegisteredPolicyRuntime, type RuntimeExecutionPolicy, type RuntimeExecutionPolicyInput } from "./execution-policy.js";
 import type { WorkspaceRuntimeInstaller } from "../workspace/runtime-install.js";
+import { ControlledReadScopeUnavailable, prepareControlledReadScope, type ControlledReadRuntime } from "./controlled-read-scope.js";
+import { runtimeFailureMessage } from "./failure-diagnostics.js";
 
-type Resolved = ReturnType<WorkspaceRuntimeInstaller["resolveBound"]> & { proxyUrl?: string | null };
+type Resolved = Pick<ReturnType<WorkspaceRuntimeInstaller["resolveBound"]>, "command" | "env" | "loginSource"> & {
+  proxyUrl?: string | null; realPath?: string; fingerprint?: string; registrationHash?: string;
+};
 export function workspaceRuntimePolicyInput(permit: WorkspaceRunPermit, runtimeId: RegisteredPolicyRuntime, resolved: Resolved,
   lifetime: "attempt" | "resident" = "attempt", installer?: WorkspaceRuntimeInstaller): RuntimeExecutionPolicyInput {
   if (runtimeId !== permit.binding.agent.runtimeId) throw new Error("Native policy runtime differs from the admitted binding");
@@ -23,8 +27,48 @@ export function workspaceRuntimePolicyInput(permit: WorkspaceRunPermit, runtimeI
   return { runtimeId, managedProjectPermit: permit, tier: workspaceRunPermissionTier(permit), accountHome: home, workRoot: permit.binding.project.root,
     runtimeHome, protectedStateRoots: [workspaceRuntimeStorage(permit).run(() => workspaceStateHome())], lifetime, loginSource: resolved.loginSource };
 }
-export function workspaceRuntimeProcessKey(input: RuntimeExecutionPolicyInput, resolved: Resolved): string {
-  return createHash("sha256").update(JSON.stringify([runtimeExecutionPolicyKey(input), resolved.proxyUrl ?? null])).digest("hex");
+export function workspaceRuntimeProcessKey(input: RuntimeExecutionPolicyInput, resolved: ReturnType<WorkspaceRuntimeInstaller["resolveBound"]>): string {
+  const binding = input.managedProjectPermit?.binding;
+  const scope = binding ? [binding.project, binding.host, binding.agent.agentId,
+    binding.agent.agentEpoch, binding.agent.resourceBinding, resolved.realPath, resolved.fingerprint, resolved.registrationHash] : null;
+  return createHash("sha256").update(JSON.stringify([runtimeExecutionPolicyKey(input), resolved.proxyUrl ?? null, scope])).digest("hex");
+}
+
+export function controlledReadFailure(installer: WorkspaceRuntimeInstaller, runtimeId: ControlledReadRuntime): string {
+  return runtimeFailureMessage({ ...installer.failureContext(runtimeId), kind: "runtime_failed",
+    admissionReason: "instruction_import_unverified", elapsedMs: 0 });
+}
+
+/** Only a prepared Workspace attempt can allocate this profile. The guard stays live across
+ * the login query, endpoint, execution and confirmed drain. */
+export async function prepareWorkspaceControlledRead(permit: WorkspaceRunPermit, runtimeId: ControlledReadRuntime,
+  installer: WorkspaceRuntimeInstaller, signal: AbortSignal, assertAdmitted: () => void, cancel: AbortController) {
+  const resolved = await installer.prepareBound(runtimeId, signal);
+  assertAdmitted();
+  const base = workspaceRuntimePolicyInput(permit, runtimeId, resolved, "attempt", installer);
+  if (!base.runtimeHome || !installer.requiresControlledNativeRead(runtimeId, base.tier) || signal.aborted) throw new ControlledReadScopeUnavailable();
+  const controlledReadScope = prepareControlledReadScope({ runtimeId, profiles: installer.reviewedControlledNativeReads(), resolved,
+    accountHome: base.accountHome, runtimeHome: base.runtimeHome, workRoot: base.workRoot, protectedStateRoots: base.protectedStateRoots ?? [] });
+  const input = { ...base, controlledReadScope };
+  const assertCurrent = () => {
+    try {
+      assertAdmitted();
+      const identity = installer.boundLoginIdentity(runtimeId), proxy = installer.proxy.read();
+      if (signal.aborted || identity.registrationHash !== resolved.registrationHash || identity.loginSource !== resolved.loginSource
+        || proxy.readOnly || proxy.revision !== resolved.proxyRevision || proxy.proxyUrl !== resolved.proxyUrl) throw new ControlledReadScopeUnavailable();
+      controlledReadScope.assertCurrent();
+    } catch {
+      cancel.abort();
+      throw new ControlledReadScopeUnavailable();
+    }
+  };
+  assertCurrent();
+  const policy = createRuntimeExecutionPolicy(input);
+  const watch = setInterval(() => {
+    try { assertCurrent(); } catch { clearInterval(watch); }
+  }, 500);
+  watch.unref();
+  return { resolved, input, policy, assertCurrent, async close() { clearInterval(watch); await policy.close(); } };
 }
 // Two native attempts sharing the directory cannot claim each other's changes as completion proof.
 const writers = new Map<string, Set<RuntimeExecutionPolicy>>();

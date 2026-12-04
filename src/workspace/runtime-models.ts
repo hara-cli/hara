@@ -118,7 +118,7 @@ function cacheCodexModels(models: RuntimeModel[], env: NodeJS.ProcessEnv, storag
 }
 /** Inventory is not an execution permit. Give its native process an empty, externally read-only cwd. */
 async function protectedInventory<T>(storage: WorkspaceResourceStorage, runtimes: WorkspaceRuntimeInstaller, runtimeId: "codex" | "claude" | "opencode",
-  resolved: ReturnType<WorkspaceRuntimeInstaller["resolveBound"]>, args: string[],
+  resolved: Pick<ReturnType<WorkspaceRuntimeInstaller["resolveBound"]>, "command" | "env" | "loginSource" | "proxyUrl">, args: string[],
   run: (launch: { command: string; args: string[]; env: NodeJS.ProcessEnv; onProcess: NonNullable<import("../external-sessions/process.js").ExternalCommandOptions["onProcess"]>; drainProcess(): Promise<void> }) => Promise<T>): Promise<T> {
   if (!resolved.env.HOME) throw new Error("Runtime login HOME unavailable");
   const workRoot = mkdtempSync(join(realpathSync.native(tmpdir()), "hara-inventory-"));

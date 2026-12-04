@@ -108,7 +108,8 @@ export async function claudeCliMcpFixture(t, mode = "list", runtimeId = "claude"
   const handle = await startLocalWorkspaceServe({ host: "127.0.0.1", port: 0 }, { root: join(root, "workspace"), mode: "workspace",
     version: "fixture", credentialVault: new MemoryCredentialVault(),
     runtimeInstallerOptions: { accountHome: () => account, discovery: { home: account, path: "/usr/bin:/bin", systemBins: [],
-      run: async (executable, args) => args[0] === "-lic" ? null : basename(executable) + " " + (options.version ?? "1.2.3") } } });
+      run: async (executable, args) => args[0] === "-lic" ? null : basename(executable) + " " + (options.version ?? "1.2.3") },
+      ...(options.controlledNativeReadProfiles ? { controlledNativeReadProfiles: options.controlledNativeReadProfiles({ account, command, root }) } : {}) } });
   const socket = new WebSocket("ws://127.0.0.1:" + handle.port); await once(socket, "open");
   let serial = 0;
   const request = (method, params = {}) => new Promise((resolve, reject) => {
@@ -131,9 +132,14 @@ export async function claudeCliMcpFixture(t, mode = "list", runtimeId = "claude"
   const main = snapshot.agents.find(row => row.kind === "main");
   const detected = await request("workspace.runtime.detect", scope), runtime = detected.options.find(row => row.runtimeId === runtimeId);
   await request("workspace.runtime.registerLocal", { ...scope, runtimeId, fingerprint: runtime.fingerprint, approved: true, loginSource: "host" });
-  await request("workspace.runtime.selectModel", { ...scope, runtimeId, modelId: runtimeId === "claude" ? "sonnet" : "fixture-model", expectedRevision: 0, ...(runtimeId === "claude" ? { effort: "high" } : {}) });
+  if (!options.skipModel) await request("workspace.runtime.selectModel", { ...scope, runtimeId, modelId: runtimeId === "claude" ? "sonnet" : "fixture-model", expectedRevision: 0, ...(runtimeId === "claude" ? { effort: "high" } : {}) });
   await request("workspace.agents.setRuntime", { ...scope, agentId: main.agentId, runtimeId, configRevision: main.configRevision, agentEpoch: main.agentEpoch });
   const read = () => request("workspace.snapshot", { workspaceId: scope.workspaceId, agentId: main.agentId });
+  if (options.controlled) {
+    const agent = (await read()).agents.find(row => row.agentId === main.agentId);
+    if (agent.permissionTier !== "controlled") await request("workspace.agents.setPermissionTier", { ...scope, agentId: main.agentId,
+      permissionTier: "controlled", configRevision: agent.configRevision, agentEpoch: agent.agentEpoch });
+  }
   const metadata = runtimeId === "claude" ? join(account, ".claude/debug/hara-fixture.json") : command + ".meta.json";
   const meta = () => fs.existsSync(metadata) ? JSON.parse(fs.readFileSync(metadata)) : null;
   return { root, account, command, scope, main, request, read, meta, init, reauthenticate, runtime,

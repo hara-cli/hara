@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, openSync, readSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import type { RuntimeFailureContext } from "../agent-runtime/failure-diagnostics.js";
+import type { ReviewedControlledReadProfile } from "../agent-runtime/controlled-read-scope.js";
 import { userInfo } from "node:os";
 import { join, dirname, isAbsolute, resolve } from "node:path";
 import { WorkspaceJsonState, canonical, exact, plain, UUID } from "./local-state.js";
@@ -160,6 +161,7 @@ export class WorkspaceRuntimeInstaller {
   private readonly metadata = new Set<AbortController>();
   private readonly target: RuntimeTarget;
   private closed = false;
+  private readonly controlledReadProfiles?: readonly ReviewedControlledReadProfile[];
   private readonly nativeResources = new Set<() => Promise<void>>();
   /** Host-owned native sessions share this installer's lifetime, including non-Host harnesses. */
   ownNativeResource(close: () => Promise<void>): void {
@@ -174,7 +176,11 @@ export class WorkspaceRuntimeInstaller {
     discovery?: DetectionOptions;
     /** Test-only OS account home seam; production always calls userInfo().homedir. */
     accountHome?: () => string;
+    /** Private, reviewed Host resources. Presence enables fail-closed admission on macOS. */
+    controlledNativeReadProfiles?: readonly ReviewedControlledReadProfile[];
   } = {}) {
+    this.controlledReadProfiles = options.controlledNativeReadProfiles === undefined
+      ? undefined : structuredClone(options.controlledNativeReadProfiles);
     this.proxy = new WorkspaceRuntimeProxy(storage);
     this.target = Object.freeze({ platform: options.target?.platform ?? process.platform, arch: options.target?.arch ?? process.arch });
     if (options.fixtureOrigin) { const url = new URL(options.fixtureOrigin); if (url.origin !== options.fixtureOrigin || url.protocol !== "http:" || url.hostname !== "127.0.0.1") fail(); }
@@ -205,6 +211,15 @@ export class WorkspaceRuntimeInstaller {
       }
       return { ...structuredClone(value), loginSources: parseLoginSources(value.loginSources) } as unknown as LocalState;
     }, () => ({ resourceBinding: this.state.binding(), revision: 0, entries: [], loginSources: [] }));
+  }
+
+  requiresControlledNativeRead(runtimeId: string, tier: "full-protected" | "controlled"): boolean {
+    return process.platform === "darwin" && tier === "controlled" && this.controlledReadProfiles !== undefined
+      && (runtimeId === "claude" || runtimeId === "gemini");
+  }
+
+  reviewedControlledNativeReads(): readonly ReviewedControlledReadProfile[] {
+    return structuredClone(this.controlledReadProfiles ?? []);
   }
   async discover(): Promise<void> {
     if (this.closed || !this.options.discovery) return;
@@ -435,8 +450,8 @@ export class WorkspaceRuntimeInstaller {
       || canonical(env) !== canonical(prepared.env)) throw new Error("Runtime launch binding changed; retry explicitly");
   }
   resolveBound(runtimeId: OptionalRuntimeId) {
-    const { command, env, loginSource } = this.resolveBoundUnproxied(runtimeId);
-    return { command, loginSource, ...this.proxy.applyWithEndpoint(env) };
+    const { env, ...identity } = this.resolveBoundUnproxied(runtimeId);
+    return { ...identity, ...this.proxy.applyWithEndpoint(env) };
   }
   private resolveBoundUnproxied(runtimeId: OptionalRuntimeId): RuntimeLaunchBinding {
     if (this.locals.read().entries.some(row => row.runtimeId === runtimeId)) return this.resolveLocalUnproxied(runtimeId);

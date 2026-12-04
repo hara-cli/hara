@@ -2654,7 +2654,9 @@ export class LocalWorkspaceHost {
       },
     } : undefined;
     const tools = [...(job.extensionAttempt?.tools ?? []), ...localWorkspaceFileTools(job.binding.project.root, assertCurrent, { legacyProject: job.context.project,
-      ownHome: job.context.homes.path(agent.agentId), beginWrite: () => beginWorkspaceHostWrite(job.context.project), onWrite: () => invalidateWorkspaceNativeEvidenceForHostWrite(job.context.project) }, folderRead), job.receipts!.tool(), job.startContext!.tool(assertCurrent),
+      ownHome: job.context.homes.path(agent.agentId), beginWrite: () => beginWorkspaceHostWrite(job.context.project), onWrite: () => invalidateWorkspaceNativeEvidenceForHostWrite(job.context.project) },
+      folderRead, job.context.runtimes.requiresControlledNativeRead(job.binding.agent.runtimeId, job.binding.agent.permissionTier ?? "controlled")),
+      job.receipts!.tool(), job.startContext!.tool(assertCurrent),
       workspaceMemorySearchTool((query, limit, scope) => job.context.resources.memory.search(query, job.context.project, limit, scope), assertCurrent, access ? undefined : folderAccessNotice),
       workspaceSkillTool(bundles, (id, version) => { assertCurrent(); if (!isWorkspaceOperationSkill(id, version)) job.context.features.assertSkill(id, version); })];
     if (store) tools.push({ name: "workspace_project_memory", kind: "read",
@@ -3345,7 +3347,8 @@ export class LocalWorkspaceHost {
       const audit = new WorkspaceContextAudit(context.storage, binding.runId, agentId);
       const configuration = context.resources.agents.resolveTask(binding.agent);
       const tools = followUpQuestion ? [] : (commandExecution ? localWorkspaceFileTools(binding.project.root, () => { assertWorkspaceRunAdmission(owned.permit, owned.options!, binding.agent.runtimeId); },
-        { legacyProject: context.project, ownHome: context.homes.path(agentId), beginWrite: () => beginWorkspaceHostWrite(context.project), onWrite: () => invalidateWorkspaceNativeEvidenceForHostWrite(context.project) }) : this.jobTools(owned, agent, folderAccessNotice, connection.apiKey))
+        { legacyProject: context.project, ownHome: context.homes.path(agentId), beginWrite: () => beginWorkspaceHostWrite(context.project), onWrite: () => invalidateWorkspaceNativeEvidenceForHostWrite(context.project) },
+        undefined, context.runtimes.requiresControlledNativeRead(binding.agent.runtimeId, binding.agent.permissionTier ?? "controlled")) : this.jobTools(owned, agent, folderAccessNotice, connection.apiKey))
         .filter(tool => (!(recoveryRestriction || readOnlyRetry) || RECOVERY_READ_TOOLS.has(tool.name) && tool.kind === "read" && !tool.classify && tool.trustBoundary !== "external")
         && (!commandExecution || isWorkspaceScopedFileTool(tool))
         && legacyPolicyAllowsTool(configuration.toolPolicy, tool.name, tool.kind));

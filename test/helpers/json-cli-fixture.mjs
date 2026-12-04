@@ -10,7 +10,8 @@ import { SYNTHETIC_CONNECTION } from "../../dist/workspace/synthetic-provider.js
 import { DEFAULT_TIER } from "./platform-tier.mjs";
 import { nativePromptText } from "./native-prompt-text.mjs";
 
-export async function jsonCliFixture(t, id, { mode = "list", protectedFactory = true, productionPolicy = false, bind = true, recordReceipt = true, tier = DEFAULT_TIER, helpFailure = false, defaultLayout = false, onLiveTrace } = {}) {
+export async function jsonCliFixture(t, id, { mode = "list", protectedFactory = true, productionPolicy = false, bind = true, recordReceipt = true, tier = DEFAULT_TIER, helpFailure = false, defaultLayout = false, onLiveTrace,
+  script, controlledNativeReadProfiles } = {}) {
   const root = fs.realpathSync.native(fs.mkdtempSync(join(tmpdir(), `hara-${id}-fixture-`))), account = join(root, "account"); fs.mkdirSync(join(account, ".local/bin"), { recursive: true, mode: 0o700 });
   let host;
   t.after(async () => {
@@ -181,10 +182,12 @@ else {
 }
 
 `, { mode: 0o700 });
+  if (script) fs.writeFileSync(command, "#!" + process.execPath + "\n(" + script.toString() + ")();\n", { mode: 0o700 });
   const dataRoot = defaultLayout ? join(account, ".hara/workspaces-v1") : join(root, "data");
   fs.mkdirSync(dataRoot, { recursive: true, mode: 0o700 });
   host = new LocalWorkspaceHost(dataRoot, { mode: "workspace", hostHome: account, discoveryHome: account, legacySourceHome: account, credentialVault: new MemoryCredentialVault(), onLiveTrace,
-    runtimeInstallerOptions: { accountHome: () => account, discovery: { home: account, probeHome: join(root, "probe"), path: dirname(process.execPath), systemBins: [], run: async (_command, args) => args[0] === "--version" ? `${id} 1.2.3` : null } },
+    runtimeInstallerOptions: { accountHome: () => account, discovery: { home: account, probeHome: join(root, "probe"), path: dirname(process.execPath), systemBins: [], run: async (_command, args) => args[0] === "--version" ? `${id} 1.2.3` : null },
+      ...(controlledNativeReadProfiles ? { controlledNativeReadProfiles: controlledNativeReadProfiles({ command, account, root }) } : {}) },
     ...(productionPolicy ? {} : protectedFactory ? { jsonCliPolicyFactory: async input => {
       policyCalls.push({ kind: "create", runtimeId: input.runtimeId, workRoot: input.permit.binding.project.root });
       const result = await createJsonCliExecutionPolicy(input), policy = result.policy;
