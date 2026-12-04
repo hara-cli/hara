@@ -3,6 +3,8 @@ import type { TaskExecution } from "../session/task.js";
 import { closedWorkspaceHistory } from "./conversations.js";
 import { historyChars } from "../agent/context-budget.js";
 import { RECENT_CONVERSATION, recentConversation, recentConversationPrompt } from "./context-compaction.js";
+import { WORKSPACE_SEARCH_TOOL } from "./workspace-search.js";
+import { workspaceSearchPlaceholder } from "./workspace-search-session.js";
 
 export const WORKSPACE_CONTEXT_LIMITS = Object.freeze({ toolChars: 8000, agedToolChars: 2000, briefChars: 2000,
   wakeChars: 8000, wakeItemChars: 1600, summaryChars: 2000, compactAt: 0.72, recentShare: 0.18 });
@@ -33,6 +35,7 @@ export function workspaceWakeBrief(task: Pick<TaskExecution, "objective" | "brie
   return WORKSPACE_WAKE_GOVERNANCE + workspaceWakeData(task, retain);
 }
 function resultPreview(result: ToolResult, cap: number, retain?: Retain): string {
+  if (result.name === WORKSPACE_SEARCH_TOOL) return workspaceSearchPlaceholder(result.content);
   const error = result.isError || result.content.startsWith("Error:");
   // Keep a fresh complete receipt page intact; do not recursively retain another truncated page.
   if (!error && result.name === "workspace_receipt_read" && cap === WORKSPACE_CONTEXT_LIMITS.toolChars
@@ -79,7 +82,8 @@ export function workspaceTaskProjection(history: NeutralMsg[], start: number, op
     const recent: NeutralMsg[][] = []; let chars = 0;
     while (units.length && chars < originalChars * WORKSPACE_CONTEXT_LIMITS.recentShare) { const unit = units.pop()!; recent.unshift(unit); chars += historyChars(unit); }
     if (units.length) {
-      const dropped = units.flat(), receipts = dropped.flatMap(message => message.role === "tool" ? message.results : []);
+      const dropped = units.flat(), receipts = dropped.flatMap(message => message.role === "tool"
+        ? message.results.filter(result => result.name !== WORKSPACE_SEARCH_TOOL) : []);
       const lines = receipts.slice(-6).map(result => `${result.isError ? "error" : "observation"}: ${result.name}/${result.id}; ${options.retain?.(fullResults.get(result) ?? result) ?? "full transcript retained"}`);
       const summary = boundWorkspaceText("<workspace-compact-summary>\nReference only; completion still requires the run-local evidence ledger.\n"
         + `Goal: ${(options.task?.brief?.goal ?? options.task?.objective ?? "Continue the frozen task").slice(0, 400)}\n`

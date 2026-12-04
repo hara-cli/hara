@@ -121,6 +121,9 @@ import { ChatScheduleAdmissionError, type ChatScheduleBlockReason, WorkspaceSche
 import { parseChatScheduleTime } from "./chat-schedule.js";
 import type { WorkspaceSchedule } from "./features.js";
 import { legacyPolicyAllowsTool } from "./legacy-role-policy.js";
+import { WORKSPACE_SEARCH_TOOL, WorkspaceSearchPool } from "./workspace-search.js";
+import { WorkspaceSearchSession } from "./workspace-search-session.js";
+import { workspaceSearchExecutable, type WorkspaceSearchWorker } from "./workspace-search-scanner.js";
 import { workspaceMemorySearchTool } from "./memory-tool.js";
 import { workspaceFolderReadRequest } from "./folder-reference.js";
 import { WorkspaceLegacyStartup, hasLegacyStartupSource, noLegacyStartup, type LegacyStartupStatus } from "./legacy-startup.js";
@@ -280,6 +283,7 @@ export class LocalWorkspaceHost {
   private inheritance?: WorkspaceLegacyStartup;
   private inheritanceState?: LegacyStartupStatus;
   private inheritanceWorkspaceId?: string;
+  private readonly workspaceSearch: WorkspaceSearchPool;
   constructor(root: string, private readonly options: {
     mode?: "workspace";
     hostHome?: string;
@@ -294,6 +298,8 @@ export class LocalWorkspaceHost {
     /** Operator entry only: detect installed engines in the background this long after a Workspace opens. */
     backgroundRuntimeDetectionMs?: number;
     providerFactory?: LocalWorkspaceProviderFactory;
+    /** Trusted build/test input only. No path or binary selection from RPC or model input. */
+    workspaceSearchWorker?: WorkspaceSearchWorker;
     /** Host composition only: no RPC/config can construct authenticated connection handles. */
     boundaryTransports?: AgentBoundaryTransports;
     /** Trusted native/test bootstrap only; CLI and production composition remain disabled. */
@@ -325,6 +331,7 @@ export class LocalWorkspaceHost {
     /** Trusted native/owner composition only; never supplied by an RPC or imported instructions. */
     legacyBusinessFactory?: (input: { storage: WorkspaceResourceStorage; features: WorkspaceFeatures; resources: WorkspaceLegacyResources }) => WorkspaceLegacyBusiness;
   } = {}) {
+    this.workspaceSearch = new WorkspaceSearchPool(workspaceSearchExecutable(options.workspaceSearchWorker));
     if (options.boundaryLifecycleControl && !options.boundaryCommandControl) throw new AgentBoundaryContractError("AUTHORITY_UNVERIFIED", "lifecycle.bootstrap");
     if (options.boundaryRouting && !options.boundaryLifecycleControl) throw new AgentBoundaryContractError("AUTHORITY_UNVERIFIED", "routing.bootstrap");
     if (options.defaultRuntimeRole !== undefined && typeof options.defaultRuntimeRole !== "function") throw new Error("Invalid Workspace default runtime policy");
@@ -3229,12 +3236,13 @@ export class LocalWorkspaceHost {
       if (admissionCredentialCall || followUpQuestion) checkAdmission();
       if (previousConnectionBinding) prepareWorkspaceCompletionConnectionReplacement(context.storage, previousConnectionBinding, binding, completionRecovery);
       const providerConnection = connectionForObjective(connection, binding.connection, task.objective);
+      let search: WorkspaceSearchSession | undefined;
       const workspaceProxy = this.options.mode === "workspace" && !this.options.providerFactory
         && (binding.agent.runtimeId === "pi" || binding.agent.runtimeId === "hara") ? context.runtimes.proxy.read() : undefined;
       if (workspaceProxy?.readOnly) throw new Error("Workspace model proxy requires recovery");
       const selectedProvider = this.realKey ? this.realKey.createProvider(connection, providerConnection)
         : (this.options.providerFactory ?? (this.options.mode === "workspace" ? (saved, frozen) => createWorkspaceProvider(saved, frozen, {
-          assertCurrent() { assertWorkspaceRunContextCurrent(job!.permit!); },
+          assertCurrent() { assertWorkspaceRunContextCurrent(job!.permit!); search?.checkProviderSend(); },
           proxyUrl: workspaceProxy?.proxyUrl,
         }) : createWorkspaceSyntheticProvider))(connection, providerConnection,
           { agent, objective: task.objective, colleagues: () => { const all = context.resources.agents.list().agents;
@@ -3349,9 +3357,26 @@ export class LocalWorkspaceHost {
       const tools = followUpQuestion ? [] : (commandExecution ? localWorkspaceFileTools(binding.project.root, () => { assertWorkspaceRunAdmission(owned.permit, owned.options!, binding.agent.runtimeId); },
         { legacyProject: context.project, ownHome: context.homes.path(agentId), beginWrite: () => beginWorkspaceHostWrite(context.project), onWrite: () => invalidateWorkspaceNativeEvidenceForHostWrite(context.project) },
         undefined, context.runtimes.requiresControlledNativeRead(binding.agent.runtimeId, binding.agent.permissionTier ?? "controlled")) : this.jobTools(owned, agent, folderAccessNotice, connection.apiKey))
-        .filter(tool => (!(recoveryRestriction || readOnlyRetry) || RECOVERY_READ_TOOLS.has(tool.name) && tool.kind === "read" && !tool.classify && tool.trustBoundary !== "external")
+        .filter(tool => tool.name !== WORKSPACE_SEARCH_TOOL
+        && (!(recoveryRestriction || readOnlyRetry) || RECOVERY_READ_TOOLS.has(tool.name) && tool.kind === "read" && !tool.classify && tool.trustBoundary !== "external")
         && (!commandExecution || isWorkspaceScopedFileTool(tool))
         && legacyPolicyAllowsTool(configuration.toolPolicy, tool.name, tool.kind));
+      if (this.workspaceSearch.available && this.options.mode === "workspace" && binding.agent.runtimeId === "pi"
+        && (binding.agent.permissionTier ?? "controlled") === "controlled" && !this.realKey && !connection.credentialFile
+        && !channel && !parent && !parentSignal && !scheduledConnection && !commandExecution && !followUpQuestion
+        && !resume && !recoveryRestriction && !readOnlyRetry && origin.source === "ui" && origin.channel === "rpc"
+        && tools.some(tool => tool.name === "workspace_read" && isWorkspaceScopedFileTool(tool))
+        && legacyPolicyAllowsTool(configuration.toolPolicy, WORKSPACE_SEARCH_TOOL, "read")) {
+        search = new WorkspaceSearchSession(this.workspaceSearch, {
+          project: binding.project, managedRoot: true, sharedLegacyRoot: binding.project.root === context.project, apiKey: connection.apiKey,
+          assertCurrent: () => {
+            if (!this.privateChatAttached(owned) || this.jobs.get(owned.id) !== owned) throw new Error("Workspace search view changed");
+            assertWorkspaceRunAdmission(owned.permit, owned.options!, "pi");
+            assertTransport?.();
+          },
+        });
+        tools.push(search.tool);
+      }
       const agentBoundary = commandExecution ? createAgentBoundaryExecutionGate({ binding, authority: this.authorityForContext(context),
         grant: commandExecution.control.executionGrant(binding.runId), control: commandExecution.control,
         tools: tools.map(tool => ({ tool, reference: { toolId: tool.name, connectorId: null, catalogRevision: 1 },
@@ -3361,7 +3386,7 @@ export class LocalWorkspaceHost {
         completionRecovery, lease, provider, cwd: binding.project.root, managedProjectRoot: context.project,
         legacyManagedProject: legacyProjectDev !== undefined && observedProject.volumeId
           ? { volumeId: observedProject.volumeId, dev: legacyProjectDev } : undefined,
-        signal: owned.signal, toolNames: followUpQuestion ? [] : ["task_intake", "task_checkpoint", "todo_write", "ask_user", ...tools.map(tool => tool.name)], usage: value.runUsage,
+        signal: owned.signal, search, toolNames: followUpQuestion ? [] : ["task_intake", "task_checkpoint", "todo_write", "ask_user", ...tools.map(tool => tool.name)], usage: value.runUsage,
         modelHistory: { history: value.history, start: modelHistoryStart, retain: result => owned.receipts!.retain(result), recentConversation: recent.length > 0,
           usedTokens: () => { const usage = tree.read().usage; return usage.inputTokens + usage.outputTokens; } },
         observeContext: observation => { owned.lease.assertCurrent(); audit.append(observation); },

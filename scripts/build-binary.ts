@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
 // Pi is the only preinstalled Agent runtime. Optional CLIs are approved/downloaded/verified at runtime.
 // bun scripts/build-binary.ts [outfile] [bun-target] [entrypoint] [pi-only|desktop-sidecar]
 const outfile = process.argv[2] || "dist/bin/hara";
@@ -15,6 +17,27 @@ const pi = JSON.parse(await Bun.file("node_modules/@earendil-works/pi-coding-age
 if (pi.name !== "@earendil-works/pi-coding-agent" || pi.version !== "1.5.0") throw new Error("Bundled Pi SDK must be exactly 1.5.0");
 // Include only an explicitly prebuilt worker that matches the Host protocol and package digest.
 let windowsVaultSha: string | undefined;
+let workspaceSearchWorker: { data: string; sha256: string } | undefined;
+const darwinArch = target === "bun-darwin-arm64" ? "arm64" : target === "bun-darwin-x64-baseline" ? "x86_64"
+  : !target && process.platform === "darwin" && process.arch === "arm64" ? "arm64" : undefined;
+if (process.platform === "darwin" && darwinArch) {
+  const temp = fs.mkdtempSync(path.join(tmpdir(), "hara-build-search-"));
+  const binary = path.join(temp, "scanner");
+  const env = { PATH: "/usr/bin:/bin", ...(process.env.DEVELOPER_DIR ? { DEVELOPER_DIR: process.env.DEVELOPER_DIR } : {}) };
+  try {
+    execFileSync("/usr/bin/clang", ["-arch", darwinArch, "-mmacosx-version-min=13.3", "-Wall", "-Wextra", "-Werror", "-O2",
+      "native/workspace-search/main.c", "-o", binary], { env });
+    execFileSync("/usr/bin/codesign", ["--force", "--sign", "-", "--timestamp=none", binary], { env });
+    execFileSync("/usr/bin/codesign", ["--verify", "--strict", binary], { env });
+    const data = fs.readFileSync(binary);
+    // Embed the signed helper bytes so there is no side-by-side executable search or mutable path.
+    workspaceSearchWorker = { data: data.toString("base64"), sha256: createHash("sha256").update(data).digest("hex") };
+    console.log(`Workspace search scanner SHA-256: ${workspaceSearchWorker.sha256}`);
+  } finally {
+    if (fs.existsSync(binary)) fs.unlinkSync(binary);
+    fs.rmdirSync(temp);
+  }
+}
 const windowsTarget = target?.startsWith("bun-windows-") || (!target && process.platform === "win32");
 const vaultRoot = "dist/native/win32-x64";
 if (windowsTarget && fs.existsSync(`${vaultRoot}/manifest.json`)) {
@@ -34,6 +57,7 @@ const result = await Bun.build({
     autoloadPackageJson: false, autoloadTsconfig: false },
   define: { "__HARA_WINDOWS_DESKTOP_SIDECAR__": JSON.stringify(windowsTarget && mode === "desktop-sidecar"),
     "__HARA_WINDOWS_VAULT_SHA256__": windowsVaultSha ? JSON.stringify(windowsVaultSha) : "undefined",
+    "__HARA_WORKSPACE_SEARCH_WORKER__": workspaceSearchWorker ? JSON.stringify(workspaceSearchWorker) : "undefined",
     "process.env.HARA_BUILD_VERSION": JSON.stringify(version),
     "__HARA_BUNDLED_PI_SDK_VERSION__": JSON.stringify(pi.version),
     "__HARA_BUNDLED_THIRD_PARTY_NOTICES__": JSON.stringify(thirdPartyNotices) },

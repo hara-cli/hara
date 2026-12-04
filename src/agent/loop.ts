@@ -10,6 +10,9 @@ import { isTaskRuntimeBinding } from "../agent-runtime/bindings.js";
 import { WORKSPACE_AGENT_EXECUTION_PENDING } from "../workspace/agent-binding.js";
 import { beginWorkspaceGovernedRun, executeWorkspaceTool, prepareWorkspaceRunHistory, prepareWorkspaceRunWakeBrief, workspaceRunToolAllowed, workspaceRunQuestion, workspaceRunIsInteractive, bindWorkspaceRoundClock, workspaceRunHasPendingInteraction, workspaceRunBeginToolBatch, workspaceRunAsk, workspaceRunAsyncAnswers, workspaceRunNativeEvidence, workspaceRunCanCompleteConversation, workspaceRunCompletionEvidence, type WorkspaceRunPermit } from "../workspace/execution.js";
 import { workspaceRunBeginProviderTurn, workspaceRunFinishProviderFailure, workspaceRunRecordPausedCloseout, workspaceRunWaitForRateLimit } from "../workspace/execution.js";
+import { maskWorkspaceSearchTurn, takeWorkspaceSearchInput } from "../workspace/execution.js";
+import { isWorkspaceSearchTool, workspaceSearchPlaceholder } from "../workspace/workspace-search-session.js";
+import { WORKSPACE_SEARCH_TOOL } from "../workspace/workspace-search.js";
 import { workspaceProviderCheckpointDetail } from "../workspace/provider-outcome.js";
 import { createToolImageStore, redactOwnedToolImageText } from "../tools/tool-images.js";
 import { redactOwnedToolImageValue } from "../security/tool-media-redaction.js";
@@ -2360,6 +2363,7 @@ async function runAgentInner(
       toolMediaContinuationRejected = true;
       r = { ...r, toolUses: [], continuation: undefined };
     }
+    if (opts.workspaceRun) r = maskWorkspaceSearchTurn(opts.workspaceRun, r);
     r = {
       ...r,
       text: redactOwnedToolImageText(sanitizeAssistantText(r.text)),
@@ -3662,6 +3666,7 @@ async function runAgentInner(
         // Defensive parameter gate — some models drop required tool parameters outright (observed:
         // qwen3.7-plus sending write_file without path/content, then retrying the same broken call
         // forever). Reject precisely and name what's missing; repeat-guard escalates if it loops.
+        const search = opts.workspaceRun && isWorkspaceSearchTool(p.tool!);
         const missing = missingRequired(p.tool!, p.tu.input);
         if (missing.length) {
           const msg =
@@ -3736,7 +3741,8 @@ async function runAgentInner(
         const asyncAsk = opts.workspaceRun && p.tool === askUserTool && isAsyncWorkspaceAsk(p.tu.input) && !askUserRequestsCredential(p.tu.input);
         const physicalTool = opts.workspaceRun
           ? executeWorkspaceTool(opts.workspaceRun, p.tool!.name, asyncAsk ? async input => postAsyncWorkspaceAsk(opts.workspaceRun!, input)
-            : input => p.tool!.run(input, executionToolCtx), () => structuredToolError, p.tu.input, p.tu.id, p.tool)
+            : input => p.tool!.run(search ? takeWorkspaceSearchInput(opts.workspaceRun!, p.tu) : input, executionToolCtx),
+            () => structuredToolError, p.tu.input, p.tu.id, p.tool)
           : p.tool!.run(p.tu.input, executionToolCtx);
         const observedTool = physicalTool.then(
           (value) => { settled = { ok: true, value }; return value; },
@@ -3804,8 +3810,8 @@ async function runAgentInner(
         // + the repeat-guard's anti-spinning note when this exact call keeps failing (repeat-guard.ts)
         const grantedFolderTool = opts.workspaceRun && (p.tu.name === "workspace_folder_request"
           || p.tu.name === "workspace_read" && p.tu.input && typeof p.tu.input === "object" && Object.hasOwn(p.tu.input, "grantId"));
-        const hint = grantedFolderTool ? "" : subdirHint(p.tu.input, ctx.cwd);
-        results[idx] = { id: p.tu.id, name: p.tu.name, content: res + hint + noteCall(p.tu.name, p.tu.input, res), ...(structuredToolError ? { isError: true } : {}) };
+        const hint = search || grantedFolderTool ? "" : subdirHint(p.tu.input, ctx.cwd);
+        results[idx] = { id: p.tu.id, name: p.tu.name, content: search ? res : res + hint + noteCall(p.tu.name, p.tu.input, res), ...(structuredToolError ? { isError: true } : {}) };
         // The tool may have completed a side effect and then triggered/observed cancellation. Preserve its
         // actual result in the closing tool round, but do not run any post hook or later tool afterward.
         if (expireRunBudgetIfNeeded(life) || runSignal.aborted) return;
@@ -3896,7 +3902,8 @@ async function runAgentInner(
     }
     // Scoped Workspace history is the full local record. Its private model-view layer bounds/paginates
     // output without spooling into the ambient homedir cache or rewriting canonical tool results.
-    const boundedContents = opts.workspaceRun ? results.map(result => result.content) : limitToolResultBatch(results.map((result) => result.content));
+    const boundedContents = opts.workspaceRun ? results.map(result => result.name === WORKSPACE_SEARCH_TOOL
+      ? workspaceSearchPlaceholder(result.content) : result.content) : limitToolResultBatch(results.map((result) => result.content));
     for (let i = 0; i < results.length; i++) results[i].content = boundedContents[i];
     if (readOnlyAnswerTrace) for (let i = 0; i < results.length; i++) {
       readOnlyAnswerTrace.observe(r.toolUses[i]!.name, r.toolUses[i]!.id, plans[i]?.operation?.effect,

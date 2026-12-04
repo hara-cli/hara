@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { Tool, ToolContext } from "../tools/registry.js";
 import type { ToolResult } from "../providers/types.js";
 import { redactSensitiveText } from "../security/secrets.js";
+import { WORKSPACE_SEARCH_TOOL } from "./workspace-search.js";
 import { canonical, exact, plain, WorkspaceJsonState } from "./local-state.js";
 import { sameWorkspaceResourceBinding, type WorkspaceResourceBinding, type WorkspaceResourceStorage } from "./resource-context.js";
 
@@ -25,6 +26,7 @@ export class WorkspaceContextReceipts {
     return state;
   }
   retain(result: ToolResult): string {
+    if (result.name === WORKSPACE_SEARCH_TOOL) throw new Error("Workspace search results are not retained");
     this.assertCurrent();
     const content = redactSensitiveText(JSON.stringify(result)).text;
     if (Buffer.byteLength(content) > 2 * 1024 * 1024) throw new Error("Workspace receipt exceeds private storage bound; full history retained");

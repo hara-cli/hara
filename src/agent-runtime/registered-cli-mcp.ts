@@ -11,6 +11,7 @@ import type { ExternalCommandCaptureResult } from "../external-sessions/process.
 import type { Tool } from "../tools/registry.js";
 import { isWorkspaceExtensionTool } from "../workspace/extension-binding.js";
 import { isWorkspaceScopedFileTool } from "../workspace/scoped-tool-binding.js";
+import { WORKSPACE_SEARCH_TOOL } from "../workspace/workspace-search.js";
 import { CLI_TOOL_GUIDANCE } from "./tool-guidance.js";
 
 export const WORKSPACE_MCP_TOKEN_ENV = "HARA_WORKSPACE_MCP_TOKEN";
@@ -88,7 +89,7 @@ export async function createWorkspaceMcpEndpoint(input: WorkspaceMcpAttemptInput
   };
   server.setRequestHandler(ListToolsRequestSchema, async () => safeRequest(async () => {
     assertLive();
-    const tools = input.tools();
+    const tools = input.tools().filter(tool => tool.name !== WORKSPACE_SEARCH_TOOL);
     const visibleReads = readOnlySchema ? tools.filter(tool => tool.name === "workspace_read") : [];
     const read = visibleReads[0];
     const annotated = visibleReads.length === 1 && read?.input_schema === readOnlySchema ? read : undefined;
@@ -97,7 +98,7 @@ export async function createWorkspaceMcpEndpoint(input: WorkspaceMcpAttemptInput
   }));
   server.setRequestHandler(CallToolRequestSchema, async request => safeRequest(async () => {
     assertLive();
-    if (!input.tools().some(tool => tool.name === request.params.name)) {
+    if (request.params.name === WORKSPACE_SEARCH_TOOL || !input.tools().some(tool => tool.name === request.params.name)) {
       return { content: [{ type: "text" as const, text: "Error: tool is outside this Workspace attempt" }], isError: true };
     }
     const parameters = request.params.arguments ?? {};

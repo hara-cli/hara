@@ -18,7 +18,7 @@ import type { RuntimeExecutionPolicy, NativeWorkspaceEvidence, RuntimeRiskEvent 
 import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import type { NeutralMsg, Provider, ProviderRetryEvent, TurnResult, TurnArgs } from "../providers/types.js";
+import type { NeutralMsg, Provider, ProviderRetryEvent, ToolUse, TurnResult, TurnArgs } from "../providers/types.js";
 import type { RunOpts } from "../agent/loop.js";
 import type { WorkspacePausedCloseoutDetails } from "../agent/task-closeout.js";
 import type { TaskExecution } from "../session/task.js";
@@ -41,6 +41,8 @@ import type { RuntimeStageRecorder } from "./runtime-stage-events.js";
 import type { WorkspaceChatWorkCollector } from "./chat-work.js";
 import type { WorkspaceUserInteraction, WorkspaceUserQuestion } from "./user-interaction.js";
 import type { WorkspaceClaudeFailure } from "./claude-outcome-store.js";
+import type { WorkspaceSearchSession } from "./workspace-search-session.js";
+import { WORKSPACE_SEARCH_TOOL } from "./workspace-search.js";
 
 export interface WorkspaceRunPermit { readonly binding: Readonly<WorkspaceRunBinding> }
 declare const drainBrand: unique symbol;
@@ -52,6 +54,7 @@ interface WorkspaceRunQuiescenceFacts {
   effectDigest: string; lease: Readonly<AgentLifecycleLease>;
 }
 interface PermitState {
+  search?: WorkspaceSearchSession;
   boundaryExecution?: ReturnType<typeof bindAgentBoundaryExecution>;
   resetRoundClock?: () => void;
   completionEvidence: CompletionEvidenceLedger;
@@ -177,6 +180,7 @@ export function createWorkspaceRunPermit(input: {
    * recentConversation: the Host established a private, human-originated conversation whose earlier
    * durable messages share this run's audience; the bounded view is derived here, never supplied. */
   modelHistory?: { history: NeutralMsg[]; start: number; retain?: (result: ToolResult) => string; usedTokens?: () => number; recentConversation?: boolean };
+  search?: WorkspaceSearchSession;
   observeContext?(value: WorkspaceContextObservation): void;
   onProviderFailure?(modelCall: number, outcome: WorkspaceProviderOutcome): void;
   /** Host-attested private, manual origin. Other routes do not probe host login. */
@@ -328,8 +332,13 @@ export function createWorkspaceRunPermit(input: {
         state.rateLimitRetryCheck?.();
         state.rateLimitRetryCheck = undefined;
         if (state.runtimeModel) return state.runtimeModel(guardedArgs);
-        try { return await input.provider.turn(guardedArgs); }
-        catch (error) {
+        try {
+          // Retain the safe history in the governor. A fallback provider re-reads this accessor
+          // when it builds its own request, so it cannot replay an already revoked result.
+          return await input.provider.turn(state.search ? { ...guardedArgs, get history() {
+            return state.search!.project(guardedArgs.history);
+          } } : guardedArgs);
+        } catch (error) {
           if (observesProvider) {
             providerFailure = workspaceProviderOutcome(error instanceof Error ? error.message : "", providerErrorMetadata(error));
             status = providerFailure.httpStatus;
@@ -373,7 +382,7 @@ export function createWorkspaceRunPermit(input: {
     updateUsage: input.updateUsage, pending: new Set(), lease: input.lease, retired: false, started: false, wakeChars: 0,
     interaction: input.interaction, questionFollowUp: input.questionFollowUp, retryActionKey: input.retryActionKey, onQuestion: input.onQuestion, onInteractionChanged: input.onInteractionChanged, interactionUsage: input.interactionUsage, startedAt: started, toolTail: Promise.resolve(),
     audit: new WorkspaceExecutionAudit(input.storage, binding.runId, binding.agent.agentId), onProviderFailure: input.onProviderFailure, onRateLimit: input.onRateLimit,
-    assertClaudeAuthView: input.assertClaudeAuthView,
+    assertClaudeAuthView: input.assertClaudeAuthView, search: input.search,
     onPausedCloseout: input.onPausedCloseout,
     runtimeStages: input.runtimeStages, chatWork: input.chatWork, messageTiming: input.messageTiming, firstStageToken: false, onRuntimeStageChanged: input.onRuntimeStageChanged,
     ...(input.modelHistory ? { modelHistory: { ...input.modelHistory,
@@ -577,6 +586,7 @@ export function workspaceRunIsInteractive(permit: WorkspaceRunPermit): boolean {
 export function assertWorkspaceRunContextCurrent(permit: WorkspaceRunPermit): void { stateOf(permit).assertLive(); }
 export function prepareWorkspaceRunHistory(permit: WorkspaceRunPermit, history: NeutralMsg[], modelTranscript?: NeutralMsg[]): NeutralMsg[] {
   const state = stateOf(permit); state.assertLive();
+  state.search?.recheck();
   if (!state.started) throw new Error("Workspace model context requires the governed entry");
   const pinned = state.modelHistory;
   if (!pinned) return modelTranscript ?? history; // Existing trusted non-Host fixtures already contain one attempt only.
@@ -592,6 +602,18 @@ export function prepareWorkspaceRunHistory(permit: WorkspaceRunPermit, history: 
     // An explicit native-session reset is a hard boundary: earlier turns never return as context.
     ...(pinned.recentConversation === true ? { earlierConversation: history.slice(workspaceNativeSessionBoundary(permit, pinned.start)?.historyStart ?? 0, pinned.start) } : {}) });
   state.contextStats = projected.stats; return projected.history;
+}
+
+export function maskWorkspaceSearchTurn(permit: WorkspaceRunPermit, result: TurnResult): TurnResult {
+  const search = stateOf(permit).search;
+  if (search) return search.mask(result);
+  if (!result.toolUses.some(use => use.name === WORKSPACE_SEARCH_TOOL)) return result;
+  return { ...result, continuation: undefined,
+    toolUses: result.toolUses.map(use => use.name === WORKSPACE_SEARCH_TOOL ? { ...use, input: {} } : use) };
+}
+
+export function takeWorkspaceSearchInput(permit: WorkspaceRunPermit, use: ToolUse): unknown {
+  return stateOf(permit).search?.takeInput(use);
 }
 export function prepareWorkspaceRunWakeBrief(permit: WorkspaceRunPermit): string {
   const state = stateOf(permit); state.assertLive();
@@ -759,6 +781,7 @@ export async function closeWorkspaceRunPermit(permit: WorkspaceRunPermit): Promi
   const state = stateOf(permit); if (state.drainProof) return;
   if (state.closing) return state.closing;
   state.retired = true;
+  state.search?.close();
   state.closing = (async () => {
   while (state.pending.size) await Promise.allSettled([...state.pending]);
   if (state.claudeAuthProbe) {

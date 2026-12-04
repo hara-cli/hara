@@ -1,6 +1,5 @@
 import { bindWorkspaceScopedFileTool } from "./scoped-tool-binding.js";
-import { assertAgentBoundaryEffectCurrent, assertAgentBoundaryFileAccess } from "./agent-boundary-execution.js";
-import { lexicalSensitiveFileReason } from "../security/sensitive-files.js";
+import { assertAgentBoundaryEffectCurrent } from "./agent-boundary-execution.js";
 import { decorateWorkspaceExtensionTool } from "./extension-binding.js";
 import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
@@ -10,12 +9,8 @@ import { readControlledWorkspaceFileSync, readVerifiedRegularFileSnapshotSync } 
 import type { Tool } from "../tools/registry.js";
 import { exact, plain, text } from "./local-state.js";
 import { assertFolderModelText, containsFolderCredentialValue, folderModelLabel, FolderCredentialBlocked, isFolderCredentialFile } from "./folder-model-safety.js";
-import { WorkspaceFolderReadAccessDenied } from "./folder-reference.js";
+import { managedWorkspaceStateFile, workspaceFileTarget, WorkspaceFileToolError } from "./file-target.js";
 import { observeWorkWrite } from "./chat-work.js";
-
-class WorkspaceFileToolError extends Error {
-  constructor(readonly code: "EINVAL" | "EACCES", message: string) { super(message); }
-}
 
 /** Transport IDs are easy for a model to miscopy. Repeat the actual host-owned ID inside a successful
  * structured result; this is a citation hint, NOT evidence authority. The engine ledger still checks it. */
@@ -47,13 +42,7 @@ export function localWorkspaceFileTools(project: string, assertCurrent: () => vo
   const target = (value: unknown, root?: unknown, write = false): string => {
     assertLive();
     const project = selectedRoot(root);
-    if (!text(value, 512)) throw new WorkspaceFileToolError("EINVAL", "Workspace file path must be project-relative");
-    const path = resolve(project, value), rel = relative(project, path), parts = rel.split(sep);
-    if (!write && (isAbsolute(rel) || rel === ".." || rel.startsWith(".." + sep))) throw new WorkspaceFolderReadAccessDenied();
-    if (isAbsolute(value)) throw new WorkspaceFileToolError("EINVAL", "Workspace file path must be project-relative");
-    assertAgentBoundaryFileAccess(path, write ? "write" : "read");
-    if (!rel || isAbsolute(rel) || parts.some(p => !p || p === ".." || p.startsWith(".") || p === "node_modules" || /[. ]$/.test(p) || p.includes(":"))
-      || /(?:^|[\\/])(?:credentials?|secrets?|id_rsa|id_ed25519)(?:\.|[\\/]|$)/i.test(rel)) throw new WorkspaceFileToolError("EACCES", "Workspace file path is outside the granted safe project");
+    const { path, parts } = workspaceFileTarget(project, value, write);
     if (write && managed) {
       const inRoot = (base: string, child: string) => { const tail = relative(base, child); return !isAbsolute(tail) && tail !== ".." && !tail.startsWith(".." + sep); };
       const namespace = join(managed.legacyProject, "colleagues");
@@ -73,7 +62,7 @@ export function localWorkspaceFileTools(project: string, assertCurrent: () => vo
   };
   // Only this Host-derived managed root can lift the Hara-state classification. Credential names,
   // symlinks/hard links and every path restriction above remain checked independently.
-  const managedStateFile = (path: string) => Boolean(managed && lexicalSensitiveFileReason(path) === "private Hara state");
+  const managedStateFile = (path: string) => managedWorkspaceStateFile(path, Boolean(managed));
   const snapshotAt = (path: string) => readVerifiedRegularFileSnapshotSync(path, 128 * 1024, { protectSensitive: !managedStateFile(path), ...(managed ? { expectedCanonicalPath: path } : {}) });
   const writeBoundary = (path: string) => {
     if (!managedStateFile(path)) return bindAtomicWritePath(path);

@@ -14,7 +14,7 @@ test("per-attempt MCP binds loopback, rejects wrong/cross-attempt tokens and ori
   const a = new AbortController(), b = new AbortController(); let current = true, calls = 0;
   const create = (controller, audience) => createWorkspaceMcpEndpoint({ signal: controller.signal,
     assertCurrent() { if (!current) throw new Error("fixture generation/lease revoked"); },
-    tools: () => [{ name: "agent_list", description: "Scoped fixture", input_schema: { type: "object", properties: {} } }],
+    tools: () => ["agent_list", "workspace_search"].map(name => ({ name, description: "Scoped fixture", input_schema: { type: "object", properties: {} } })),
     async call(name, input) {
       if (Object.keys(input).length) throw new Error("invalid scoped input");
       calls++; return { id: "fixture", name, content: JSON.stringify({ audience }) };
@@ -43,6 +43,7 @@ test("per-attempt MCP binds loopback, rejects wrong/cross-attempt tokens and ori
   const result = await client.callTool({ name: "agent_list", arguments: {} });
   assert.deepEqual(JSON.parse(result.content[0].text), { audience: "A" });
   const hidden = await client.callTool({ name: "agent_create", arguments: {} }); assert.equal(hidden.isError, true);
+  const search = await client.callTool({ name: "workspace_search", arguments: {} }); assert.equal(search.isError, true);
   await assert.rejects(client.callTool({ name: "agent_list", arguments: { workspaceId: "B" } }), /Workspace MCP request unavailable/);
   assert.equal(calls, 1);
   current = false;
