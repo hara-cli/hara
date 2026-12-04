@@ -3325,6 +3325,12 @@ export class LocalWorkspaceHost {
         modelHistory: { history: value.history, start: modelHistoryStart, retain: result => owned.receipts!.retain(result), recentConversation: recent.length > 0,
           usedTokens: () => { const usage = tree.read().usage; return usage.inputTokens + usage.outputTokens; } },
         observeContext: observation => { owned.lease.assertCurrent(); audit.append(observation); },
+        assertClaudeAuthView: this.options.mode === "workspace" && binding.agent.runtimeId === "claude"
+          && !channel && !parent && !parentSignal && !scheduledConnection && !commandExecution && !this.realKey
+          && origin.source === "ui" && origin.channel === "rpc" && this.privateChatAttached(owned) ? () => {
+            if (!this.privateChatAttached(owned)) throw new Error("Claude private conversation view changed");
+            assertTransport?.();
+          } : undefined,
         onProviderFailure: owned.channelId ? undefined : (modelCall, outcome) => {
           try {
             owned.lease.assertCurrent();
@@ -3655,6 +3661,7 @@ export class LocalWorkspaceHost {
     finally { work.collector.discard(); job.chatWork = undefined; }
   }
   private noteCredentialFailure(job: LocalJob, error: unknown) {
+    if (job.binding.agent.runtimeId === "claude") return; // Claude uses its native login and never owns the Workspace connection key.
     if (job.context.connections instanceof WorkspaceSecureConnections && /\b401\b|authentication_error|invalid.api.key/i.test(String(error))) {
       try { job.context.connections.markCredentialInvalid(job.binding.connection); } catch { /* Preserve uncertain metadata; no probe or retry. */ }
     }

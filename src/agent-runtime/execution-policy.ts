@@ -61,6 +61,7 @@ export interface NormalizedNativeRuntimeEvent {
   type: "file" | "command" | "tool" | "risk"; status: "started" | "completed" | "failed";
   id?: string; path?: string; operation?: string; command?: string; nodeId?: string; channelId?: string;
 }
+interface RuntimeExecutionPolicyOptions { platform?: NodeJS.Platform; claudeAuthProbe?: true }
 /** Reserved channel confirmation transport. This slice only calls observation hooks, never this request. */
 export interface RuntimeHighRiskHooks {
   onObserved?(event: Readonly<RuntimeRiskEvent>): void;
@@ -196,10 +197,13 @@ export class RuntimeExecutionPolicy {
   private readonly input: RuntimeExecutionPolicyInput;
   private readonly platform: NodeJS.Platform;
   /** `options.platform` is an internal test seam only; production always uses the Host process platform. */
-  constructor(input: RuntimeExecutionPolicyInput, options: { platform?: NodeJS.Platform } = {}) {
+  constructor(input: RuntimeExecutionPolicyInput, options: RuntimeExecutionPolicyOptions = {}) {
     if (!RUNTIMES.includes(input.runtimeId) || !isRuntimePermissionTier(input.tier)) throw new Error("Invalid runtime execution policy");
     this.platform = options.platform ?? process.platform;
     if (!availableRuntimePermissionTiers(this.platform).includes(input.tier)) throw new RuntimeTierUnavailableError();
+    const authProbe = options.claudeAuthProbe === true;
+    if (authProbe && (input.runtimeId !== "claude" || this.platform !== "darwin"))
+      throw new Error("Claude login query requires its read-only Seatbelt boundary");
     const managed = managedDefaultProject(input);
     this.input = { ...input }; this.key = policyKey(input, managed);
     if (managed) { this.colleagueHome = managed.homeRoot; this.colleagueNamespace = join(managed.legacyRoot, "colleagues"); }
@@ -215,7 +219,7 @@ export class RuntimeExecutionPolicy {
       claude: ["projects", "todos", "debug", "session-env", "shell-snapshots", "file-history", "cache", "plans", "paste-cache"],
       opencode: ["."], gemini: ["tmp", "history"], copilot: ["session-state", "logs"], cursor: ["chats"], kimi: ["sessions", "logs", "locks/sessions"], grok: ["sessions", "logs"],
     };
-    const writes = dirs[input.runtimeId].map(name => physical(join(runtimeHome, name)));
+    const writes = authProbe ? [] : dirs[input.runtimeId].map(name => physical(join(runtimeHome, name)));
     if (input.runtimeId === "opencode") writes.push(physical(join(home, ".cache/opencode")), physical(join(home, ".local/state/opencode")));
     if (input.runtimeId === "cursor") writes.push(physical(join(home, ".cursor-agent/sessions")));
     const authNames: Record<RegisteredPolicyRuntime, string[]> = {
@@ -242,7 +246,7 @@ export class RuntimeExecutionPolicy {
     if (projectRoots.some(project => project === sep || contains(project, home)
       || forbidden.some(root => contains(root, project) && !(root === haraRoot && managedWorkRoot && contains(managedWorkRoot, project)))
       || stateRoots.some(root => contains(project, root)))) throw new Error("Runtime working directory is protected Hara state");
-    this.baseline = snapshot(this.evidenceRoot);
+    this.baseline = authProbe ? { files: new Map(), complete: false } : snapshot(this.evidenceRoot);
     if ([...this.baseline.files.values()].some(row => row.kind === "unsafe")) throw new Error("Runtime working directory has unsafe linked files");
     this.stateDirectories = Object.freeze(writes); this.readableCredentialFiles = Object.freeze(ownCredentials);
     const quotedSubpaths = (paths: readonly string[]) => paths.map(path => `(subpath ${quote(path)})`).join("\n  ");
@@ -271,7 +275,8 @@ export class RuntimeExecutionPolicy {
     const protectedPaths = forbidden.map(root => "(require-all (subpath " + quote(root) + ") "
       + (isolated ? "(require-not (subpath " + quote(isolated) + ")) " : "")
       + (root === haraRoot && managedWorkRoot ? "(require-not (subpath " + quote(managedWorkRoot) + "))" : "") + ")").join("\n  ");
-    const writable = [this.tempRoot, ...writes, ...(isolated && input.runtimeId !== "pi" ? [isolated] : []), ...(input.tier === "full-protected" ? projectRoots : [])];
+    const writable = authProbe ? [this.tempRoot] : [this.tempRoot, ...writes,
+      ...(isolated && input.runtimeId !== "pi" ? [isolated] : []), ...(input.tier === "full-protected" ? projectRoots : [])];
     const lines = ["(version 1)", "(allow default)", "(deny file-write*)", `(allow file-write*\n  ${quotedSubpaths(writable)}\n  (literal \"/dev/null\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (literal \"/dev/tty\"))`,
       // Never create hard-link aliases to defeat a path-based read/write boundary.
       "(deny file-link)",
@@ -281,6 +286,11 @@ export class RuntimeExecutionPolicy {
       `${input.runtimeId === "pi" ? "(deny" : "(allow"} mach-lookup (global-name "com.apple.securityd") (global-name "com.apple.secd") (global-name "com.apple.securityd.xpc"))`,
       ...(input.runtimeId === "pi" ? [`(deny file-read-data ${quotedSubpaths(keychains)})`] : []),
     ];
+    if (authProbe) {
+      // The status subcommand takes no MCP config flags. Keep its command-local auth reads,
+      // block project MCP/settings and deny network so it cannot query models or refresh a token.
+      lines.push("(deny network*)", '(deny file-read-data (regex #"(^|/)[.]mcp[.]json$"))');
+    }
     for (const root of forbidden) lines.push(`(deny file-read-data (require-all (subpath ${quote(root)}) ${isolated ? `(require-not (subpath ${quote(isolated)}))` : ""} ${root === haraRoot && managedWorkRoot ? `(require-not (subpath ${quote(managedWorkRoot)}))` : ""} ${readableExceptions}))`);
     // Scheme normal strings consume the JSON-escaped path once. A # raw string would
     // double-escape .codex and silently deny every SQLite file. Keep the basename set closed.
@@ -436,4 +446,4 @@ export class RuntimeExecutionPolicy {
   }
   async close(): Promise<void> { if (!this.closed) { await this.processes.close(); this.closed = true; rmSync(this.tempRoot, { recursive: true, force: true }); } }
 }
-export function createRuntimeExecutionPolicy(input: RuntimeExecutionPolicyInput, options: { platform?: NodeJS.Platform } = {}): RuntimeExecutionPolicy { return new RuntimeExecutionPolicy(input, options); }
+export function createRuntimeExecutionPolicy(input: RuntimeExecutionPolicyInput, options: RuntimeExecutionPolicyOptions = {}): RuntimeExecutionPolicy { return new RuntimeExecutionPolicy(input, options); }

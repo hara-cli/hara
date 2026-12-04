@@ -4,7 +4,7 @@ import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstat
 import type { RuntimeFailureContext } from "../agent-runtime/failure-diagnostics.js";
 import { userInfo } from "node:os";
 import { join, dirname, isAbsolute, resolve } from "node:path";
-import { WorkspaceJsonState, exact, plain, UUID } from "./local-state.js";
+import { WorkspaceJsonState, canonical, exact, plain, UUID } from "./local-state.js";
 import { sameWorkspaceResourceBinding, workspaceResourceDirectory, type WorkspaceResourceBinding, type WorkspaceResourceStorage } from "./resource-context.js";
 import { HOST_LOGIN_ONLY_RUNTIMES, MANUAL_RUNTIME_INSTALL_URLS, OPTIONAL_RUNTIMES, RUNTIME_DOWNLOAD_HOSTS, RUNTIME_LABELS, resolveOfficialRuntimeArtifact, manualRuntimeInstallation } from "./runtime-catalog.js";
 import { runtimeArchiveMember } from "./runtime-archive.js";
@@ -33,6 +33,10 @@ interface Registration { artifact: RuntimeArtifact; executableSha256: string; by
  */
 export type RuntimeLoginSource = "host" | "isolated";
 export interface RuntimeLoginBinding { runtimeId: OptionalRuntimeId; source: RuntimeLoginSource; confirmedAt: string }
+interface RuntimeLaunchBinding {
+  command: string; env: NodeJS.ProcessEnv; loginSource: RuntimeLoginSource;
+  realPath: string; fingerprint: string; version: string; registrationRevision: number;
+}
 const generalAgentAvailable = (runtimeId: OptionalRuntimeId, registered: boolean, loginSource: RuntimeLoginSource): boolean =>
   registered && (runtimeId === "codex" || runtimeId === "claude" || HOST_LOGIN_ONLY_RUNTIMES.includes(runtimeId) && loginSource === "host");
 /**
@@ -368,24 +372,26 @@ export class WorkspaceRuntimeInstaller {
       DISABLE_AUTOUPDATER: "1", HARA_UPDATE_CHECK: "0",
     };
   }
-  private resolveLocalUnproxied(runtimeId: OptionalRuntimeId): { command: string; env: NodeJS.ProcessEnv; loginSource: RuntimeLoginSource } {
-    const row = this.locals.read().entries.find(row => row.runtimeId === runtimeId), checked = row && inspectLocalRuntime(row.path, true);
+  private resolveLocalUnproxied(runtimeId: OptionalRuntimeId): RuntimeLaunchBinding {
+    const local = this.locals.read();
+    const row = local.entries.find(row => row.runtimeId === runtimeId), checked = row && inspectLocalRuntime(row.path, true);
     if (!row || !checked || checked.realPath !== row.realPath || checked.fingerprint !== row.fingerprint) return fail();
     if (runtimeId === "kimi" && !isKimiCodeExecutable(row.path, row.version)) throw new Error(KIMI_LEGACY_MESSAGE);
-    if (runtimeId === "agy") return { command: row.path, env: { HOME: this.options.discovery?.home ?? userInfo().homedir,
+    const verified = { command: row.path, ...checked, version: row.version, registrationRevision: local.revision };
+    if (runtimeId === "agy") return { ...verified, env: { HOME: this.options.discovery?.home ?? userInfo().homedir,
       USERPROFILE: this.options.discovery?.home ?? userInfo().homedir, PATH: `${dirname(row.path)}:${this.options.discovery?.path ?? process.env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin"}`,
       DISABLE_AUTOUPDATER: "1", HARA_UPDATE_CHECK: "0" }, loginSource: "isolated" };
     const loginSource = this.loginSource(runtimeId);
     if (HOST_LOGIN_ONLY_RUNTIMES.includes(runtimeId) && loginSource !== "host") return fail();
-    if (loginSource === "host") return { command: row.path, env: this.hostEnv(row.path), loginSource };
+    if (loginSource === "host") return { ...verified, env: this.hostEnv(row.path), loginSource };
     const privateHome = this.privateHome(runtimeId);
-    return { command: row.path, env: { HOME: privateHome, USERPROFILE: privateHome, CODEX_HOME: join(privateHome, ".codex"),
+    return { ...verified, env: { HOME: privateHome, USERPROFILE: privateHome, CODEX_HOME: join(privateHome, ".codex"),
       CLAUDE_CONFIG_DIR: join(privateHome, ".claude"), PATH: `${dirname(row.path)}:${this.options.discovery?.path ?? "/usr/bin:/bin:/usr/sbin:/sbin"}`,
       DISABLE_AUTOUPDATER: "1", HARA_UPDATE_CHECK: "0" }, loginSource };
   }
   resolveLocal(runtimeId: OptionalRuntimeId) {
-    const resolved = this.resolveLocalUnproxied(runtimeId);
-    return { ...resolved, ...this.proxy.applyWithEndpoint(resolved.env) };
+    const { command, env, loginSource } = this.resolveLocalUnproxied(runtimeId);
+    return { command, loginSource, ...this.proxy.applyWithEndpoint(env) };
   }
   /** Check only an explicit Workspace proxy, then revalidate the registered binary at physical launch. */
   /** The bundled Pi has no external login and never receives this account's credentials. */
@@ -395,13 +401,21 @@ export class WorkspaceRuntimeInstaller {
   }
   async prepareBound(runtimeId: OptionalRuntimeId, signal?: AbortSignal) {
     const checked = await this.proxy.check(signal), resolved = this.resolveBoundUnproxied(runtimeId);
-    return { ...resolved, env: this.proxy.applyChecked(resolved.env, checked), proxyUrl: checked.proxyUrl };
+    return { ...resolved, env: this.proxy.applyChecked(resolved.env, checked), proxyUrl: checked.proxyUrl, proxyRevision: checked.revision };
+  }
+  /** A status query cannot authorize a launch from an older install, login source, or proxy revision. */
+  assertPreparedBoundCurrent(runtimeId: OptionalRuntimeId, prepared: Awaited<ReturnType<WorkspaceRuntimeInstaller["prepareBound"]>>): void {
+    const current = this.resolveBoundUnproxied(runtimeId);
+    const env = this.proxy.applyChecked(current.env, { revision: prepared.proxyRevision, proxyUrl: prepared.proxyUrl });
+    if (current.command !== prepared.command || current.realPath !== prepared.realPath || current.fingerprint !== prepared.fingerprint
+      || current.loginSource !== prepared.loginSource || current.registrationRevision !== prepared.registrationRevision
+      || canonical(env) !== canonical(prepared.env)) throw new Error("Runtime launch binding changed; retry explicitly");
   }
   resolveBound(runtimeId: OptionalRuntimeId) {
-    const resolved = this.resolveBoundUnproxied(runtimeId);
-    return { ...resolved, ...this.proxy.applyWithEndpoint(resolved.env) };
+    const { command, env, loginSource } = this.resolveBoundUnproxied(runtimeId);
+    return { command, loginSource, ...this.proxy.applyWithEndpoint(env) };
   }
-  private resolveBoundUnproxied(runtimeId: OptionalRuntimeId): { command: string; env: NodeJS.ProcessEnv; loginSource: RuntimeLoginSource } {
+  private resolveBoundUnproxied(runtimeId: OptionalRuntimeId): RuntimeLaunchBinding {
     if (this.locals.read().entries.some(row => row.runtimeId === runtimeId)) return this.resolveLocalUnproxied(runtimeId);
     const installed = this.state.read().entries.filter(row => row.artifact.runtimeId === runtimeId).at(-1);
     if (!installed) return fail();
@@ -738,22 +752,25 @@ export class WorkspaceRuntimeInstaller {
         state: installed && runtimeId === "kimi" ? "legacy_unsupported" : installed ? verified ? "registered" : "integrity_failed" : probeState ?? "not_installed", ...(installed && runtimeId === "kimi" ? { compatibilityMessage: KIMI_LEGACY_MESSAGE } : {}) };
     }), detection: this.detectionStatus(), operations: [...this.operations.values()].slice(-64).map(({ controller: _c, ...row }) => row) };
   }
-  private resolveUnproxied(runtimeId: OptionalRuntimeId, version: string, artifactSha256: string): { command: string; env: NodeJS.ProcessEnv; loginSource: RuntimeLoginSource } {
+  private resolveUnproxied(runtimeId: OptionalRuntimeId, version: string, artifactSha256: string): RuntimeLaunchBinding {
     if (runtimeId === "agy") return fail();
     if (runtimeId === "kimi") throw new Error(KIMI_LEGACY_MESSAGE);
-    const row = this.state.read().entries.find(row => row.artifact.runtimeId === runtimeId && row.artifact.version === version && row.artifact.sha256 === artifactSha256);
+    const state = this.state.read();
+    const row = state.entries.find(row => row.artifact.runtimeId === runtimeId && row.artifact.version === version && row.artifact.sha256 === artifactSha256);
     if (!row) return fail(); const checked = this.inspect(row.artifact, row); if (!checked) return fail();
     const loginSource = this.loginSource(runtimeId);
     if (HOST_LOGIN_ONLY_RUNTIMES.includes(runtimeId) && loginSource !== "host") return fail();
-    if (loginSource === "host") return { command: checked.path, env: this.hostEnv(checked.path), loginSource };
+    const verified = { command: checked.path, realPath: realpathSync.native(checked.path), fingerprint: row.executableSha256,
+      version, registrationRevision: state.revision };
+    if (loginSource === "host") return { ...verified, env: this.hostEnv(checked.path), loginSource };
     const privateHome = this.privateHome(runtimeId);
-    return { command: checked.path, env: { HOME: privateHome, USERPROFILE: privateHome, CODEX_HOME: join(privateHome, ".codex"),
+    return { ...verified, env: { HOME: privateHome, USERPROFILE: privateHome, CODEX_HOME: join(privateHome, ".codex"),
       CLAUDE_CONFIG_DIR: join(privateHome, ".claude"), XDG_CONFIG_HOME: join(privateHome, "config"), XDG_DATA_HOME: join(privateHome, "data"),
       XDG_CACHE_HOME: join(privateHome, "cache"), DISABLE_AUTOUPDATER: "1", HARA_UPDATE_CHECK: "0" }, loginSource };
   }
   resolve(runtimeId: OptionalRuntimeId, version: string, artifactSha256: string) {
-    const resolved = this.resolveUnproxied(runtimeId, version, artifactSha256);
-    return { ...resolved, ...this.proxy.applyWithEndpoint(resolved.env) };
+    const { command, env, loginSource } = this.resolveUnproxied(runtimeId, version, artifactSha256);
+    return { command, loginSource, ...this.proxy.applyWithEndpoint(env) };
   }
   async close(): Promise<void> {
     this.closed = true; this.proposals.clear();

@@ -1,7 +1,9 @@
 import { WorkspaceContextCompactions, compactionSourceKey, type ContextSummary } from "../workspace/context-compaction.js";
 import { workspaceCompactionSource, workspaceRuntimeStorage, workspaceNativeSessionBoundary } from "../workspace/execution.js";
 import { oneShotCompactionPrompt } from "./context-compaction.js";
-import { claudeRuntimeEnvironment, parseClaudeCliOutput } from "./claude-cli.js";
+import { claudeRestrictedSettingsArgs, claudeRuntimeEnvironment, parseClaudeCliOutput } from "./claude-cli.js";
+import { canProbeWorkspaceClaudeAuth, claudeEnvironmentWithoutMcp, probeWorkspaceClaudeAuth } from "./claude-auth.js";
+import { claudeRuntimeFailureKind } from "./claude-outcome.js";
 import { runtimeWriteProtection, workspaceRunPermissionTier } from "./execution-policy.js";
 import { newWorkspaceNativePolicy, endWorkspaceNativePolicy, observeWorkspaceNativeItem } from "./workspace-native-policy.js";
 import { classifyRuntimeFailure, runtimeFailureMessage } from "./failure-diagnostics.js";
@@ -17,7 +19,8 @@ import type { GovernedAgentRuntimeDriver } from "./registry.js";
 import type { WorkspaceRuntimeInstaller } from "../workspace/runtime-install.js";
 import type { WorkspaceRuntimeModels } from "../workspace/runtime-models.js";
 import { ENGINE_DEFAULT_EFFORT, launchableSavedEffort } from "../workspace/default-effort.js";
-import { assertWorkspaceRunAdmission, attachWorkspaceRuntimeModel, recordWorkspaceRuntimeUsage, workspaceRunHasManagedProject, workspaceRunRuntimeStages } from "../workspace/execution.js";
+import { assertWorkspaceRunAdmission, attachWorkspaceRuntimeModel, recordWorkspaceRuntimeUsage, workspaceClaudeAuthViewGuard,
+  workspaceRunHasManagedProject, workspaceRunRuntimeStages } from "../workspace/execution.js";
 import { redactToolSubprocessOutput } from "../security/subprocess-env.js";
 import { createRegisteredCliMcpTurn, WORKSPACE_MCP_TOKEN_ENV } from "./registered-cli-mcp.js";
 import { codexHostToolOverrides } from "./codex-host-config.js";
@@ -69,7 +72,7 @@ export function registeredCliArgs(input: {
       // No file-based settings: a repository's .claude/settings(.local).json must not inject env (for example a base URL
       // that would carry the host login elsewhere), an apiKeyHelper or permissions. Claude still loads --settings (flag)
       // and managed policy; an empty source list is what Claude's own --restricted mode uses.
-      "--setting-sources", "", "--settings", JSON.stringify({ disableAllHooks: true, sandbox: { enabled: false } }),
+      ...claudeRestrictedSettingsArgs(),
       "--disallowedTools", "EnterPlanMode", "ExitPlanMode", "ScheduleWakeup", "CronCreate", "CronList", "CronDelete", "Cron*", "Monitor", "Agent", "Task", ...mcp];
 }
 
@@ -82,6 +85,8 @@ export function registeredCliDriver(id: "codex" | "claude", installer: Workspace
       return { status: "error", error: "Agent Runtime '" + id + "' requires its exact Workspace run permit" };
     }
     const assertCurrent = () => assertWorkspaceRunAdmission(permit, options, id);
+    const assertClaudeView = id === "claude" ? workspaceClaudeAuthViewGuard(permit) : undefined;
+    let claudeProbeStarted = false;
     assertCurrent();
     if (options.signal?.aborted) return { status: "error", error: "Agent Runtime execution cancelled" };
     const objective = options.taskIntake?.task.objective ?? history.slice().reverse().find(message => message.role === "user")?.content ?? "";
@@ -152,15 +157,30 @@ export function registeredCliDriver(id: "codex" | "claude", installer: Workspace
         const stages = workspaceRunRuntimeStages(permit);
         try { stages?.setRuntime({ id, version: installer.list().options.find(row => row.runtimeId === id)?.version ?? null,
           loginSource: resolved.loginSource, model, effort }); } catch { /* Metadata is diagnostic only. */ }
-        const observer = createRuntimeStageProcessObserver(stages, id, native.signal);
         const tracker = runtimeFailureTracker(installer, id, permit.binding.agent.agentId,
           JSON.stringify([resolved.command, resolved.loginSource, resolved.env.HOME, resolved.proxyUrl, permit.binding.agent.configRevision, model, effort]), resolved, permit.binding.sessionId);
         const held = tracker.blocked();
         if (held) return { ok: false, stdout: "", code: null, timedOut: false, runtimeFailure: held };
         const started = Date.now();
-        const env: NodeJS.ProcessEnv = { ...resolved.env, ...endpoint.env,
-          HARA_SUBPROCESS_ENV_ALLOW: [resolved.env.HARA_SUBPROCESS_ENV_ALLOW, WORKSPACE_MCP_TOKEN_ENV].filter(Boolean).join(","),
-          ...(id === "claude" ? { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1", CLAUDE_CODE_DISABLE_AGENT_VIEW: "1" } : {}) };
+        const signal = id === "claude" && turnArgs.signal ? AbortSignal.any([native.signal, turnArgs.signal]) : native.signal;
+        const checkClaudeLogin = assertClaudeView && !claudeProbeStarted && canProbeWorkspaceClaudeAuth(resolved);
+        let hostLoginUndetected = false;
+        if (checkClaudeLogin) {
+          claudeProbeStarted = true;
+          try {
+            assertClaudeView();
+            hostLoginUndetected = await probeWorkspaceClaudeAuth(permit, installer, resolved, options.ctx.cwd, signal) === "undetected";
+            assertClaudeView();
+            assertCurrent();
+          } catch {
+            if (signal.aborted) return { ok: false, stdout: "", code: null, timedOut: false, errorCode: "interrupted" };
+            return { ok: false, stdout: "", code: null, timedOut: false, runtimeFailure: tracker.failed("runtime_failed", Date.now() - started) };
+          }
+        }
+        const observer = createRuntimeStageProcessObserver(stages, id, signal);
+        const baseEnv = id === "claude" ? claudeEnvironmentWithoutMcp(resolved.env) : resolved.env;
+        const env: NodeJS.ProcessEnv = { ...baseEnv, ...endpoint.env,
+          HARA_SUBPROCESS_ENV_ALLOW: [baseEnv.HARA_SUBPROCESS_ENV_ALLOW, WORKSPACE_MCP_TOKEN_ENV].filter(Boolean).join(",") };
         const serverName = "hara_workspace_" + createHash("sha256").update(permit.binding.sessionId).digest("hex").slice(0, 24);
         const args = registeredCliArgs({ id, claudeStreamJson: id === "claude", permissionTier: workspaceRunPermissionTier(permit), prompt, cwd: options.ctx.cwd, model, effort,
           skipGitRepoCheck: workspaceRunHasManagedProject(permit) && !existsSync(join(options.ctx.cwd, ".git")),
@@ -172,10 +192,22 @@ export function registeredCliDriver(id: "codex" | "claude", installer: Workspace
         try {
           if (hostSeed) seedRecord = hostSeed.ledger.begin(hostSeed.source, { runtimeId: "claude", method: "host-seed",
             sourceKey: hostSeed.sourceKey, tokens: hostSeed.tokens, requests: 0, summary: hostSeed.summary, historyBoundary: hostSeed.historyBoundary });
+          if (checkClaudeLogin) {
+            try {
+              assertClaudeView();
+              installer.assertPreparedBoundCurrent(id, resolved);
+              assertCurrent();
+            } catch {
+              return { ok: false, stdout: "", code: null, timedOut: false, runtimeFailure: tracker.failed("runtime_failed", Date.now() - started) };
+            }
+          }
+          if (signal.aborted) return { ok: false, stdout: "", code: null, timedOut: false, errorCode: "interrupted" };
           const launch = policy.wrap({ command: resolved.command, env, args });
           if (id === "claude") launch.env = claudeRuntimeEnvironment(launch.env, policy.tempRoot);
           const result = await runExternalCommandCapture(launch, launch.args, {
-            cwd: options.ctx.cwd, signal: native.signal, waitForClose: true, governedDeadline: permit.binding.budget.mode === "interactive", failureKind: "runtime", captureErrorFirstLine: true, proxyUrl: resolved.proxyUrl, timeoutMs: Number(options.timeoutMs) || 120_000,
+            cwd: options.ctx.cwd, signal, waitForClose: true, governedDeadline: permit.binding.budget.mode === "interactive", failureKind: "runtime",
+            captureErrorFirstLine: id !== "claude", discardStderr: id === "claude", proxyUrl: resolved.proxyUrl,
+            timeoutMs: Number(options.timeoutMs) || 120_000,
             maxOutputBytes: 2 * 1024 * 1024, onSpawn: observer.onSpawn,
             onStdout: chunk => { observer.onStdout(chunk); activity(); }, retainStdoutOnFailure: true,
           });
@@ -183,8 +215,10 @@ export function registeredCliDriver(id: "codex" | "claude", installer: Workspace
           // Codex may deliver a terminal error frame with a zero exit. Classify only the error frame,
           // never model prose, and discard all native output on this path.
           let eventFailure: string | undefined;
-          const claude = id === "claude" ? parseClaudeCliOutput(result.stdout, event => policy.observeNativeEvent(event)) : null;
-          if (claude && !claude.ok) eventFailure = claude.error;
+          const claude = id === "claude" ? parseClaudeCliOutput(result.stdout, event => policy.observeNativeEvent(event), {
+            hostLoginUndetected, resetUnitsVerified: resolved.version === "2.1.336",
+          }) : null;
+          const claudeFailure = claude && !claude.ok && (result.code === 0 || result.code === 1) ? claude.failure : undefined;
           observer.finish(result.ok && (claude?.ok ?? true), result.errorCode, Boolean((claude?.text ?? result.stdout).trim()));
           if (id === "codex") for (const line of result.stdout.split(/\r?\n/u)) {
             try {
@@ -196,9 +230,10 @@ export function registeredCliDriver(id: "codex" | "claude", installer: Workspace
               }
             } catch { /* text-mode fixtures and older CLIs remain supported */ }
           }
-          if (!result.ok || eventFailure !== undefined) {
-            if (native.signal.aborted || result.errorCode === "interrupted") return { ...result, ok: false, stdout: "", errorCode: "interrupted" };
-            const kind = classifyRuntimeFailure({ code: eventFailure !== undefined && result.errorCode === "runtime_failed" ? undefined : result.errorCode,
+          if (!result.ok || claude?.ok === false || eventFailure !== undefined) {
+            if (signal.aborted || result.errorCode === "interrupted") return { ...result, ok: false, stdout: "", errorCode: "interrupted" };
+            const kind = claudeFailure ? claudeRuntimeFailureKind(claudeFailure.reason)
+              : classifyRuntimeFailure({ code: eventFailure !== undefined && result.errorCode === "runtime_failed" ? undefined : result.errorCode,
               stderr: eventFailure, timedOut: result.timedOut });
             return { ...result, ok: false, stdout: "", runtimeFailure: tracker.failed(kind, Date.now() - started, result.errorFirstLine) };
           }

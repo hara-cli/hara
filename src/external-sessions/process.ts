@@ -72,6 +72,8 @@ export interface ExternalCommandRunOptions {
   failureKind?: "registered-cli" | "runtime";
   /** Host runtime adapters opt in to the redacted first-line diagnostic. */
   captureErrorFirstLine?: boolean;
+  /** Structured adapters consume stdout only. Even stderr-based classification is disabled. */
+  discardStderr?: boolean;
   /** Explicit Workspace proxy only; enables evidence-based proxy diagnostics without exposing stderr. */
   proxyUrl?: string | null;
 }
@@ -195,7 +197,7 @@ export async function runExternalCommandCapture(
       }
     });
     child.stderr?.on("data", (chunk: Buffer) => {
-      stderr = boundedAppend(stderr, chunk.toString(), 64 * 1024);
+      if (!run.discardStderr && !done) stderr = boundedAppend(stderr, chunk.toString(), 64 * 1024);
     });
     child.once("error", (error: NodeJS.ErrnoException) => {
       finish({

@@ -77,6 +77,8 @@ interface PermitState {
   closing?: Promise<void>;
   started: boolean;
   nativePolicy?: RuntimeExecutionPolicy;
+  claudeAuthProbe?: RuntimeExecutionPolicy;
+  assertClaudeAuthView?(): void;
   nativeEvidence?: NativeWorkspaceEvidence;
   nativeRisks?: RuntimeRiskEvent[];
   onNativeRisks?(risks: readonly RuntimeRiskEvent[]): void;
@@ -175,6 +177,8 @@ export function createWorkspaceRunPermit(input: {
   modelHistory?: { history: NeutralMsg[]; start: number; retain?: (result: ToolResult) => string; usedTokens?: () => number; recentConversation?: boolean };
   observeContext?(value: WorkspaceContextObservation): void;
   onProviderFailure?(modelCall: number, outcome: WorkspaceProviderOutcome): void;
+  /** Host-attested private, manual origin. Other routes do not probe host login. */
+  assertClaudeAuthView?(): void;
   onPausedCloseout?: PermitState["onPausedCloseout"];
   onRateLimit?: PermitState["onRateLimit"];
   /** Host-created diagnostic recorder, never accepted from model/RPC data. */
@@ -367,6 +371,7 @@ export function createWorkspaceRunPermit(input: {
     updateUsage: input.updateUsage, pending: new Set(), lease: input.lease, retired: false, started: false, wakeChars: 0,
     interaction: input.interaction, questionFollowUp: input.questionFollowUp, retryActionKey: input.retryActionKey, onQuestion: input.onQuestion, onInteractionChanged: input.onInteractionChanged, interactionUsage: input.interactionUsage, startedAt: started, toolTail: Promise.resolve(),
     audit: new WorkspaceExecutionAudit(input.storage, binding.runId, binding.agent.agentId), onProviderFailure: input.onProviderFailure, onRateLimit: input.onRateLimit,
+    assertClaudeAuthView: input.assertClaudeAuthView,
     onPausedCloseout: input.onPausedCloseout,
     runtimeStages: input.runtimeStages, chatWork: input.chatWork, messageTiming: input.messageTiming, firstStageToken: false, onRuntimeStageChanged: input.onRuntimeStageChanged,
     ...(input.modelHistory ? { modelHistory: { ...input.modelHistory,
@@ -435,6 +440,24 @@ export function attachWorkspaceRuntimeModel(permit: WorkspaceRunPermit, options:
   state.boundaryExecution?.assertNativeUnavailable();
   state.runtimeModel = execute;
 }
+export function workspaceClaudeAuthViewGuard(permit: WorkspaceRunPermit): (() => void) | undefined {
+  const state = stateOf(permit);
+  if (permit.binding.agent.runtimeId !== "claude" || !state.assertClaudeAuthView) return undefined;
+  return () => { state.assertLive(); state.assertClaudeAuthView!(); };
+}
+
+/** The probe owns a process boundary, without registering a native writer or completion evidence. */
+export async function withWorkspaceClaudeAuthProbe<T>(permit: WorkspaceRunPermit, policy: RuntimeExecutionPolicy, run: () => Promise<T>): Promise<T> {
+  const state = stateOf(permit);
+  if (state.claudeAuthProbe) throw new Error("Claude login query has not drained");
+  state.claudeAuthProbe = policy;
+  try { return await run(); }
+  finally {
+    await policy.close();
+    state.claudeAuthProbe = undefined;
+  }
+}
+
 export function beginWorkspaceGovernedRun(permit: WorkspaceRunPermit, options: RunOpts, runtimeId: string): void {
   assertWorkspaceRunAdmission(permit, options, runtimeId);
   const state = stateOf(permit);
@@ -725,6 +748,12 @@ export async function closeWorkspaceRunPermit(permit: WorkspaceRunPermit): Promi
   state.retired = true;
   state.closing = (async () => {
   while (state.pending.size) await Promise.allSettled([...state.pending]);
+  if (state.claudeAuthProbe) {
+    state.lease.setDraining(true);
+    await state.claudeAuthProbe.close();
+    state.claudeAuthProbe = undefined;
+    state.lease.setDraining(false);
+  }
   if (state.nativePolicy) {
     state.lease.setDraining(true);
     const policy = state.nativePolicy;
