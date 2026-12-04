@@ -23,6 +23,8 @@ async function fakeCli() {
   }
   if (args[0] === "debug") { console.log(JSON.stringify({ models: [{ slug: "fixture-model" }] })); return; }
   if (args[0] !== (runtimeId === "claude" ? "-p" : "exec")) { process.exitCode = 2; return; }
+  const prompt = runtimeId === "claude"
+    ? JSON.parse(await (await import("node:stream/consumers")).text(process.stdin)).message.content : args[1];
   const mode = JSON.parse(fs.readFileSync(command + ".mode.json", "utf8")).mode;
   const raw = args.find(value => value.startsWith("mcp_servers.hara.url="));
   const config = runtimeId === "claude" ? JSON.parse(args[args.indexOf("--mcp-config") + 1]) : null;
@@ -31,7 +33,7 @@ async function fakeCli() {
     throw new Error("fixture expected an environment-only MCP bearer");
   const url = config ? config.mcpServers.hara.url : JSON.parse(raw.slice(raw.indexOf("=") + 1)), token = process.env.HARA_WORKSPACE_MCP_TOKEN;
   const meta = { pid: process.pid, url, mode, runtimeId,
-    freshSystemPrompt: args[1]?.includes("Working directory:") === true,
+    freshSystemPrompt: prompt?.includes("Working directory:") === true,
     home: process.env.HOME, userProfile: process.env.USERPROFILE, privateClaudeConfig: process.env.CLAUDE_CONFIG_DIR ?? null,
     model: runtimeId === "claude" ? args[args.indexOf("--model") + 1] : null,
     effort: runtimeId === "claude" ? args[args.indexOf("--effort") + 1] : null,

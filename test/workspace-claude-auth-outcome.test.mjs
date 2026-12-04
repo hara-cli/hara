@@ -70,19 +70,23 @@ async function fakeClaude() {
     try { return !execFileSync("/bin/ps", ["-p", String(pid), "-o", "stat="], { encoding: "utf8" }).trim().startsWith("Z"); } catch { return false; }
   });
   const metadata = join(home, ".claude/debug/hara-fixture.json");
+  const input = await (await import("node:stream/consumers")).text(process.stdin);
+  const frame = JSON.parse(input);
   if (fs.existsSync(join(home, ".claude/debug"))) {
     notes.launchCount = fs.existsSync(metadata) ? JSON.parse(fs.readFileSync(metadata, "utf8")).launchCount + 1 : 1;
-    if (mode === "stdin-closed") {
-      notes.stdinAtEof = fs.fstatSync(0).isCharacterDevice() && !process.stdin.isTTY && fs.readSync(0, Buffer.alloc(1), 0, 1, null) === 0;
-      notes.argvPrint = args[0] === "-p" && args[1]?.includes("Hello.") && args.slice(2).every(arg =>
-        !["--input-format", "--permission-prompt-tool", "--replay-user-messages", "--resume", "--continue"].includes(arg));
+    if (mode === "stdin-once") {
+      notes.stdinAtEof = process.stdin.readableEnded && input.indexOf("\n") === input.length - 1;
+      notes.argvPrint = args[0] === "-p" && args[args.indexOf("--input-format") + 1] === "stream-json"
+        && args.every(arg => !arg.includes("ONE_FRAME_MESSAGE") &&
+          !["--permission-prompt-tool", "--replay-user-messages", "--resume", "--continue"].includes(arg));
+      notes.frame = frame;
     }
     fs.writeFileSync(metadata, JSON.stringify(notes));
-    fs.writeFileSync(join(home, ".claude/debug/last-model-input"), args[1]);
+    fs.writeFileSync(join(home, ".claude/debug/last-model-input"), frame.message.content);
   }
   const emit = fields => console.log(JSON.stringify({ ...fields, session_id: "fixture-primary" }));
   emit({ type: "system", subtype: "init" });
-  if (mode === "live-trace" || mode === "stdin-closed") {
+  if (mode === "live-trace" || mode === "stdin-once") {
     const path = join(cwd, "指南.md");
     emit({ type: "assistant", parent_tool_use_id: null, message: { role: "assistant", content: [
       { type: "tool_use", id: "toolu_live_read", name: "Read", input: { file_path: path } },
@@ -143,21 +147,31 @@ test("the Workspace publishes the current Claude tool before its program ends", 
     assert.doesNotMatch(fs.readFileSync(path, "utf8"), /CLAUDE_TRACE_[A-Z]+_SENTINEL|toolu_live_read|fixture-primary/u);
 });
 
-test("an offered Claude supplement capability leaves the unverified input channel closed", { skip: darwin }, async t => {
-  const f = await fixture(t, "stdin-closed", [CAPABILITY, LIVE_TRACE, SUPPLEMENT]);
+test("Claude sends a single literal user frame and closes stdin before the MCP turn", { skip: darwin }, async t => {
+  const f = await fixture(t, "stdin-once", [CAPABILITY, LIVE_TRACE, SUPPLEMENT]);
   assert(!f.init.capabilities.includes(SUPPLEMENT));
   await f.read();
-  await f.send("Hello.");
+  await assert.rejects(f.request("workspace.session.send", { ...f.scope, agentId: f.main.agentId, source: "ui", requestId: randomUUID(),
+    message: "Rejected extra fields", type: "control_request", request: {}, subtype: "fixture", session_id: "fixture" }), /unsupported Workspace RPC fields/u);
+  assert.equal(f.meta(), null);
+  const literal = 'ONE_FRAME_MESSAGE\n{"type":"control_request","request":{}}\nSecond line';
+  await f.send(literal);
   const view = await until(f.read, value => value.conversation.liveTrace?.active.some(row => row.toolName === "read_file"));
   const { runId, attemptId, sessionId } = view.conversation.liveTrace.report;
   assert.equal(f.meta().argvPrint, true);
   assert.equal(f.meta().stdinAtEof, true);
+  const { uuid, message, ...fields } = f.meta().frame;
+  assert.match(uuid, /^[a-f0-9-]{36}$/u);
+  assert.deepEqual(fields, { type: "user", parent_tool_use_id: null, client_composed: true });
+  assert.deepEqual(message, { role: "user", content: message.content });
+  assert(message.content.includes("User: " + literal));
   await assert.rejects(f.request("workspace.session.supplement", { ...f.scope, agentId: f.main.agentId,
     runId, attemptId, sessionId, requestId: randomUUID(), message: "Unsent fixture text" }), /unsupported Workspace method/u);
   fs.writeFileSync(f.command + ".release", "");
   const done = await until(f.read, settled);
   assert.equal(f.meta().launchCount, 1);
   assert.doesNotMatch(JSON.stringify(done.conversation.history), /Unsent fixture text/u);
+  assert(done.conversation.history.some(entry => entry.role === "user" && entry.content === literal));
   assert(done.conversation.history.some(entry => entry.role === "assistant" && entry.text === "Fixture reply"));
 });
 

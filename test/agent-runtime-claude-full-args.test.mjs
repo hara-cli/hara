@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { registeredCliArgs } from "../dist/agent-runtime/registered-cli.js";
-import { DEFAULT_TIER, FULL_TIER_SKIP, SEATBELT } from "./helpers/platform-tier.mjs";
 
 const common = { id: "claude", prompt: "probe", cwd: "/fixture", model: "sonnet", effort: "high", skipGitRepoCheck: false,
   mcp: { url: "http://127.0.0.1:1234/mcp", timeoutMs: 120000 } };
@@ -26,8 +25,8 @@ test("legacy arguments without a frozen tier remain plan", () => {
   assert.equal(args[args.indexOf("--permission-mode") + 1], "plan");
   assert(!args.includes("bypassPermissions"));
   for (const name of ["ScheduleWakeup", "CronCreate", "CronList", "CronDelete", "Cron*", "Monitor"]) assert(args.includes(name));
-  const stream = registeredCliArgs({ ...common, claudeStreamJson: true });
-  assert.equal(stream[stream.indexOf("--output-format") + 1], "stream-json"); assert(stream.includes("--verbose"));
+  assert.deepEqual(args.slice(0, 6), ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]);
+  for (const removed of [common.prompt, "--permission-prompt-tool", "--resume", "--continue", "--replay-user-messages"]) assert(!args.includes(removed));
 });
 
 test("custom providers and native host login share a customization boundary without changing Codex", () => {
@@ -40,7 +39,7 @@ test("custom providers and native host login share a customization boundary with
 
 test("the frozen tier takes precedence over a legacy caller permission-mode hint", () => {
   const controlled = registeredCliArgs({ ...common, permissionTier: "controlled", claudePermissionMode: "bypassPermissions" });
-  const full = registeredCliArgs({ ...common, permissionTier: "full-protected", claudePermissionMode: "plan", claudeStreamJson: true });
+  const full = registeredCliArgs({ ...common, permissionTier: "full-protected", claudePermissionMode: "plan" });
   assert.equal(controlled[controlled.indexOf("--permission-mode") + 1], "plan");
   assert.equal(full[full.indexOf("--permission-mode") + 1], "bypassPermissions");
   assert(full.includes("--allow-dangerously-skip-permissions") && full.includes("--dangerously-skip-permissions"));

@@ -1,7 +1,7 @@
 import { WorkspaceContextCompactions, compactionSourceKey, type ContextSummary } from "../workspace/context-compaction.js";
 import { workspaceCompactionSource, workspaceRuntimeStorage, workspaceNativeSessionBoundary } from "../workspace/execution.js";
 import { oneShotCompactionPrompt } from "./context-compaction.js";
-import { claudeRestrictedSettingsArgs, claudeRuntimeEnvironment, parseClaudeCliOutput } from "./claude-cli.js";
+import { claudeFirstMessage, claudeRestrictedSettingsArgs, claudeRuntimeEnvironment, parseClaudeCliOutput } from "./claude-cli.js";
 import { canProbeWorkspaceClaudeAuth, claudeEnvironmentWithoutMcp, probeWorkspaceClaudeAuth } from "./claude-auth.js";
 import { claudeRuntimeFailureKind } from "./claude-outcome.js";
 import { runtimeWriteProtection, workspaceRunPermissionTier } from "./execution-policy.js";
@@ -41,7 +41,7 @@ function claudeEffortArgs(effort: string | null): string[] { return effort ? ["-
  * Only the private per-attempt Hara MCP server is trusted, with canonical governor/Desk approval. */
 export function registeredCliArgs(input: {
   id: "codex" | "claude"; prompt: string; cwd: string; model: string | null; effort: string | null; skipGitRepoCheck: boolean;
-  mcp?: { url: string; timeoutMs: number; serverName?: string }; hostToolOverrides?: string[]; permissionTier?: "full-protected" | "controlled"; claudeStreamJson?: boolean; claudePermissionMode?: "plan" | "bypassPermissions";
+  mcp?: { url: string; timeoutMs: number; serverName?: string }; hostToolOverrides?: string[]; permissionTier?: "full-protected" | "controlled"; claudePermissionMode?: "plan" | "bypassPermissions";
   /** True only when the launch runs inside the macOS Seatbelt boundary. Defaults to the Host platform. */
   osWriteSandbox?: boolean;
 }): string[] {
@@ -68,7 +68,7 @@ export function registeredCliArgs(input: {
     ? ["exec", input.prompt, "--cd", input.cwd, ...(input.skipGitRepoCheck ? ["--skip-git-repo-check"] : []),
       ...(input.model ? ["-m", input.model] : []), ...codexEffortArgs(input.effort), ...codexSandbox,
       ...(bridge ? input.hostToolOverrides ?? [] : []), ...mcp]
-    : ["-p", input.prompt, "--output-format", input.claudeStreamJson ? "stream-json" : "text", ...(input.claudeStreamJson ? ["--verbose"] : []), ...(input.model ? ["--model", input.model] : []),
+    : ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", ...(input.model ? ["--model", input.model] : []),
       ...claudeEffortArgs(input.effort), "--permission-mode", input.permissionTier !== undefined ? input.permissionTier === "full-protected" ? "bypassPermissions" : "plan" : input.claudePermissionMode ?? "plan",
       ...(input.permissionTier === "full-protected" ? ["--allow-dangerously-skip-permissions", "--dangerously-skip-permissions"] : []),
       // No file-based settings: a repository's .claude/settings(.local).json must not inject env (for example a base URL
@@ -186,7 +186,7 @@ export function registeredCliDriver(id: "codex" | "claude", installer: Workspace
         const env: NodeJS.ProcessEnv = { ...baseEnv, ...endpoint.env,
           HARA_SUBPROCESS_ENV_ALLOW: [baseEnv.HARA_SUBPROCESS_ENV_ALLOW, WORKSPACE_MCP_TOKEN_ENV].filter(Boolean).join(",") };
         const serverName = "hara_workspace_" + createHash("sha256").update(permit.binding.sessionId).digest("hex").slice(0, 24);
-        const args = registeredCliArgs({ id, claudeStreamJson: id === "claude", permissionTier: workspaceRunPermissionTier(permit), prompt, cwd: options.ctx.cwd, model, effort,
+        const args = registeredCliArgs({ id, permissionTier: workspaceRunPermissionTier(permit), prompt, cwd: options.ctx.cwd, model, effort,
           skipGitRepoCheck: workspaceRunHasManagedProject(permit) && !existsSync(join(options.ctx.cwd, ".git")),
           hostToolOverrides: id === "codex" && resolved.loginSource === "host" && resolved.env.HOME
             ? codexHostToolOverrides(resolved.env.HOME, resolved.env.CODEX_HOME, options.ctx.cwd, serverName) : [],
@@ -210,9 +210,11 @@ export function registeredCliDriver(id: "codex" | "claude", installer: Workspace
           }
           if (signal.aborted) return { ok: false, stdout: "", code: null, timedOut: false, errorCode: "interrupted" };
           const launch = policy.wrap({ command: resolved.command, env, args });
-          if (id === "claude") launch.env = claudeRuntimeEnvironment(launch.env, policy.tempRoot);
+          const firstMessage = id === "claude" ? claudeFirstMessage(prompt) : undefined;
+          if (firstMessage) launch.env = claudeRuntimeEnvironment(launch.env, policy.tempRoot);
           const result = await runExternalCommandCapture(launch, launch.args, {
             cwd: options.ctx.cwd, signal, waitForClose: true, governedDeadline: permit.binding.budget.mode === "interactive", failureKind: "runtime",
+            stdinOnce: firstMessage?.frame,
             captureErrorFirstLine: id !== "claude", discardStderr: id === "claude", proxyUrl: resolved.proxyUrl,
             timeoutMs: Number(options.timeoutMs) || 120_000,
             maxOutputBytes: 2 * 1024 * 1024, onSpawn: observer.onSpawn,
@@ -222,8 +224,8 @@ export function registeredCliDriver(id: "codex" | "claude", installer: Workspace
           // Codex may deliver a terminal error frame with a zero exit. Classify only the error frame,
           // never model prose, and discard all native output on this path.
           let eventFailure: string | undefined;
-          const claude = id === "claude" ? parseClaudeCliOutput(result.stdout, event => policy.observeNativeEvent(event), {
-            hostLoginUndetected, resetUnitsVerified: resolved.version === "2.1.336",
+          const claude = firstMessage ? parseClaudeCliOutput(result.stdout, event => policy.observeNativeEvent(event), {
+            firstMessageId: firstMessage.id, hostLoginUndetected, resetUnitsVerified: resolved.version === "2.1.336",
           }) : null;
           const claudeFailure = claude && !claude.ok && (result.code === 0 || result.code === 1) ? claude.failure : undefined;
           observer.finish(result.ok && (claude?.ok ?? true), result.errorCode, Boolean((claude?.text ?? result.stdout).trim()));
@@ -247,7 +249,7 @@ export function registeredCliDriver(id: "codex" | "claude", installer: Workspace
             return { ...result, ok: false, stdout: "", runtimeFailure: tracker.failed(kind, Date.now() - started, result.errorFirstLine) };
           }
           tracker.succeeded(); seedSucceeded = true;
-          if (result.ok && !native.signal.aborted && runtimeUseProtocolSucceeded(id, result.stdout)) successfulUse = recordSuccessfulUse;
+          if (result.ok && !native.signal.aborted && (claude?.ok ?? runtimeUseProtocolSucceeded(id, result.stdout))) successfulUse = recordSuccessfulUse;
           return { ...result, stdout: redactToolSubprocessOutput(claude?.text ?? result.stdout, env) };
         } finally { observer.finish(false); delete env[WORKSPACE_MCP_TOKEN_ENV]; await endWorkspaceNativePolicy(permit, policy); await policy.close();
           if (hostSeed && seedRecord) hostSeed.ledger.recordOutcome(seedRecord, seedSucceeded ? "completed" : "failed", { requests: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 }); }

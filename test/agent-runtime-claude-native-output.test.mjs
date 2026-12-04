@@ -55,6 +55,24 @@ const parse = (frames, options) => parseClaudeCliOutput(frames.map(frame).join("
 const windowAt = (resetsAt, extra) => ({ type: "rate_limit_event", session_id: session,
   rate_limit_info: { status: "rejected", rateLimitType: "five_hour", resetsAt, ...extra } });
 
+test("only the same session and first-message completion event may follow a Claude result", () => {
+  const firstMessageId = "c5b8a4c3-e1f5-44cf-a704-63c3b736c149";
+  const completion = { type: "command_lifecycle", state: "completed", session_id: session,
+    command_uuid: firstMessageId, uuid: "2a404df0-39ad-4112-b4d2-aca60ea163c4", written_at: "2026-12-04T06:55:02.123Z" };
+  const final = { ...JSON.parse(result("Final reply")), session_id: session };
+  assert.deepEqual(parse([init, final, completion], { firstMessageId }), { ok: true, text: "Final reply" });
+  assert.equal(parse([init, assistant("authentication_failed", 401), failure(401), completion], { firstMessageId }).failure.reason,
+    "credentials_rejected");
+  assert.equal(parse([init, final, completion]).ok, false);
+  assert.equal(parse([init, { ...final, session_id: undefined }, completion], { firstMessageId }).ok, false);
+  for (const extra of [
+    [completion, completion], [{ ...completion, command_uuid: completion.uuid }], [{ ...completion, state: "started" }],
+    [{ ...completion, session_id: "foreign" }], [{ ...completion, content: "late body" }], [{ ...completion, written_at: "bad time" }],
+    [init], [final], [{ type: "assistant", session_id: session }], [{ type: "control_request", session_id: session }],
+    [completion, { type: "assistant", session_id: session }],
+  ]) assert.deepEqual(parse([init, final, ...extra], { firstMessageId }), { ok: false, text: "" });
+});
+
 test("only a matching top-level terminal failure projects Claude types", () => {
   const cases = [
     ["authentication_failed", 401, "auth", "credentials_rejected"], ["authentication_failed", 403, "auth", "account_action_required"],

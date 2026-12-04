@@ -58,6 +58,8 @@ export interface ExternalCommandRunOptions {
   timeoutMs?: number;
   maxOutputBytes?: number;
   cwd?: string;
+  /** Host-owned input for a single write followed by EOF. Other launches ignore stdin. */
+  stdinOnce?: string;
   /** Abort a long-running provider turn and terminate its complete process group. */
   signal?: AbortSignal;
   /** Diagnostic notification after a successful OS spawn, with no PID authority. */
@@ -111,6 +113,7 @@ export async function runExternalCommandCapture(
   const maxOutputBytes = Math.max(4 * 1024, Math.min(run.maxOutputBytes ?? 4 * 1024 * 1024, 16 * 1024 * 1024));
   const spawnProcess = options.spawnProcess ?? defaultSpawn;
   const processGroup = platform() !== "win32";
+  const stdinOnce = run.stdinOnce;
   const launch = resolveExternalCommandLaunch(options.command, options.env ?? process.env);
   if (!launch) return { ok: false, stdout: "", code: null, timedOut: false, errorCode: "command_not_found" };
   if (run.signal?.aborted) {
@@ -122,7 +125,7 @@ export async function runExternalCommandCapture(
     let child: ChildProcess;
     try {
       child = spawnProcess(launch.command, [...(options.argsPrefix ?? []), ...args], {
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: [stdinOnce === undefined ? "ignore" : "pipe", "pipe", "pipe"],
         env: externalLaunchEnv(options.env ?? process.env, launch.runtimeBin),
         detached: processGroup,
         windowsHide: true,
@@ -141,6 +144,7 @@ export async function runExternalCommandCapture(
     catch { ownershipFailed = true; terminateSubprocessTree(child, { force: true, processGroup }); }
     const physicalClose = new Promise<void>(resolveClose => child.once("close", () => resolveClose()));
     let done = false;
+    let inputFlushed = stdinOnce === undefined;
     let stdout = "";
     let stderr = "";
     let outputBytes = 0;
@@ -174,10 +178,6 @@ export async function runExternalCommandCapture(
       finish({ ok: false, stdout: "", code: null, timedOut: false, errorCode: "runtime_process_ownership_failed" });
     });
     run.signal?.addEventListener("abort", abort, { once: true });
-    if (run.signal?.aborted) {
-      abort();
-      return;
-    }
     child.once("spawn", () => {
       if (!done) { try { run.onSpawn?.(); } catch { /* Diagnostics cannot fail the command. */ } }
     });
@@ -215,6 +215,10 @@ export async function runExternalCommandCapture(
       });
     });
     child.once("close", (code, signal) => {
+      if (code === 0 && !inputFlushed) {
+        finish({ ok: false, stdout: "", code, timedOut: false, errorCode: "stdin_failed" });
+        return;
+      }
       if (!done) captureStdout(stdoutDecoder.end());
       finish({
         ok: code === 0,
@@ -226,6 +230,24 @@ export async function runExternalCommandCapture(
             : (run.failureKind === "registered-cli" ? registeredCliFailureCode(stderr) : undefined) ?? safeExternalErrorCode(stderr) ?? "command_failed") }),
       });
     });
+    if (stdinOnce !== undefined) {
+      const pipe = child.stdin;
+      const inputFailed = (): void => {
+        if (done) return;
+        if (child.exitCode === null && child.signalCode === null) terminateSubprocessTree(child, { force: true, processGroup });
+        finish({ ok: false, stdout: "", code: null, timedOut: false, errorCode: "stdin_failed" });
+      };
+      // Stop/exit can race with end(). Install the listener before the owned launch can write.
+      pipe?.on("error", inputFailed);
+      void ownershipReady.then(() => {
+        if (done) return;
+        if (!pipe?.writable || pipe.destroyed) { inputFailed(); return; }
+        try {
+          pipe.end(stdinOnce, (error?: Error | null) => { if (error) inputFailed(); else inputFlushed = true; });
+        } catch { inputFailed(); }
+      }, () => { /* The ownership failure is handled above. */ });
+    }
+    if (run.signal?.aborted) abort();
   });
 }
 

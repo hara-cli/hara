@@ -1,9 +1,17 @@
+import { randomUUID } from "node:crypto";
 import type { NormalizedNativeRuntimeEvent } from "./execution-policy.js";
-import { plain } from "../workspace/local-state.js";
+import { exact, plain, UUID } from "../workspace/local-state.js";
 import { classifyClaudeProviderFailure, claudeHttpStatus, type ClaudeProviderFailure } from "./claude-outcome.js";
 
 export function claudeRestrictedSettingsArgs(): string[] {
   return ["--setting-sources", "", "--settings", JSON.stringify({ disableAllHooks: true, sandbox: { enabled: false } })];
+}
+
+/** The Host sends one client-composed user frame. The prompt and its history stay literal. */
+export function claudeFirstMessage(prompt: string): { id: string; frame: string } {
+  const id = randomUUID();
+  return { id, frame: JSON.stringify({ type: "user", uuid: id, parent_tool_use_id: null, client_composed: true,
+    message: { role: "user", content: prompt } }) + "\n" };
 }
 
 /** JSON.parse silently takes the last duplicate key. Protocol evidence never uses that ambiguity. */
@@ -46,17 +54,29 @@ type ClaudeOutput = { ok: true; text: string } | { ok: false; text: ""; failure?
 /** Native protocol observations are never proof of writes; Host snapshot verification owns that. */
 export function parseClaudeCliOutput(output: string,
   observe?: (event: NormalizedNativeRuntimeEvent) => void,
-  options: { hostLoginUndetected?: boolean; resetUnitsVerified?: boolean; now?: number } = {}): ClaudeOutput {
+  options: { hostLoginUndetected?: boolean; resetUnitsVerified?: boolean; firstMessageId?: string; now?: number } = {}): ClaudeOutput {
   const failed = (): ClaudeOutput => ({ ok: false, text: "" });
   if (Buffer.byteLength(output) > 2 * 1024 * 1024) return failed();
-  let terminal: Record<string, unknown> | undefined, session: string | undefined, initialized = false, frames = 0;
+  let terminal: Record<string, unknown> | undefined, session: string | undefined, initialized = false, frames = 0, commandCompleted = false;
   let assistantError: unknown, assistantStatus: number | null = null, rateLimit: unknown, conflictingError = false;
   const calls = new Map<string, NormalizedNativeRuntimeEvent>();
   for (const line of output.split(/\r?\n/u)) {
     if (!line.trim()) continue;
-    if (++frames > 4096 || Buffer.byteLength(line) > 1024 * 1024 || terminal) return failed();
+    if (++frames > 4096 || Buffer.byteLength(line) > 1024 * 1024) return failed();
     const frame = parseClaudeObject(line);
     if (!frame || typeof frame.type !== "string") return failed();
+    if (terminal) {
+      // Stream input can emit one content-free completion event after the result. It must name
+      // the Host's sole input and the same root session. Any further turn invalidates the result.
+      if (commandCompleted || !session || terminal.session_id !== session || frame.session_id !== session
+        || !options.firstMessageId || frame.command_uuid !== options.firstMessageId
+        || frame.type !== "command_lifecycle" || frame.state !== "completed"
+        || !exact(frame, ["type", "state", "session_id", "command_uuid", "uuid", "written_at"])
+        || typeof frame.uuid !== "string" || !UUID.test(frame.uuid)
+        || typeof frame.written_at !== "string" || frame.written_at.length > 32 || !Number.isFinite(Date.parse(frame.written_at))) return failed();
+      commandCompleted = true;
+      continue;
+    }
     if (frame.parent_tool_use_id != null || frame.agent_id != null) continue;
     if (frame.type === "system" && frame.subtype === "init") {
       if (initialized) return failed();

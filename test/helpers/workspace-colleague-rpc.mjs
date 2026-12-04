@@ -16,7 +16,17 @@ export async function fixture(t,runtime="pi"){
  const root=fs.realpathSync(fs.mkdtempSync(join(tmpdir(),"hara-colleague-rpc-")));const marker=new LocalWorkspaceHost(root);await marker.close();let runtimeOptions={},command;
  if(runtime==="claude"){
   const account=join(root,"account"),bin=join(account,".claude","projects","fixture-bin");command=join(bin,"claude");fs.mkdirSync(bin,{recursive:true});
-  fs.writeFileSync(command,"#!"+process.execPath+"\nconst fs=require('node:fs'),{randomUUID}=require('node:crypto');if(process.argv[2]==='--version'){console.log('claude 1.2.3');process.exit(0);}fs.appendFileSync(process.argv[1]+'.launches',JSON.stringify({pid:process.pid,cwd:process.cwd(),args:process.argv.slice(2)})+'\\n');console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,result:'Hello from a fresh fixture session',session_id:randomUUID()}));\n",{mode:0o755});
+  fs.writeFileSync(command, `#!${process.execPath}
+const fs = require("node:fs");
+const { randomUUID } = require("node:crypto");
+const { text } = require("node:stream/consumers");
+if (process.argv[2] === "--version") { console.log("claude 1.2.3"); process.exit(0); }
+text(process.stdin).then(input => {
+  const prompt = JSON.parse(input).message.content;
+  fs.appendFileSync(process.argv[1] + ".launches", JSON.stringify({ pid: process.pid, cwd: process.cwd(), args: process.argv.slice(2), prompt }) + "\\n");
+  console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "Hello from a fresh fixture session", session_id: randomUUID() }));
+});
+`, {mode:0o755});
   runtimeOptions={runtimeInstallerOptions:{accountHome:()=>account,discovery:{home:account,path:bin+":/usr/bin:/bin",systemBins:[],run:async(_command,args)=>args[0]==="-lic"?null:"claude 1.2.3"}}};
  }
  const seed=new LocalWorkspaceHost(root,runtimeOptions),workspace=seed.createWorkspace("Folders",seed.list().revision);seed.configureSynthetic(workspace.workspaceId,0);

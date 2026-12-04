@@ -12,5 +12,6 @@ test("Claude RPC reset preserves UI history and subsequent launches use a fresh 
  await f.send("Hello again");view=await f.settle();assert.equal(view.conversation.state,"completed",view.conversation.blockReason);assert.deepEqual(view.conversation.history.slice(0,before.length),before);
  const allLaunches=fs.readFileSync(f.command+".launches","utf8").trim().split("\n").map(row=>JSON.parse(row)),launches=allLaunches.filter(row=>row.args[0]==="-p");assert.equal(launches.length,2,JSON.stringify(allLaunches.map(row=>({pid:row.pid,flags:row.args.filter(arg=>arg.startsWith("-"))}))));assert.notEqual(launches[0].pid,launches[1].pid);
  for(const row of launches){assert.equal(row.cwd,view.colleagueHome.path);assert(row.args.includes("-p"));assert(!row.args.includes("--resume")&&!row.args.includes("--continue")&&!row.args.includes("--session-id"));}
- assert.doesNotMatch(launches[1].args[1],/Hello from a fresh fixture session|hara-context-summary/);
+ assert.match(launches[1].prompt,/User: Hello again/);
+ assert.doesNotMatch(launches[1].prompt,/Hello from a fresh fixture session|hara-context-summary/);
 });
