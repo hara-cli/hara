@@ -1,6 +1,7 @@
 import type { RuntimeStageErrorKind, RuntimeStageRecorder } from "../workspace/runtime-stage-events.js";
 import { RUNTIME_FAILURE_KINDS, runtimeFailureKind } from "./failure-envelope.js";
 import { createNativeToolStages } from "./native-tool-stages.js";
+import { createClaudeLiveTraceObserver, type ClaudeLiveTraceOptions } from "./claude-live-trace.js";
 
 const KINDS: ReadonlySet<string> = new Set(RUNTIME_FAILURE_KINDS);
 export function runtimeStageErrorKind(value: unknown): RuntimeStageErrorKind {
@@ -20,12 +21,15 @@ const observe = <T>(fn: () => T): T | undefined => { try { return fn(); } catch 
 /** Observe only protocol discriminators and content presence in a bounded temporary line
  * buffer. A lifecycle frame is never a token, and content is never retained in the report. */
 export function createRuntimeStageProcessObserver(recorder: RuntimeStageRecorder | undefined,
-  runtime: "codex" | "claude" | "opencode" | "gemini" | "kimi" | "copilot" | "cursor" | "grok", signal: AbortSignal) {
+  runtime: "codex" | "claude" | "opencode" | "gemini" | "kimi" | "copilot" | "cursor" | "grok", signal: AbortSignal,
+  claudeOptions?: ClaudeLiveTraceOptions) {
   let closed = false, spawned = false, ready = false, sawOutput = false, sawToken = false;
   let line = "", dropping = false;
   const tools = createNativeToolStages(recorder, runtime);
   const endSpawn = observe(() => recorder?.beginEvent("spawn"));
   const endCold = runtime === "codex" ? observe(() => recorder?.beginEvent("cold_start", { source: "native_event" })) : undefined;
+  const claude = runtime === "claude" && recorder && claudeOptions
+    ? observe(() => createClaudeLiveTraceObserver(recorder, signal, claudeOptions)) : undefined;
   const mark = (kind: "first_token" | "first_output", source: "host" | "native_event") => {
     if (closed || signal.aborted || (kind === "first_token" ? sawToken : sawOutput)) return;
     if (kind === "first_token") sawToken = true; else sawOutput = true;
@@ -68,7 +72,9 @@ export function createRuntimeStageProcessObserver(recorder: RuntimeStageRecorder
       }
     },
     onStdout(chunk: string) {
-      if (closed || signal.aborted || runtime === "claude" || runtime === "grok" || !recorder) return;
+      if (closed) return;
+      if (runtime === "claude") { claude?.onStdout(chunk); return; }
+      if (signal.aborted || runtime === "grok" || !recorder) return;
       for (const part of chunk.split(/(?<=\n)/u)) {
         const ends = part.endsWith("\n");
         if (!dropping && line.length + part.length <= 65_536) line += part;
@@ -78,6 +84,7 @@ export function createRuntimeStageProcessObserver(recorder: RuntimeStageRecorder
     },
     finish(ok: boolean, errorCode?: string, hasBufferedOutput = false) {
       if (closed) return;
+      claude?.close();
       if (!signal.aborted && !dropping && line) frame(line);
       if (runtime === "claude" && ok && hasBufferedOutput) mark("first_output", "host");
       observe(() => tools?.close());

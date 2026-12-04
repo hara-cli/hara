@@ -13,6 +13,7 @@ import { WorkspaceRuntimeInstaller } from "../dist/workspace/runtime-install.js"
 import { claudeCliMcpFixture, until } from "./helpers/claude-cli-mcp.mjs";
 
 const CAPABILITY = "workspace.runtime.claude-outcome.v1";
+const LIVE_TRACE = "workspace.live-trace.v1";
 const darwin = process.platform === "darwin" ? undefined : "requires macOS Seatbelt";
 const settled = view => ["completed", "blocked", "cancelled"].includes(view.conversation.state);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -75,6 +76,17 @@ async function fakeClaude() {
   }
   const emit = fields => console.log(JSON.stringify({ ...fields, session_id: "fixture-primary" }));
   emit({ type: "system", subtype: "init" });
+  if (mode === "live-trace") {
+    const path = join(cwd, "指南.md");
+    emit({ type: "assistant", parent_tool_use_id: null, message: { role: "assistant", content: [
+      { type: "tool_use", id: "toolu_live_read", name: "Read", input: { file_path: path } },
+      { type: "thinking", thinking: "CLAUDE_TRACE_THINKING_SENTINEL" },
+    ] } });
+    while (!fs.existsSync(command + ".release")) await new Promise(resolve => setTimeout(resolve, 20));
+    emit({ type: "user", parent_tool_use_id: null, message: { role: "user", content: [
+      { type: "tool_result", tool_use_id: "toolu_live_read", content: "CLAUDE_TRACE_RESULT_SENTINEL" },
+    ] } });
+  }
   if (mode === "login" || mode === "quota") {
     const code = mode === "quota" ? 429 : undefined;
     if (mode === "quota") emit({ type: "rate_limit_event", rate_limit_info: {
@@ -90,8 +102,8 @@ async function fakeClaude() {
   emit({ type: "result", subtype: "success", is_error: false, result: "Fixture reply" });
 }
 
-async function fixture(t, mode) {
-  const f = await claudeCliMcpFixture(t, mode, "claude", { script: fakeClaude, version: "2.1.336", capabilities: [CAPABILITY] });
+async function fixture(t, mode, capabilities = [CAPABILITY]) {
+  const f = await claudeCliMcpFixture(t, mode, "claude", { script: fakeClaude, version: "2.1.336", capabilities });
   fs.mkdirSync(join(f.account, "Library/Keychains"), { recursive: true });
   fs.writeFileSync(join(f.account, ".claude/.credentials.json"), "synthetic fixture");
   return f;
@@ -106,6 +118,24 @@ function files(f, prefix) {
   return fs.readdirSync(join(f.root, "workspace"), { recursive: true, withFileTypes: true })
     .filter(entry => entry.isFile() && entry.name.startsWith(prefix)).map(entry => join(entry.parentPath, entry.name));
 }
+
+test("the Workspace publishes the current Claude tool before its program ends", { skip: darwin }, async t => {
+  const f = await fixture(t, "live-trace", [CAPABILITY, LIVE_TRACE]);
+  await f.read();
+  const { runId } = await f.send("Hello.");
+  const live = await until(f.read, value => value.conversation.liveTrace?.active.some(row => row.toolName === "read_file"));
+  assert.equal(live.conversation.liveTrace.report.runId, runId);
+  assert.equal(live.conversation.liveTrace.report.state, "running");
+  assert.equal(live.conversation.liveTrace.steps, 1);
+  assert.equal(live.conversation.liveTrace.active.filter(row => row.toolName === "read_file").length, 1);
+  fs.writeFileSync(f.command + ".release", "");
+  const done = await until(f.read, settled);
+  assert(done.conversation.history.some(entry => entry.role === "assistant" && entry.text === "Fixture reply"));
+  assert.equal(done.conversation.runtimeProviderOutcome, undefined);
+  assert.equal(files(f, "provider-outcome-").length, 0);
+  for (const path of files(f, "").filter(path => /\.(json|jsonl)$/u.test(path)))
+    assert.doesNotMatch(fs.readFileSync(path, "utf8"), /CLAUDE_TRACE_[A-Z]+_SENTINEL|toolu_live_read|fixture-primary/u);
+});
 
 test("Claude login query shares the launch environment, stays read-only, and gates the native error projection", { skip: darwin }, async t => {
   const f = await fixture(t, "login");

@@ -5,6 +5,7 @@ import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import crossSpawn from "cross-spawn";
 import {
   redactToolSubprocessOutput,
@@ -143,6 +144,7 @@ export async function runExternalCommandCapture(
     let stdout = "";
     let stderr = "";
     let outputBytes = 0;
+    const stdoutDecoder = new StringDecoder("utf8");
     const abort = (): void => {
       terminateSubprocessTree(child, { force: true, processGroup });
       finish({ ok: false, stdout: "", code: null, timedOut: false, errorCode: "interrupted" });
@@ -179,6 +181,16 @@ export async function runExternalCommandCapture(
     child.once("spawn", () => {
       if (!done) { try { run.onSpawn?.(); } catch { /* Diagnostics cannot fail the command. */ } }
     });
+    const captureStdout = (text: string) => {
+      if (!text) return;
+      stdout = boundedAppend(stdout, text, maxOutputBytes);
+      try {
+        run.onStdout?.(text);
+      } catch {
+        terminateSubprocessTree(child, { force: true, processGroup });
+        finish({ ok: false, stdout: "", code: null, timedOut: false, errorCode: "output_handler_failed" });
+      }
+    };
     child.stdout?.on("data", (chunk: Buffer) => {
       if (done) return;
       outputBytes += chunk.length;
@@ -187,14 +199,7 @@ export async function runExternalCommandCapture(
         finish({ ok: false, stdout: "", code: null, timedOut: false, errorCode: "output_limit" });
         return;
       }
-      const text = chunk.toString();
-      stdout = boundedAppend(stdout, text, maxOutputBytes);
-      try {
-        run.onStdout?.(text);
-      } catch {
-        terminateSubprocessTree(child, { force: true, processGroup });
-        finish({ ok: false, stdout: "", code: null, timedOut: false, errorCode: "output_handler_failed" });
-      }
+      captureStdout(stdoutDecoder.write(chunk));
     });
     child.stderr?.on("data", (chunk: Buffer) => {
       if (!run.discardStderr && !done) stderr = boundedAppend(stderr, chunk.toString(), 64 * 1024);
@@ -210,6 +215,7 @@ export async function runExternalCommandCapture(
       });
     });
     child.once("close", (code, signal) => {
+      if (!done) captureStdout(stdoutDecoder.end());
       finish({
         ok: code === 0,
         stdout: code === 0 || run.retainStdoutOnFailure === true ? stdout : "",

@@ -180,7 +180,6 @@ export function registeredCliDriver(id: "codex" | "claude", installer: Workspace
             return { ok: false, stdout: "", code: null, timedOut: false, runtimeFailure: tracker.failed("runtime_failed", Date.now() - started) };
           }
         }
-        const observer = createRuntimeStageProcessObserver(stages, id, signal);
         const baseEnv = id === "claude" ? claudeEnvironmentWithoutMcp(resolved.env) : resolved.env;
         const env: NodeJS.ProcessEnv = { ...baseEnv, ...endpoint.env,
           HARA_SUBPROCESS_ENV_ALLOW: [baseEnv.HARA_SUBPROCESS_ENV_ALLOW, WORKSPACE_MCP_TOKEN_ENV].filter(Boolean).join(",") };
@@ -191,6 +190,9 @@ export function registeredCliDriver(id: "codex" | "claude", installer: Workspace
             ? codexHostToolOverrides(resolved.env.HOME, resolved.env.CODEX_HOME, options.ctx.cwd, serverName) : [],
           mcp: { serverName, url: endpoint.url, timeoutMs: Number(options.timeoutMs) || 120_000 } });
         const policy = newWorkspaceNativePolicy(permit, id, resolved, installer);
+        const observer = createRuntimeStageProcessObserver(stages, id, signal,
+          id === "claude" && process.platform === "darwin" && resolved.version === "2.1.336" && assertClaudeView
+            ? { projectRoot: policy.workRoot, env, assertCurrent: assertClaudeView } : undefined);
         let seedRecord: string | undefined, seedSucceeded = false;
         try {
           if (hostSeed) seedRecord = hostSeed.ledger.begin(hostSeed.source, { runtimeId: "claude", method: "host-seed",
