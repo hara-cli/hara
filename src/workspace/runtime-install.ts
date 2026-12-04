@@ -35,7 +35,7 @@ export type RuntimeLoginSource = "host" | "isolated";
 export interface RuntimeLoginBinding { runtimeId: OptionalRuntimeId; source: RuntimeLoginSource; confirmedAt: string }
 interface RuntimeLaunchBinding {
   command: string; env: NodeJS.ProcessEnv; loginSource: RuntimeLoginSource;
-  realPath: string; fingerprint: string; version: string; registrationRevision: number;
+  realPath: string; fingerprint: string; version: string; registrationHash: string;
 }
 const generalAgentAvailable = (runtimeId: OptionalRuntimeId, registered: boolean, loginSource: RuntimeLoginSource): boolean =>
   registered && (runtimeId === "codex" || runtimeId === "claude" || HOST_LOGIN_ONLY_RUNTIMES.includes(runtimeId) && loginSource === "host");
@@ -123,6 +123,18 @@ function parseLoginSources(value: unknown): RuntimeLoginBinding[] {
     seen.add(row.runtimeId);
     return { runtimeId: row.runtimeId, source: row.source, confirmedAt: row.confirmedAt };
   });
+}
+
+/** Advance just this engine's confirmation even when the clock repeats or moves backwards. */
+function confirmRuntimeLogin(sources: readonly RuntimeLoginBinding[], runtimeId: OptionalRuntimeId, source: RuntimeLoginSource): RuntimeLoginBinding[] {
+  const previous = sources.find(row => row.runtimeId === runtimeId);
+  const confirmedAt = new Date(Math.max(Date.now(), previous ? Date.parse(previous.confirmedAt) + 1 : 0)).toISOString();
+  return [...sources.filter(row => row.runtimeId !== runtimeId), { runtimeId, source, confirmedAt }];
+}
+
+function runtimeLoginIdentity(origin: "local" | "installed", entry: DetectedRuntime | Registration, login?: RuntimeLoginBinding) {
+  return { loginSource: login?.source ?? "isolated",
+    registrationHash: createHash("sha256").update(canonical([origin, entry, login ?? null])).digest("hex") };
 }
 
 /** Workspace-bound installation registry, NOT a claim that a general-Agent driver is implemented.
@@ -301,21 +313,26 @@ export class WorkspaceRuntimeInstaller {
     if (loginSource === "isolated" && runtimeId === "codex") this.privateHome(runtimeId);
     const state = this.locals.read();
     this.locals.update(state.revision, value => ({ ...value, entries: [...value.entries.filter(row => row.runtimeId !== runtimeId), found],
-      loginSources: [...value.loginSources.filter(row => row.runtimeId !== runtimeId),
-        { runtimeId, source: loginSource, confirmedAt: new Date().toISOString() }] }));
+      loginSources: confirmRuntimeLogin(value.loginSources, runtimeId, loginSource) }));
   }
   /** Which stored login this binding launches with. Absent means the legacy isolated home. */
   loginSource(runtimeId: OptionalRuntimeId): RuntimeLoginSource {
     if (!optionalRuntimeId(runtimeId)) return "isolated";
-    return this.locals.read().loginSources.find(row => row.runtimeId === runtimeId)?.source
-      ?? this.state.read().loginSources.find(row => row.runtimeId === runtimeId)?.source ?? "isolated";
+    return this.loginConfirmation(runtimeId)?.source ?? "isolated";
   }
-  /** Non-secret metadata for invalidating optional receipts when the login registration changes. */
-  boundLoginRevision(runtimeId: OptionalRuntimeId): { loginSource: RuntimeLoginSource; registrationRevision: number } {
-    const local = this.locals.read(), installed = this.state.read();
-    return { loginSource: local.loginSources.find(row => row.runtimeId === runtimeId)?.source
-      ?? installed.loginSources.find(row => row.runtimeId === runtimeId)?.source ?? "isolated",
-      registrationRevision: local.entries.some(row => row.runtimeId === runtimeId) ? local.revision : installed.revision };
+  private loginConfirmation(runtimeId: OptionalRuntimeId, local = this.locals.read(), installed?: InstallState): RuntimeLoginBinding | undefined {
+    return local.loginSources.find(row => row.runtimeId === runtimeId)
+      ?? (installed ?? this.state.read()).loginSources.find(row => row.runtimeId === runtimeId);
+  }
+  /** The old document revision is kept only to validate receipts already written in that format. */
+  boundLoginIdentity(runtimeId: OptionalRuntimeId) {
+    const local = this.locals.read(), localEntry = local.entries.find(row => row.runtimeId === runtimeId);
+    if (localEntry) return { ...runtimeLoginIdentity("local", localEntry, this.loginConfirmation(runtimeId, local)),
+      legacyRegistrationRevision: local.revision };
+    const installed = this.state.read(), entry = installed.entries.filter(row => row.artifact.runtimeId === runtimeId).at(-1);
+    if (!entry) return fail();
+    return { ...runtimeLoginIdentity("installed", entry, this.loginConfirmation(runtimeId, local, installed)),
+      legacyRegistrationRevision: installed.revision };
   }
   /**
    * Explicit, confirmed switch between the host login and this Workspace's private home.
@@ -328,14 +345,12 @@ export class WorkspaceRuntimeInstaller {
     const local = this.locals.read().entries.some(row => row.runtimeId === runtimeId);
     if (!local && !this.state.read().entries.some(row => row.artifact.runtimeId === runtimeId)) return fail();
     if (source === "isolated" && runtimeId === "codex") this.privateHome(runtimeId);
-    const record = (current: { loginSources: RuntimeLoginBinding[] }) => [...current.loginSources.filter(row => row.runtimeId !== runtimeId),
-      { runtimeId, source, confirmedAt: new Date().toISOString() }];
     if (local) {
       const current = this.locals.read();
-      this.locals.update(current.revision, value => ({ ...value, loginSources: record(value) }));
+      this.locals.update(current.revision, value => ({ ...value, loginSources: confirmRuntimeLogin(value.loginSources, runtimeId, source) }));
     } else {
       const current = this.state.read();
-      this.state.update(current.revision, value => ({ ...value, loginSources: record(value) }));
+      this.state.update(current.revision, value => ({ ...value, loginSources: confirmRuntimeLogin(value.loginSources, runtimeId, source) }));
     }
     return source;
   }
@@ -384,13 +399,14 @@ export class WorkspaceRuntimeInstaller {
     const row = local.entries.find(row => row.runtimeId === runtimeId), checked = row && inspectLocalRuntime(row.path, true);
     if (!row || !checked || checked.realPath !== row.realPath || checked.fingerprint !== row.fingerprint) return fail();
     if (runtimeId === "kimi" && !isKimiCodeExecutable(row.path, row.version)) throw new Error(KIMI_LEGACY_MESSAGE);
-    const verified = { command: row.path, ...checked, version: row.version, registrationRevision: local.revision };
+    const identity = runtimeLoginIdentity("local", row, runtimeId === "agy" ? undefined : this.loginConfirmation(runtimeId, local)),
+      verified = { command: row.path, ...checked, version: row.version, ...identity };
     if (runtimeId === "agy") return { ...verified, env: { HOME: this.options.discovery?.home ?? userInfo().homedir,
       USERPROFILE: this.options.discovery?.home ?? userInfo().homedir, PATH: `${dirname(row.path)}:${this.options.discovery?.path ?? process.env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin"}`,
-      DISABLE_AUTOUPDATER: "1", HARA_UPDATE_CHECK: "0" }, loginSource: "isolated" };
-    const loginSource = this.loginSource(runtimeId);
+      DISABLE_AUTOUPDATER: "1", HARA_UPDATE_CHECK: "0" } };
+    const { loginSource } = identity;
     if (HOST_LOGIN_ONLY_RUNTIMES.includes(runtimeId) && loginSource !== "host") return fail();
-    if (loginSource === "host") return { ...verified, env: this.hostEnv(row.path), loginSource };
+    if (loginSource === "host") return { ...verified, env: this.hostEnv(row.path) };
     const privateHome = this.privateHome(runtimeId);
     return { ...verified, env: { HOME: privateHome, USERPROFILE: privateHome, CODEX_HOME: join(privateHome, ".codex"),
       CLAUDE_CONFIG_DIR: join(privateHome, ".claude"), PATH: `${dirname(row.path)}:${this.options.discovery?.path ?? "/usr/bin:/bin:/usr/sbin:/sbin"}`,
@@ -415,7 +431,7 @@ export class WorkspaceRuntimeInstaller {
     const current = this.resolveBoundUnproxied(runtimeId);
     const env = this.proxy.applyChecked(current.env, { revision: prepared.proxyRevision, proxyUrl: prepared.proxyUrl });
     if (current.command !== prepared.command || current.realPath !== prepared.realPath || current.fingerprint !== prepared.fingerprint
-      || current.loginSource !== prepared.loginSource || current.registrationRevision !== prepared.registrationRevision
+      || current.loginSource !== prepared.loginSource || current.registrationHash !== prepared.registrationHash
       || canonical(env) !== canonical(prepared.env)) throw new Error("Runtime launch binding changed; retry explicitly");
   }
   resolveBound(runtimeId: OptionalRuntimeId) {
@@ -624,8 +640,7 @@ export class WorkspaceRuntimeInstaller {
       this.state.update(current.revision, value => ({ ...value,
         entries: value.entries.some(row => row.artifact.runtimeId === artifact.runtimeId && row.artifact.sha256 === artifact.sha256 && row.artifact.version === artifact.version)
           ? value.entries : [...value.entries, registration],
-        loginSources: [...value.loginSources.filter(row => row.runtimeId !== artifact.runtimeId),
-          { runtimeId: artifact.runtimeId, source: loginSource, confirmedAt: new Date().toISOString() }] }));
+        loginSources: confirmRuntimeLogin(value.loginSources, artifact.runtimeId, loginSource) }));
       operation.state = "registered";
     } catch { operation.state = operation.controller.signal.aborted ? "cancelled" : "failed"; }
   }
@@ -765,11 +780,12 @@ export class WorkspaceRuntimeInstaller {
     const state = this.state.read();
     const row = state.entries.find(row => row.artifact.runtimeId === runtimeId && row.artifact.version === version && row.artifact.sha256 === artifactSha256);
     if (!row) return fail(); const checked = this.inspect(row.artifact, row); if (!checked) return fail();
-    const loginSource = this.loginSource(runtimeId);
+    const identity = runtimeLoginIdentity("installed", row, this.loginConfirmation(runtimeId, this.locals.read(), state));
+    const { loginSource } = identity;
     if (HOST_LOGIN_ONLY_RUNTIMES.includes(runtimeId) && loginSource !== "host") return fail();
     const verified = { command: checked.path, realPath: realpathSync.native(checked.path), fingerprint: row.executableSha256,
-      version, registrationRevision: state.revision };
-    if (loginSource === "host") return { ...verified, env: this.hostEnv(checked.path), loginSource };
+      version, ...identity };
+    if (loginSource === "host") return { ...verified, env: this.hostEnv(checked.path) };
     const privateHome = this.privateHome(runtimeId);
     return { ...verified, env: { HOME: privateHome, USERPROFILE: privateHome, CODEX_HOME: join(privateHome, ".codex"),
       CLAUDE_CONFIG_DIR: join(privateHome, ".claude"), XDG_CONFIG_HOME: join(privateHome, "config"), XDG_DATA_HOME: join(privateHome, "data"),

@@ -239,7 +239,7 @@ export function registeredCliDriver(id: "codex" | "claude", installer: Workspace
               : classifyRuntimeFailure({ code: eventFailure !== undefined && result.errorCode === "runtime_failed" ? undefined : result.errorCode,
               stderr: eventFailure, timedOut: result.timedOut });
             if (claudeFailure) terminalClaudeFailure = { failure: claudeFailure, loginSource: resolved.loginSource,
-              registrationRevision: resolved.registrationRevision };
+              registrationHash: resolved.registrationHash };
             return { ...result, ok: false, stdout: "", runtimeFailure: tracker.failed(kind, Date.now() - started, result.errorFirstLine) };
           }
           tracker.succeeded(); seedSucceeded = true;

@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { join, dirname } from "node:path";
+import { basename, join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
@@ -102,7 +102,7 @@ export async function claudeCliMcpFixture(t, mode = "list", runtimeId = "claude"
   const handle = await startLocalWorkspaceServe({ host: "127.0.0.1", port: 0 }, { root: join(root, "workspace"), mode: "workspace",
     version: "fixture", credentialVault: new MemoryCredentialVault(),
     runtimeInstallerOptions: { accountHome: () => account, discovery: { home: account, path: "/usr/bin:/bin", systemBins: [],
-      run: async (_command, args) => args[0] === "-lic" ? null : runtimeId + " " + (options.version ?? "1.2.3") } } });
+      run: async (executable, args) => args[0] === "-lic" ? null : basename(executable) + " " + (options.version ?? "1.2.3") } } });
   const socket = new WebSocket("ws://127.0.0.1:" + handle.port); await once(socket, "open");
   let serial = 0;
   const request = (method, params = {}) => new Promise((resolve, reject) => {

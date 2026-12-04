@@ -2049,7 +2049,7 @@ export class LocalWorkspaceHost {
       const catalog = this.catalog.read(), current = catalog.workspaces.find(entry => entry.active && entry.scope.workspaceId === row.scope.workspaceId);
       if (!current) return undefined;
       const outcome = new WorkspaceClaudeOutcomeStore(context.storage, agent.agentId).read(binding, attempt.attemptId, {
-        agentEpoch: agent.agentEpoch, configRevision: agent.configRevision, ...context.runtimes.boundLoginRevision("claude"),
+        agentEpoch: agent.agentEpoch, configRevision: agent.configRevision, ...context.runtimes.boundLoginIdentity("claude"),
         host: { hostId: catalog.hostId, hostEpoch: catalog.hostEpoch, actorId: current.actorId, policyRevision: current.policyRevision,
           grantId: current.grantId, grantRevision: current.grantRevision },
       });
