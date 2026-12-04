@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applyTaskCheckpoint, createTaskExecution } from "../dist/session/task.js";
+import { applyTaskCheckpoint, createTaskExecution, finishTaskExecution } from "../dist/session/task.js";
 import { taskLifecycleEvent, TASK_LIFECYCLE_EVENT_VERSION } from "../dist/serve/task-events.js";
+import { runtimeFailureMessage } from "../dist/agent-runtime/failure-diagnostics.js";
 
 function progressFixture(overrides = {}) {
   return {
@@ -149,6 +150,22 @@ test("task lifecycle event projects the same persisted blocker, facts, capabilit
     facts: { assets_verified: 16 },
     capabilities: { upload: { state: "blocked", detail: "waiting for approval" } },
   });
+});
+
+test("task lifecycle events omit negotiated Runtime admission reasons from saved blockers", () => {
+  for (const [runtime, kind, admissionReason] of [
+    ["gemini", "runtime_permission_denied", "prompt_reference_refused"],
+    ["claude", "runtime_failed", "instruction_import_unverified"],
+  ]) {
+    const diagnostic = { runtime, kind, version: null, loginSource: "unknown", homeMatchesAccount: null, elapsedMs: 0 };
+    const blockReason = "[openai error] " + runtimeFailureMessage({ ...diagnostic, admissionReason });
+    const task = finishTaskExecution(createTaskExecution("Inspect the fixture", "turn-runtime-blocked"), {
+      status: "error", error: blockReason,
+    });
+    const event = taskLifecycleEvent("session-runtime-blocked", task, [], { phase: "finished" }, { streamId: "serve-1", sequence: 1 });
+    assert.equal(event.checkpoint.blockReason, "[openai error] " + runtimeFailureMessage(diagnostic));
+    assert.equal(task.checkpoint.blockReason, blockReason);
+  }
 });
 
 test("task lifecycle event exposes an awaiting-user completion receipt without claiming completion", () => {

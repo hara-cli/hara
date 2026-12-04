@@ -1,6 +1,7 @@
 import type { TaskExecution, TaskExecutionStatus } from "../session/task.js";
 import type { Todo } from "../tools/todo.js";
 import type { RunProgressEvent } from "../agent/loop.js";
+import { projectRuntimeFailureMessage } from "../agent-runtime/failure-envelope.js";
 
 export const TASK_LIFECYCLE_EVENT_VERSION = 1;
 
@@ -159,7 +160,7 @@ export function taskLifecycleEvent(
           : {}),
       ...(current?.owner ? { owner: bounded(current.owner, 120) } : {}),
       ...(persisted?.blockedStep ? { blockedStep: bounded(persisted.blockedStep, 300) } : {}),
-      ...(persisted?.blockReason ? { blockReason: bounded(persisted.blockReason, 500) } : {}),
+      ...(persisted?.blockReason ? { blockReason: bounded(projectRuntimeFailureMessage(persisted.blockReason), 500) } : {}),
       ...(persisted?.nextStep ? { nextStep: bounded(persisted.nextStep, 300) } : {}),
       ...(persisted?.artifacts.length ? { artifacts: persisted.artifacts.map((item) => item.slice(0, 1_000)) } : {}),
       ...(persisted && Object.keys(persisted.facts).length
