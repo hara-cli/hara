@@ -109,6 +109,15 @@ rl.on("line", async (line) => {
     return;
   }
 
+  if (msg.method === "session/set_config_option") {
+    if (scenario.rejectModel) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "Invalid model option" } });
+      return;
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [] } });
+    return;
+  }
+
   if (msg.method === "session/prompt") {
     const sid = msg.params.sessionId;
     if (scenario.mode === "normal") {
@@ -431,4 +440,54 @@ test("agy ACP negative security tests: outside root, forbidden tool, controlled 
   assert.match(kept, /"admissionReason":"prompt_reference_refused"/);
   const droppedForOther = projectRuntimeFailureMessage(msg, "codex");
   assert.doesNotMatch(droppedForOther, /prompt_reference_refused/);
+}));
+
+test("runAgyAcpTurn: skips session/set_config_option for default model, applies explicit model, and maps -32602 to invalid_model", withTempWorkspace(async ({ base, projectDir }) => {
+  const allowedFile = join(projectDir, "hello.txt");
+  writeFileSync(allowedFile, "ok", "utf8");
+
+  // 1. Default model ("default") must not send session/set_config_option
+  {
+    const sub = mkdtempSync(join(base, "model-default-"));
+    const { scriptPath, auditFile } = createFakeAgyFixture(sub, { mode: "normal", allowedFile });
+    const res = await runAgyAcpTurn({
+      launch: { command: process.execPath, args: [scriptPath], env: process.env },
+      cwd: projectDir, authorizedRoots: [projectDir], prompt: "Default model", tier: "full-protected",
+      model: "default", firstEventTimeoutMs: 2000, turnTimeoutMs: 5000,
+    });
+    assert.equal(res.ok, true);
+    const methods = JSON.parse(readFileSync(auditFile, "utf8")).requests.map((r) => r.method);
+    assert.deepEqual(methods, ["initialize", "session/new", "session/prompt"]);
+  }
+
+  // 2. Non-default model sends session/set_config_option before session/prompt
+  {
+    const sub = mkdtempSync(join(base, "model-explicit-"));
+    const { scriptPath, auditFile } = createFakeAgyFixture(sub, { mode: "normal", allowedFile });
+    const res = await runAgyAcpTurn({
+      launch: { command: process.execPath, args: [scriptPath], env: process.env },
+      cwd: projectDir, authorizedRoots: [projectDir], prompt: "Explicit model", tier: "full-protected",
+      model: "gemini-3-pro-preview", firstEventTimeoutMs: 2000, turnTimeoutMs: 5000,
+    });
+    assert.equal(res.ok, true);
+    const reqs = JSON.parse(readFileSync(auditFile, "utf8")).requests;
+    assert.deepEqual(reqs.map((r) => r.method), ["initialize", "session/new", "session/set_config_option", "session/prompt"]);
+    assert.deepEqual(reqs[2].params, { sessionId: "sess-agy-1", configId: "model", value: "gemini-3-pro-preview" });
+  }
+
+  // 3. -32602 from session/set_config_option maps to invalid_model without calling session/prompt
+  {
+    const sub = mkdtempSync(join(base, "model-invalid-"));
+    const { scriptPath, auditFile, pidFile } = createFakeAgyFixture(sub, { mode: "normal", allowedFile, rejectModel: true });
+    const res = await runAgyAcpTurn({
+      launch: { command: process.execPath, args: [scriptPath], env: process.env },
+      cwd: projectDir, authorizedRoots: [projectDir], prompt: "Bad model", tier: "full-protected",
+      model: "nonexistent-model", firstEventTimeoutMs: 2000, turnTimeoutMs: 5000,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.errorCode, "invalid_model");
+    const methods = JSON.parse(readFileSync(auditFile, "utf8")).requests.map((r) => r.method);
+    assert.deepEqual(methods, ["initialize", "session/new", "session/set_config_option"]);
+    assert.equal(await waitPidDead(Number(readFileSync(pidFile, "utf8").trim())), true);
+  }
 }));

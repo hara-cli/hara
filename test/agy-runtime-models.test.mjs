@@ -1,0 +1,283 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { WebSocket } from "ws";
+import { LocalWorkspaceCatalog } from "../dist/workspace/local-catalog.js";
+import { WorkspaceResources } from "../dist/workspace/resources.js";
+import { WorkspaceResourceStorage } from "../dist/workspace/resource-context.js";
+import { WorkspaceRuntimeInstaller } from "../dist/workspace/runtime-install.js";
+import { WorkspaceRuntimeModels } from "../dist/workspace/runtime-models.js";
+import { WorkspaceConnectionStoreV2 } from "../dist/workspace/connections.js";
+import { WorkspaceSessionLease } from "../dist/workspace/session-lease.js";
+import { AgentRuntimeRegistry } from "../dist/agent-runtime/registry.js";
+import { createTaskExecution } from "../dist/session/task.js";
+import { captureWorkspaceProjectIdentity, freezeWorkspaceRunBinding, workspaceAgentBindingHash } from "../dist/workspace/run-binding.js";
+import {
+  attachWorkspaceRuntimeModel,
+  bindWorkspaceRunOptions,
+  closeWorkspaceRunPermit,
+  createWorkspaceRunPermit,
+} from "../dist/workspace/execution.js";
+import { startLocalWorkspaceServe } from "../dist/serve/local-workspace.js";
+import { MemoryCredentialVault } from "../dist/workspace/credential-vault.js";
+import { createJsonRpcRequester } from "./helpers/observable-wait.mjs";
+
+function makeFakeAgyBinary(accountHome) {
+  const binPath = join(accountHome, ".local/bin/agy");
+  mkdirSync(dirname(binPath), { recursive: true, mode: 0o700 });
+  writeFileSync(
+    binPath,
+    `#!/bin/sh
+if [ "$1" = "--version" ]; then echo '1.5.24'; exit 0; fi
+exit 1
+`,
+    { mode: 0o700 },
+  );
+  return binPath;
+}
+
+test("WorkspaceRuntimeModels: agy exposes CLI default before/after confirmation, persists default, and rejects unknown models/effort", async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "hara-agy-models-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const accountHome = join(root, "account");
+  const stateHome = join(root, "state");
+  mkdirSync(accountHome, { recursive: true, mode: 0o700 });
+  mkdirSync(stateHome, { recursive: true, mode: 0o700 });
+  const binPath = makeFakeAgyBinary(accountHome);
+
+  const catalog = new LocalWorkspaceCatalog(stateHome);
+  const row = catalog.create("Agy Models", 1);
+  const storage = new WorkspaceResourceStorage(stateHome, row.scope);
+  storage.initialize();
+  const installer = new WorkspaceRuntimeInstaller(storage, {
+    accountHome: () => accountHome,
+    discovery: {
+      home: accountHome,
+      path: `${dirname(binPath)}:/usr/bin:/bin`,
+      systemBins: [],
+      run: async (candidate, args) => (candidate === binPath && args[0] === "--version" ? "1.5.24" : null),
+    },
+  });
+  const models = new WorkspaceRuntimeModels(storage, installer);
+
+  await installer.discover();
+
+  // Before first-use confirmation: formOptions returns CLI default without spawning agy
+  const unconfirmed = await models.formOptions("agy");
+  assert.equal(unconfirmed.runtimeId, "agy");
+  assert.equal(unconfirmed.use, "confirm_first_use");
+  assert.equal(unconfirmed.modelSource, "official");
+  assert.equal(unconfirmed.defaultModelId, "default");
+  assert.equal(unconfirmed.effortSupported, false);
+  assert.equal(unconfirmed.models.length, 1);
+  assert.equal(unconfirmed.models[0].id, "default");
+  assert.equal(unconfirmed.models[0].label, "CLI default");
+  assert.equal(unconfirmed.models[0].recommended, true);
+  assert.equal(unconfirmed.selected, null);
+
+  // Confirm host registration
+  const detected = installer.list().options.find((r) => r.runtimeId === "agy");
+  assert.ok(detected?.fingerprint);
+  installer.registerLocal("agy", detected.fingerprint, "host");
+
+  // Ready formOptions & list
+  const ready = await models.formOptions("agy");
+  assert.equal(ready.use, "ready");
+  assert.equal(ready.modelSource, "official");
+  assert.equal(ready.defaultModelId, "default");
+  assert.equal(ready.effortSupported, false);
+  assert.deepEqual(ready.models.map((m) => m.id), ["default"]);
+
+  const listed = await models.list("agy");
+  assert.equal(listed.runtimeId, "agy");
+  assert.equal(listed.source, "documented");
+  assert.equal(listed.sourceURL, "https://antigravity.google/docs/cli/reference.md");
+  assert.equal(listed.selectedModelId, null);
+  assert.equal(listed.selectedEffort, null);
+  assert.equal(listed.revision, 0);
+  assert.equal(listed.models[0].id, "default");
+  assert.equal(listed.models[0].recommended, true);
+
+  assert.equal(await models.effortLaunchable("agy"), false);
+
+  // Default launchSelection resolves to "default" with no effort
+  const implicitLaunch = await models.launchSelection("agy", "summarize repo");
+  assert.deepEqual(implicitLaunch, { modelId: "default", effort: null, effortSource: "default" });
+
+  // Selecting unknown model or effort is rejected
+  await assert.rejects(() => models.select("agy", "gemini-2.5-pro", 0), /Invalid runtime modelId/);
+  await assert.rejects(() => models.select("agy", "default", 0, "high"), /does not report reasoning effort/);
+
+  // Selecting "default" persists and bumps revision
+  await models.select("agy", "default", 0);
+  const afterSelect = await models.list("agy");
+  assert.equal(afterSelect.selectedModelId, "default");
+  assert.equal(afterSelect.revision, 1);
+  const explicitLaunch = await models.launchSelection("agy", "summarize repo");
+  assert.deepEqual(explicitLaunch, { modelId: "default", effort: null, effortSource: "default" });
+});
+
+test("attachWorkspaceRuntimeModel accepts agy and rejects duplicate attachment",
+  { skip: process.platform !== "darwin" }, async (t) => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "hara-agy-attach-")));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+
+    const accountHome = join(root, "account");
+    const stateHome = join(root, "state");
+    const project = join(root, "project");
+    mkdirSync(accountHome, { recursive: true, mode: 0o700 });
+    mkdirSync(stateHome, { recursive: true, mode: 0o700 });
+    mkdirSync(project, { recursive: true, mode: 0o700 });
+    const binPath = makeFakeAgyBinary(accountHome);
+
+    const catalog = new LocalWorkspaceCatalog(stateHome);
+    const row = catalog.create("Attach Agy", 1);
+    const storage = new WorkspaceResourceStorage(stateHome, row.scope);
+    storage.initialize();
+    const installer = new WorkspaceRuntimeInstaller(storage, {
+      accountHome: () => accountHome,
+      discovery: {
+        home: accountHome,
+        path: `${dirname(binPath)}:/usr/bin:/bin`,
+        systemBins: [],
+        run: async (candidate, args) => (candidate === binPath && args[0] === "--version" ? "1.5.24" : null),
+      },
+    });
+    await installer.discover();
+    const detected = installer.list().options.find((r) => r.runtimeId === "agy");
+    installer.registerLocal("agy", detected.fingerprint, "host");
+    const resources = new WorkspaceResources(stateHome, row.scope, { runtimeInstaller: installer });
+    resources.initialize();
+    const main = resources.agents.initializeMain();
+    const selected = resources.agents.setRuntime(main.agentId, "agy", main.configRevision, main.agentEpoch);
+    const task = resources.agents.bindTask(createTaskExecution("hello", randomUUID()), main.agentId, selected.configRevision, selected.agentEpoch);
+    const connections = new WorkspaceConnectionStoreV2(storage);
+    connections.add({ label: "Fixture", provider: "openai", baseURL: "http://127.0.0.1:1/v1", apiKey: "fixture", defaultModel: "fixture" }, 0);
+    const binding = freezeWorkspaceRunBinding({
+      schemaVersion: 1,
+      scope: row.scope,
+      agent: task.workspaceAgentBinding,
+      agentBindingHash: workspaceAgentBindingHash(task.workspaceAgentBinding),
+      connection: connections.capture(),
+      runtimeContract: "hara-governed-runtime-v1",
+      project: captureWorkspaceProjectIdentity(project),
+      sessionId: randomUUID(),
+      runId: randomUUID(),
+      lineage: { rootRunId: null, parentRunId: null, depth: 0 },
+      createdAt: new Date().toISOString(),
+      host: { hostId: catalog.read().hostId, hostEpoch: 1, grantId: row.grantId, grantRevision: 1, actorId: row.actorId, policyRevision: 1 },
+      budget: { maxRounds: 12, maxToolCalls: 32, maxTokens: 32000, timeoutMs: 60000 },
+    });
+    task.workspaceRunBinding = binding;
+    const lease = WorkspaceSessionLease.acquire(storage, binding.sessionId);
+    const ac = new AbortController();
+    const permit = createWorkspaceRunPermit({
+      binding,
+      catalog,
+      resources,
+      storage,
+      connections,
+      lease,
+      cwd: project,
+      signal: ac.signal,
+      provider: { id: "openai", model: binding.connection.model, async turn() { throw new Error("unused"); } },
+      toolNames: [],
+      usage: { modelCalls: 0, toolCalls: 0, inputTokens: 0, outputTokens: 0 },
+    });
+    const options = bindWorkspaceRunOptions(permit, {
+      ctx: { cwd: project, sessionId: binding.sessionId, sandbox: "off" },
+      signal: ac.signal,
+      approval: "auto-edit",
+      approvalChannel: true,
+      confirm: async () => false,
+      hooks: false,
+      systemOverride: "Reply concisely",
+      taskIntake: { task, current: () => task },
+    });
+    try {
+      const execute = async () => ({ text: "ok", toolUses: [], stopReason: "end_turn" });
+      attachWorkspaceRuntimeModel(permit, options, "agy", execute);
+      assert.throws(
+        () => attachWorkspaceRuntimeModel(permit, options, "agy", execute),
+        /unavailable or already attached/,
+      );
+    } finally {
+      closeWorkspaceRunPermit(permit);
+      lease.release();
+    }
+  });
+
+test("Workspace RPC exposes agy formOptions, listModels, and selectModel for colleague settings",
+  { skip: process.platform !== "darwin", timeout: 30_000 }, async (t) => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "hara-agy-models-rpc-")));
+    let handle, socket;
+    t.after(async () => {
+      socket?.terminate();
+      try { await handle?.close(); }
+      finally { rmSync(root, { recursive: true, force: true }); }
+    });
+
+    const account = join(root, "account");
+    const workspaceRoot = join(root, "workspace");
+    mkdirSync(account, { recursive: true, mode: 0o700 });
+    mkdirSync(workspaceRoot, { recursive: true, mode: 0o700 });
+    const command = makeFakeAgyBinary(account);
+
+    handle = await startLocalWorkspaceServe({ host: "127.0.0.1", port: 0 }, {
+      root: workspaceRoot,
+      mode: "workspace",
+      version: "fixture",
+      hostHome: account,
+      discoveryHome: account,
+      legacySourceHome: account,
+      credentialVault: new MemoryCredentialVault(),
+      runtimeInstallerOptions: {
+        accountHome: () => account,
+        discovery: {
+          home: account,
+          path: `${dirname(command)}:/usr/bin:/bin`,
+          systemBins: [],
+          run: async (candidate, args) => (candidate === command && args[0] === "--version" ? "1.5.24" : null),
+        },
+      },
+    });
+    socket = new WebSocket(`ws://127.0.0.1:${handle.port}`);
+    await once(socket, "open", { signal: AbortSignal.timeout(5000) });
+    const rpc = createJsonRpcRequester(socket, { idleMs: 10_000, maxMs: 20_000 });
+
+    const init = await rpc("initialize", { token: handle.token });
+    const workspace = await rpc("workspace.create", { label: "Agy Models RPC", expectedRevision: init.workspace.revision });
+    const scope = { workspaceId: workspace.workspaceId, expectedGeneration: workspace.resourceGeneration };
+    const detected = await rpc("workspace.runtime.detect", scope);
+    const agy = detected.options.find((r) => r.runtimeId === "agy");
+    assert.ok(agy?.fingerprint);
+
+    const beforeConfirm = await rpc("workspace.runtime.formOptions", { ...scope, runtimeId: "agy" });
+    assert.equal(beforeConfirm.defaultModelId, "default");
+    assert.equal(beforeConfirm.modelSource, "official");
+    assert.equal(beforeConfirm.effortSupported, false);
+    assert.deepEqual(beforeConfirm.models.map((m) => m.id), ["default"]);
+
+    await rpc("workspace.runtime.registerLocal", {
+      ...scope, runtimeId: "agy", fingerprint: agy.fingerprint, approved: true, loginSource: "host",
+    });
+
+    const listed = await rpc("workspace.runtime.listModels", { ...scope, runtimeId: "agy" });
+    assert.equal(listed.runtimeId, "agy");
+    assert.equal(listed.source, "documented");
+    assert.deepEqual(listed.models.map((m) => m.id), ["default"]);
+
+    const selected = await rpc("workspace.runtime.selectModel", {
+      ...scope, runtimeId: "agy", modelId: "default", expectedRevision: 0,
+    });
+    assert.deepEqual(selected, { selected: true });
+
+    const afterConfirm = await rpc("workspace.runtime.formOptions", { ...scope, runtimeId: "agy" });
+    assert.deepEqual(afterConfirm.selected, { modelId: "default", effort: null });
+    assert.equal(afterConfirm.revision, 1);
+  });

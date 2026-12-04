@@ -49,7 +49,7 @@ export class AgentRuntimeRegistry {
   constructor(drivers?: readonly GovernedAgentRuntimeDriver[], private readonly installer?: WorkspaceRuntimeInstaller,
     models?: WorkspaceRuntimeModels, jsonCliPolicyFactory?: JsonCliPolicyFactory, expandedProtection: ExpandedRuntimeProtection = sharedExpandedRuntimeProtection) {
     const selected = drivers ?? [{ id: "hara", run: runAgent }, { id: "pi", run: (history: NeutralMsg[], options: RunOpts) => runPiAgent(history, options, installer) }];
-    for (const driver of [...selected, ...(installer ? [registeredCliDriver("codex", installer, models), registeredCliDriver("claude", installer, models), openCodeCliDriver(installer, models), ...(process.platform === "darwin" ? [agyCliDriver(installer)] : []), jsonCliDriver("gemini", installer, models, jsonCliPolicyFactory), jsonCliDriver("kimi", installer, models, jsonCliPolicyFactory), ...(["copilot", "cursor", "grok"] as const).map(id => expandedCliDriver(id, installer, models, expandedProtection))] : [])]) {
+    for (const driver of [...selected, ...(installer ? [registeredCliDriver("codex", installer, models), registeredCliDriver("claude", installer, models), openCodeCliDriver(installer, models), ...(process.platform === "darwin" ? [agyCliDriver(installer, models)] : []), jsonCliDriver("gemini", installer, models, jsonCliPolicyFactory), jsonCliDriver("kimi", installer, models, jsonCliPolicyFactory), ...(["copilot", "cursor", "grok"] as const).map(id => expandedCliDriver(id, installer, models, expandedProtection))] : [])]) {
       if (!AGENT_RUNTIME_IDS.includes(driver.id) || this.drivers.has(driver.id) || typeof driver.run !== "function") {
         throw new Error("invalid or duplicate governed Agent Runtime driver");
       }

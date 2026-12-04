@@ -4,6 +4,7 @@ import type { TaskRuntimeBinding } from "./bindings.js";
 import type { GovernedAgentRuntimeDriver } from "./registry.js";
 import { assertWorkspaceRunAdmission, workspaceRunRuntimeStages } from "../workspace/execution.js";
 import type { WorkspaceRuntimeInstaller } from "../workspace/runtime-install.js";
+import type { WorkspaceRuntimeModels } from "../workspace/runtime-models.js";
 import { classifyRuntimeFailure, runtimeFailureMessage } from "./failure-diagnostics.js";
 import { runtimeFailureTracker } from "./failure-tracker.js";
 import { createRuntimeStageProcessObserver } from "./stage-observer.js";
@@ -37,7 +38,7 @@ function latestUserPrompt(history: NeutralMsg[], options: RunOpts): string {
  * over ACP, routes native permission requests through Hara observation/policy, and drains the
  * full subprocess tree on completion, cancellation, or timeout.
  */
-export function agyCliDriver(installer: WorkspaceRuntimeInstaller): GovernedAgentRuntimeDriver {
+export function agyCliDriver(installer: WorkspaceRuntimeInstaller, models?: WorkspaceRuntimeModels): GovernedAgentRuntimeDriver {
   return {
     id: "agy",
     async run(history: NeutralMsg[], options: RunOpts, binding: Readonly<TaskRuntimeBinding>): Promise<RunOutcome> {
@@ -66,11 +67,16 @@ export function agyCliDriver(installer: WorkspaceRuntimeInstaller): GovernedAgen
       if (!prompt) return { status: "error", error: "Antigravity Runtime requires a non-empty user prompt" };
       if (hasAgyAtReference(prompt)) return diagnostic("runtime_permission_denied", "prompt_reference_refused");
 
+      const chosen = models ? await models.launchSelection("agy", prompt) : null;
+      assertCurrent();
+      const selectedModel = chosen?.modelId && chosen.modelId !== "default" ? chosen.modelId : null;
+      const reportedModel = chosen?.modelId ?? null;
+
       const tracker = runtimeFailureTracker(
         installer,
         "agy",
         permit.binding.agent.agentId,
-        JSON.stringify([resolved.command, resolved.env.HOME, installer.proxy.read().revision, permit.binding.agent.configRevision]),
+        JSON.stringify([resolved.command, resolved.env.HOME, installer.proxy.read().revision, permit.binding.agent.configRevision, reportedModel]),
         resolved,
         permit.binding.sessionId,
       );
@@ -83,7 +89,7 @@ export function agyCliDriver(installer: WorkspaceRuntimeInstaller): GovernedAgen
           id: "agy",
           version,
           loginSource: "host",
-          model: null,
+          model: reportedModel,
           effort: null,
         });
       } catch {
@@ -122,6 +128,7 @@ export function agyCliDriver(installer: WorkspaceRuntimeInstaller): GovernedAgen
           authorizedRoots: [policy.workRoot],
           prompt,
           tier: policy.tier,
+          model: selectedModel,
           mcpServers: [],
           signal,
           firstEventTimeoutMs,

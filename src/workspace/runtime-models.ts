@@ -54,7 +54,10 @@ const CATALOG: Partial<Record<OptionalRuntimeId, readonly RuntimeModel[]>> = {
   ],
   gemini: [{ id: "default", label: "CLI default", recommended: true }, { id: "gemini-3-pro-preview", label: "Gemini 3 Pro Preview" }, { id: "gemini-3-flash-preview", label: "Gemini 3 Flash Preview" }, { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro" }, { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash" }],
   kimi: [{ id: "default", label: "CLI default", recommended: true }, { id: "kimi-code/kimi-for-coding", label: "Kimi for Coding" }],
-  agy: [{ id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", recommended: true }],
+  // Antigravity models are account/gateway-dependent (`agy models` requires login; `agy acp`
+  // `initialize` does not publish a model list). Default to the CLI's configured model instead
+  // of pinning a stale model ID that the account may not offer.
+  agy: [{ id: "default", label: "CLI default", description: "Follows the current default model configured in the installed Antigravity CLI/account.", recommended: true }],
 };
 function codexModels(parsed: unknown, field: "models" | "data"): RuntimeModel[] {
   if (!plain(parsed) || !Array.isArray(parsed[field])) throw new Error("codex model inventory is invalid");
@@ -384,8 +387,8 @@ export class WorkspaceRuntimeModels {
     const models = runtimeId === "codex" || runtimeId === "opencode" || runtimeId === "cursor" ? await this.live(runtimeId) : await this.catalogModels(runtimeId);
     this.bound(runtimeId);
     const selected = models.find(value => value.id === row?.selectedModelId);
-    return { runtimeId, ...(runtimeId === "gemini" || runtimeId === "kimi" ? { source: "documented" as const, sourceURL: runtimeId === "gemini"
-      ? "https://geminicli.com/docs/cli/model/" : "https://moonshotai.github.io/kimi-code/en/configuration/providers.html" } : {}), ...(["copilot", "cursor", "grok"].includes(runtimeId) ? { source: runtimeId === "cursor" ? "live" as const : "documented" as const, sourceUrl: EXPANDED_MODEL_SOURCES[runtimeId as keyof typeof EXPANDED_MODEL_SOURCES] } : {}), revision: row?.revision ?? 0, selectedModelId: row?.selectedModelId ?? null,
+    return { runtimeId, ...(runtimeId === "gemini" || runtimeId === "kimi" || runtimeId === "agy" ? { source: "documented" as const, sourceURL: runtimeId === "gemini"
+      ? "https://geminicli.com/docs/cli/model/" : runtimeId === "kimi" ? "https://moonshotai.github.io/kimi-code/en/configuration/providers.html" : "https://antigravity.google/docs/cli/reference.md" } : {}), ...(["copilot", "cursor", "grok"].includes(runtimeId) ? { source: runtimeId === "cursor" ? "live" as const : "documented" as const, sourceUrl: EXPANDED_MODEL_SOURCES[runtimeId as keyof typeof EXPANDED_MODEL_SOURCES] } : {}), revision: row?.revision ?? 0, selectedModelId: row?.selectedModelId ?? null,
       selectedEffort: row && Object.hasOwn(row, "selectedEffort") ? row.selectedEffort ?? null
         : runtimeId === "opencode" ? null : defaultEffortForLevels(selected?.supportedReasoningEfforts), models };
   }

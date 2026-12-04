@@ -57,6 +57,8 @@ export interface AgyAcpTurnOptions {
   authorizedRoots: readonly string[];
   prompt: string;
   tier: RuntimePermissionTier;
+  /** Optional model ID applied via ACP session/set_config_option; omitted or "default" keeps CLI default. */
+  model?: string | null;
   /** Must not carry headers/env/URL credentials because agy stores session metadata in local DB. */
   mcpServers?: readonly AgyMcpServerSpec[];
   signal?: AbortSignal;
@@ -415,8 +417,25 @@ export async function runAgyAcpTurn(options: AgyAcpTurnOptions): Promise<AgyAcpT
     );
     if (!identifier(session?.sessionId)) throw new Error("version_incompatible");
     sessionId = session.sessionId;
-    active = true;
     assertCurrent();
+
+    const selectedModel = typeof options.model === "string" ? options.model.trim() : "";
+    if (selectedModel && selectedModel !== "default") {
+      try {
+        await client.call("session/set_config_option", {
+          sessionId,
+          configId: "model",
+          value: selectedModel,
+        });
+      } catch (error) {
+        if (error instanceof ExternalJsonlRpcRequestError && error.code === -32602) {
+          throw new Error("invalid_model");
+        }
+        throw error;
+      }
+      assertCurrent();
+    }
+    active = true;
 
     firstEventTimer = setTimeout(() => {
       if (!sawFirstEvent) {
