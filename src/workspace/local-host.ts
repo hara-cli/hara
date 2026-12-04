@@ -33,7 +33,7 @@ import { WorkspaceMcpManager, type WorkspaceMcpAttempt } from "./extension-manag
 import type { ReviewedMcpSource } from "./extension-review.js";
 import { approveWorkspaceExtension } from "./extension-binding.js";
 import { WorkspaceNativeRiskStore } from "./runtime-native-risks.js";
-import { workspaceRunNativeEvidence } from "./execution.js";
+import { workspaceClaudeFailure, workspaceRunNativeEvidence } from "./execution.js";
 import { defaultRuntimePermissionTier, isRuntimePermissionTier, NativeEngineUnsupportedError, RuntimeTierUnavailableError, type RuntimePermissionTier } from "../agent-runtime/execution-policy.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
@@ -46,7 +46,7 @@ import type { Provider } from "../providers/types.js";
 import type { Tool } from "../tools/registry.js";
 import { redactSensitiveText } from "../security/secrets.js";
 import { ensurePrivateStateSubdirectory } from "../security/private-state.js";
-import { LocalWorkspaceCatalog } from "./local-catalog.js";
+import { LocalWorkspaceCatalog, type LocalWorkspaceRecord } from "./local-catalog.js";
 import { AgentBoundaryContractError } from "./agent-boundaries-contract.js";
 import { WorkspaceAgentBoundaryAuthority, type AgentBoundaryResource } from "./agent-boundary-authority.js";
 import { AgentBoundaryTransports, type AgentBoundaryTransport } from "./agent-boundary-transport.js";
@@ -92,6 +92,7 @@ import { probeWorkspaceConnection, WORKSPACE_CONNECTION_PROBE_TIMEOUT_MS, worksp
 import { legacyWorkspaceProviderFailure, workspaceProviderBlockReason, workspaceProviderLegacyHttpError, workspaceProviderSubscriptionOrBillingRejection,
   WorkspaceProviderAdmissionError, WorkspaceProviderRecovery } from "./provider-recovery.js";
 import { WorkspaceProviderOutcomeStore, type WorkspaceProviderOutcome } from "./provider-outcome.js";
+import { WorkspaceClaudeOutcomeStore } from "./claude-outcome-store.js";
 import { WorkspaceRuntimeInstaller, optionalRuntimeId, type OptionalRuntimeId, type RuntimeLoginSource } from "./runtime-install.js";
 import { WorkspaceRuntimeModels } from "./runtime-models.js";
 import { WorkspaceSecureConnections } from "./secure-connections.js";
@@ -1815,6 +1816,9 @@ export class LocalWorkspaceHost {
       if (this.closing || this.updateLease || this.context(workspaceId) !== context) throw new Error("Workspace view changed during colleague cleanup");
       this.assertGeneration(workspaceId, generation);
       const agent = context.resources.agents.setArchived(agentId, archived, configRevision, agentEpoch, pausedBefore.length);
+      if (archived) {
+        try { new WorkspaceClaudeOutcomeStore(context.storage, agentId).clear(); } catch { /* The changed epoch already denies older evidence. */ }
+      }
       // Agent lifecycle already committed. If receipt cleanup fails, keep its durable recovery record;
       // never turn a successful deletion into an attempted schedule re-enable.
       let archiveRecoveryPending = false;
@@ -1848,7 +1852,7 @@ export class LocalWorkspaceHost {
     this.changed(workspaceId, agentId);
     return agent;
   }
-  snapshot(workspaceId: string, agentId?: string, clientId?: string, includeFileLinkSources = false) {
+  snapshot(workspaceId: string, agentId?: string, clientId?: string, includeFileLinkSources = false, includeClaudeOutcome = false) {
     const row = this.catalog.resolve(workspaceId), context = this.context(workspaceId), catalog = context.resources.agents.list();
     const selected = agentId ?? catalog.mainAgentId;
     if (!selected || !catalog.agents.some(agent => agent.agentId === selected)) throw new Error("Workspace Agent unavailable; no legacy roster was selected");
@@ -1868,6 +1872,8 @@ export class LocalWorkspaceHost {
     const runtimeStages = this.runtimeStageReports(context, selected, value.sessionId);
     const nativeSessionFailure = !live && selectedNative?.threadId ? this.nativeSessionFailure(value, runtimeStages) : undefined;
     const providerFailure = live ? {} : this.providerFailureSnapshot(context, value, runtimeStages);
+    const runtimeProviderOutcome = !live && includeClaudeOutcome && clientId
+      ? this.claudeOutcomeSnapshot(clientId, row, context, selectedAgent, value) : undefined;
     const rateLimit = this.rateLimitProjection(context, value, Boolean(live?.rateLimitWait));
     const pausedCloseout = !live && !pendingQuestion && !rateLimit ? this.pausedCloseout(context, value, resumeAdmission.allowed) : undefined;
     const connectionRecovery = !live && this.options.mode === "workspace" && !this.agentCommandProtectionActive(workspaceId)
@@ -1896,6 +1902,7 @@ export class LocalWorkspaceHost {
           : workspaceProviderBlockReason(value.task?.checkpoint?.blockReason, resumeAdmission.reason, Boolean(providerFailure.providerRequestRejection)),
         ...(nativeSessionFailure ? { nativeSessionFailure } : {}),
         ...providerFailure,
+        ...(runtimeProviderOutcome ? { runtimeProviderOutcome } : {}),
         ...(connectionRecovery ? { connectionRecovery } : {}),
         pendingQuestion, recoveryQuestion: this.recoveryQuestion(context, value),
         ...(clientId && this.folderAccessClients.has(clientId) && live?.clientId === clientId
@@ -2030,6 +2037,28 @@ export class LocalWorkspaceHost {
       || report.events.some(event => event.kind !== "queued" && event.kind !== "complete")) return;
     return { kind: "runtime_session_origin_mismatch" as const, runId: attempt.runId, attemptId: attempt.attemptId,
       action: "new_native_session" as const };
+  }
+  private claudeOutcomeSnapshot(clientId: string, row: LocalWorkspaceRecord, context: WorkspaceHostContext,
+    agent: WorkspaceAgentView, value: WorkspaceConversation) {
+    const attempt = value.attempt, binding = value.task?.workspaceRunBinding, view = this.clients.get(clientId);
+    if (this.closing || this.updateLease || view?.workspaceId !== row.scope.workspaceId || view.agentId !== value.agentId || view.channelId
+      || agent.runtime.id !== "claude" || agent.state !== "active" || binding?.agent.runtimeId !== "claude" || attempt?.state !== "blocked"
+      || !attempt.endedAt || attempt.runId !== binding.runId || value.task?.lastOutcome !== "error" || !runtimeFailureKind(value.task.checkpoint?.blockReason))
+      return undefined;
+    try {
+      const catalog = this.catalog.read(), current = catalog.workspaces.find(entry => entry.active && entry.scope.workspaceId === row.scope.workspaceId);
+      if (!current) return undefined;
+      const outcome = new WorkspaceClaudeOutcomeStore(context.storage, agent.agentId).read(binding, attempt.attemptId, {
+        agentEpoch: agent.agentEpoch, configRevision: agent.configRevision, ...context.runtimes.boundLoginRevision("claude"),
+        host: { hostId: catalog.hostId, hostEpoch: catalog.hostEpoch, actorId: current.actorId, policyRevision: current.policyRevision,
+          grantId: current.grantId, grantRevision: current.grantRevision },
+      });
+      if (!outcome || this.clients.get(clientId) !== view) return undefined;
+      const latestAgent = context.resources.agents.get(agent.agentId);
+      const latestConversation = new WorkspaceConversationStore(context.storage, agent.agentId).read();
+      return latestAgent?.agentEpoch === agent.agentEpoch && latestAgent.configRevision === agent.configRevision
+        && latestConversation.revision === value.revision ? outcome : undefined;
+    } catch { return undefined; }
   }
   private providerFailureSnapshot(context: WorkspaceHostContext, value: WorkspaceConversation, reports: RuntimeStageReport[]): {
     providerOutcome?: WorkspaceProviderOutcome; providerRequestRejection?: { kind: "subscription_or_billing"; httpStatus: 400 };
@@ -3585,6 +3614,11 @@ export class LocalWorkspaceHost {
       job.value.task = finishTaskExecution(job.value.task!, job.outcome, [], cancelled)!;
       job.value.attempt = { ...job.value.attempt!, state: cancelled ? "cancelled" : job.outcome.status === "completed" ? "completed" : "blocked", endedAt: new Date().toISOString() };
       this.commit(job);
+      const claudeFailure = workspaceClaudeFailure(job.permit!);
+      if (claudeFailure && job.outcome.status === "error" && this.privateChatAttached(job)) {
+        try { job.lease.assertCurrent(); job.store.retainClaudeOutcome(job.binding, job.lease.attemptId, claudeFailure); }
+        catch { /* The optional outcome cannot change the committed task. */ }
+      }
     } catch (error) {
       try { this.closeRunInteractions(job); } catch { /* retained state is validated again on the next read */ }
       this.noteCredentialFailure(job, error);
@@ -3692,6 +3726,9 @@ export class LocalWorkspaceHost {
           || this.pendingInteractions(context, conversation, []).length) throw new Error("Recover or stop the pending task before resetting its native session");
         assertCurrent(); lease.assertCurrent();
         const result = sessions.reset(expectedNativeRevision, requestId, runtimeId, conversation.history.length, this.catalog.resolve(workspaceId).actorId);
+        if (runtimeId === "claude") {
+          try { new WorkspaceClaudeOutcomeStore(context.storage, agentId).clear(); } catch { /* Optional native failure evidence. */ }
+        }
         this.changed(workspaceId, agentId); return result;
       }
       const native = codexThreadState(context.storage, agentId, store.sessionId), previous = native.read();

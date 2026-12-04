@@ -40,6 +40,7 @@ import { describeWorkspaceToolFailure, WorkspaceExecutionAudit, type WorkspaceEx
 import type { RuntimeStageRecorder } from "./runtime-stage-events.js";
 import type { WorkspaceChatWorkCollector } from "./chat-work.js";
 import type { WorkspaceUserInteraction, WorkspaceUserQuestion } from "./user-interaction.js";
+import type { WorkspaceClaudeFailure } from "./claude-outcome-store.js";
 
 export interface WorkspaceRunPermit { readonly binding: Readonly<WorkspaceRunBinding> }
 declare const drainBrand: unique symbol;
@@ -79,6 +80,7 @@ interface PermitState {
   nativePolicy?: RuntimeExecutionPolicy;
   claudeAuthProbe?: RuntimeExecutionPolicy;
   assertClaudeAuthView?(): void;
+  claudeFailure?: WorkspaceClaudeFailure;
   nativeEvidence?: NativeWorkspaceEvidence;
   nativeRisks?: RuntimeRiskEvent[];
   onNativeRisks?(risks: readonly RuntimeRiskEvent[]): void;
@@ -444,6 +446,17 @@ export function workspaceClaudeAuthViewGuard(permit: WorkspaceRunPermit): (() =>
   const state = stateOf(permit);
   if (permit.binding.agent.runtimeId !== "claude" || !state.assertClaudeAuthView) return undefined;
   return () => { state.assertLive(); state.assertClaudeAuthView!(); };
+}
+
+export function recordWorkspaceClaudeFailure(permit: WorkspaceRunPermit, failure: WorkspaceClaudeFailure): void {
+  const state = stateOf(permit);
+  if (permit.binding.agent.runtimeId === "claude" && state.assertClaudeAuthView && !state.signal.aborted) state.claudeFailure = failure;
+}
+export function workspaceClaudeFailure(permit: WorkspaceRunPermit): WorkspaceClaudeFailure | undefined {
+  const state = stateOf(permit);
+  if (!state.claudeFailure) return undefined;
+  try { state.assertClaudeAuthView?.(); return state.claudeFailure; }
+  catch { return undefined; }
 }
 
 /** The probe owns a process boundary, without registering a native writer or completion evidence. */

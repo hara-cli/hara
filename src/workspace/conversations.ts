@@ -3,12 +3,13 @@ import type { NeutralMsg } from "../providers/types.js";
 import { isTaskExecution, type TaskExecution } from "../session/task.js";
 import { redactSensitiveValue } from "../security/secrets.js";
 import { isWorkspaceAgentId } from "./agent-binding.js";
-import { workspaceRunMatchesTask } from "./run-binding.js";
+import { workspaceRunMatchesTask, type WorkspaceRunBinding } from "./run-binding.js";
 import { sameWorkspaceResourceBinding, type WorkspaceResourceBinding, type WorkspaceResourceStorage } from "./resource-context.js";
 import { canonical, exact, plain, positive, UUID, WorkspaceJsonState } from "./local-state.js";
 import { channelSessionId } from "./channel-session.js";
 import { WorkspaceChatWorkStore, type SavedConversationWork } from "./chat-work-store.js";
 import { workspaceFileLinkMessageRef } from "./file-link-source.js";
+import { WorkspaceClaudeOutcomeStore, type WorkspaceClaudeFailure } from "./claude-outcome-store.js";
 
 export type WorkspaceAttemptState = "running" | "draining" | "completed" | "cancelled" | "interrupted" | "blocked";
 export interface WorkspaceAttempt {
@@ -124,6 +125,15 @@ export class WorkspaceConversationStore {
       runUsage: { modelCalls: 0, toolCalls: 0, inputTokens: 0, outputTokens: 0 }, pastTasks: [], requests: [] }));
   }
   read(): WorkspaceConversation { return this.state.read(); }
+  retainClaudeOutcome(binding: WorkspaceRunBinding, attemptId: string, evidence: WorkspaceClaudeFailure): void {
+    if (binding.sessionId !== this.agentId.slice(3) || binding.sessionId !== this.sessionId) return;
+    this.state.withReadLock(() => {
+      const value = this.read(), attempt = value.attempt;
+      if (attempt?.attemptId !== attemptId || attempt.runId !== binding.runId || attempt.state !== "blocked" || !attempt.endedAt
+        || value.task?.lastOutcome !== "error" || value.task.workspaceRunBinding?.runId !== binding.runId) return;
+      new WorkspaceClaudeOutcomeStore(this.storage, this.agentId).record(binding, attemptId, evidence);
+    });
+  }
   retainChatWork(runId: string, attemptId: string, historyStart: number,
     capture: () => Pick<SavedConversationWork, "agentEpoch" | "tools" | "changeSet" | "contentGrantIds" | "commandWork"> & { currentGrantIds: string[] }): void {
     if (this.sessionId !== this.agentId.slice(3)) return;
@@ -193,6 +203,11 @@ export class WorkspaceConversationStore {
       } else if (canonical(value.pastTasks) !== canonical(previous.pastTasks)) throw new Error("retained Workspace task history cannot be rewritten");
       if (this.sessionId === this.agentId.slice(3) && previous.history.length && !safe.history.length)
         new WorkspaceChatWorkStore(this.storage, this.agentId, this.sessionId).clear();
+      if (this.sessionId === this.agentId.slice(3) && previous.task?.workspaceRunBinding?.agent.runtimeId === "claude"
+        && (previous.attempt?.attemptId !== safe.attempt?.attemptId || (previous.history.length && !safe.history.length))) {
+        try { new WorkspaceClaudeOutcomeStore(this.storage, this.agentId).clear(); }
+        catch { /* A stale optional receipt remains unreadable under the next attempt identity. */ }
+      }
       return safe;
     });
   }

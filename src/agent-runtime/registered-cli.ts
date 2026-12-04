@@ -7,6 +7,7 @@ import { claudeRuntimeFailureKind } from "./claude-outcome.js";
 import { runtimeWriteProtection, workspaceRunPermissionTier } from "./execution-policy.js";
 import { newWorkspaceNativePolicy, endWorkspaceNativePolicy, observeWorkspaceNativeItem } from "./workspace-native-policy.js";
 import { classifyRuntimeFailure, runtimeFailureMessage } from "./failure-diagnostics.js";
+import { runtimeFailureKind } from "./failure-envelope.js";
 import { runtimeFailureTracker } from "./failure-tracker.js";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -19,8 +20,9 @@ import type { GovernedAgentRuntimeDriver } from "./registry.js";
 import type { WorkspaceRuntimeInstaller } from "../workspace/runtime-install.js";
 import type { WorkspaceRuntimeModels } from "../workspace/runtime-models.js";
 import { ENGINE_DEFAULT_EFFORT, launchableSavedEffort } from "../workspace/default-effort.js";
-import { assertWorkspaceRunAdmission, attachWorkspaceRuntimeModel, recordWorkspaceRuntimeUsage, workspaceClaudeAuthViewGuard,
+import { assertWorkspaceRunAdmission, attachWorkspaceRuntimeModel, recordWorkspaceClaudeFailure, recordWorkspaceRuntimeUsage, workspaceClaudeAuthViewGuard,
   workspaceRunHasManagedProject, workspaceRunRuntimeStages } from "../workspace/execution.js";
+import type { WorkspaceClaudeFailure } from "../workspace/claude-outcome-store.js";
 import { redactToolSubprocessOutput } from "../security/subprocess-env.js";
 import { createRegisteredCliMcpTurn, WORKSPACE_MCP_TOKEN_ENV } from "./registered-cli-mcp.js";
 import { codexHostToolOverrides } from "./codex-host-config.js";
@@ -87,6 +89,7 @@ export function registeredCliDriver(id: "codex" | "claude", installer: Workspace
     const assertCurrent = () => assertWorkspaceRunAdmission(permit, options, id);
     const assertClaudeView = id === "claude" ? workspaceClaudeAuthViewGuard(permit) : undefined;
     let claudeProbeStarted = false;
+    let terminalClaudeFailure: WorkspaceClaudeFailure | undefined;
     assertCurrent();
     if (options.signal?.aborted) return { status: "error", error: "Agent Runtime execution cancelled" };
     const objective = options.taskIntake?.task.objective ?? history.slice().reverse().find(message => message.role === "user")?.content ?? "";
@@ -235,6 +238,8 @@ export function registeredCliDriver(id: "codex" | "claude", installer: Workspace
             const kind = claudeFailure ? claudeRuntimeFailureKind(claudeFailure.reason)
               : classifyRuntimeFailure({ code: eventFailure !== undefined && result.errorCode === "runtime_failed" ? undefined : result.errorCode,
               stderr: eventFailure, timedOut: result.timedOut });
+            if (claudeFailure) terminalClaudeFailure = { failure: claudeFailure, loginSource: resolved.loginSource,
+              registrationRevision: resolved.registrationRevision };
             return { ...result, ok: false, stdout: "", runtimeFailure: tracker.failed(kind, Date.now() - started, result.errorFirstLine) };
           }
           tracker.succeeded(); seedSucceeded = true;
@@ -251,6 +256,9 @@ export function registeredCliDriver(id: "codex" | "claude", installer: Workspace
           errorMetadata: { code: "native_context_limit" } } : result;
       });
       const outcome = await runGovernedAgent(history, options, id, (provider, args) => provider.turn(args));
+      if (terminalClaudeFailure && outcome.status === "error" && !native.signal.aborted
+        && runtimeFailureKind(outcome.error) === claudeRuntimeFailureKind(terminalClaudeFailure.failure.reason))
+        recordWorkspaceClaudeFailure(permit, terminalClaudeFailure);
       if (outcome.status === "completed" && !options.signal?.aborted && successfulUse) { assertCurrent(); successfulUse(); }
       return session?.needsNewSession && !options.signal?.aborted
         ? { status: "halted", stopReason: "native_context_limit", error: "Native context limit reached. Open a new session to continue." } : outcome;

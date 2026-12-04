@@ -91,18 +91,18 @@ async function fakeCli() {
   }
 }
 
-export async function claudeCliMcpFixture(t, mode = "list", runtimeId = "claude") {
+export async function claudeCliMcpFixture(t, mode = "list", runtimeId = "claude", options = {}) {
   const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "hara-cli-mcp-")));
   const account = join(root, "account"), command = join(account, ".local/bin", runtimeId);
   fs.mkdirSync(dirname(command), { recursive: true });
   if (runtimeId === "claude") fs.mkdirSync(join(account, ".claude/debug"), { recursive: true });
-  fs.writeFileSync(command, "#!" + process.execPath + "\n(" + fakeCli.toString() + ")();\n", { mode: 0o755 });
+  fs.writeFileSync(command, "#!" + process.execPath + "\n(" + (options.script ?? fakeCli).toString() + ")();\n", { mode: 0o755 });
   fs.writeFileSync(command + ".mode.json", JSON.stringify({ mode }));
   fs.mkdirSync(join(root, "workspace"), { mode: 0o700 });
   const handle = await startLocalWorkspaceServe({ host: "127.0.0.1", port: 0 }, { root: join(root, "workspace"), mode: "workspace",
     version: "fixture", credentialVault: new MemoryCredentialVault(),
     runtimeInstallerOptions: { accountHome: () => account, discovery: { home: account, path: "/usr/bin:/bin", systemBins: [],
-      run: async (_command, args) => args[0] === "-lic" ? null : runtimeId + " 1.2.3" } } });
+      run: async (_command, args) => args[0] === "-lic" ? null : runtimeId + " " + (options.version ?? "1.2.3") } } });
   const socket = new WebSocket("ws://127.0.0.1:" + handle.port); await once(socket, "open");
   let serial = 0;
   const request = (method, params = {}) => new Promise((resolve, reject) => {
@@ -115,7 +115,8 @@ export async function claudeCliMcpFixture(t, mode = "list", runtimeId = "claude"
     socket.on("message", receive); socket.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
   });
   t.after(async () => { socket.terminate(); await handle.close(); fs.rmSync(root, { recursive: true, force: true }); });
-  const init = await request("initialize", { token: handle.token });
+  const reauthenticate = clientCapabilities => request("initialize", { token: handle.token, clientCapabilities });
+  const init = await reauthenticate(options.capabilities);
   const workspace = await request("workspace.create", { label: "MCP fixture", expectedRevision: init.workspace.revision });
   const scope = { workspaceId: workspace.workspaceId, expectedGeneration: workspace.resourceGeneration };
   await request("workspace.connection.add", { ...scope, input: { ...SYNTHETIC_CONNECTION }, expectedRevision: 0 });
@@ -129,7 +130,7 @@ export async function claudeCliMcpFixture(t, mode = "list", runtimeId = "claude"
   const read = () => request("workspace.snapshot", { workspaceId: scope.workspaceId, agentId: main.agentId });
   const metadata = runtimeId === "claude" ? join(account, ".claude/debug/hara-fixture.json") : command + ".meta.json";
   const meta = () => fs.existsSync(metadata) ? JSON.parse(fs.readFileSync(metadata)) : null;
-  return { root, command, scope, main, request, read, meta,
+  return { root, account, command, scope, main, request, read, meta, init, reauthenticate, runtime,
     send: message => request("workspace.session.send", { ...scope, agentId: main.agentId, message, requestId: randomUUID(), source: "ui" }),
     mode(value) { fs.writeFileSync(command + ".mode.json", JSON.stringify({ mode: value })); } };
 }

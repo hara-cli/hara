@@ -1,5 +1,5 @@
 import type { WorkspaceProviderOutcome } from "../workspace/provider-outcome.js";
-import { plain } from "../workspace/local-state.js";
+import { exact, plain } from "../workspace/local-state.js";
 import type { RuntimeFailureKind } from "./failure-envelope.js";
 
 const reasons = {
@@ -23,6 +23,17 @@ export interface ClaudeProviderFailure {
 export const CLAUDE_RESET_MAX_MS = 7 * 24 * 60 * 60 * 1000;
 
 export function claudeRuntimeFailureKind(reason: Reason): RuntimeFailureKind { return reasons[reason][2]; }
+
+export function isClaudeProviderFailure(value: unknown): value is ClaudeProviderFailure {
+  if (!plain(value) || !exact(value, ["kind", "reason", "httpStatus", "retryable", ...(Object.hasOwn(value, "resetAtMs") ? ["resetAtMs"] : [])])
+    || typeof value.reason !== "string" || !Object.hasOwn(reasons, value.reason)) return false;
+  const [kind, retryable] = reasons[value.reason as Reason];
+  return value.kind === kind && value.retryable === retryable
+    && (value.httpStatus === null || claudeHttpStatus(value.httpStatus) !== null)
+    && (value.reason !== "host_login_required" || value.httpStatus === null)
+    && (!Object.hasOwn(value, "resetAtMs") || kind === "rate_limited" && typeof value.resetAtMs === "number"
+      && Number.isSafeInteger(value.resetAtMs) && value.resetAtMs > 0);
+}
 
 export function claudeHttpStatus(value: unknown): number | null {
   return typeof value === "number" && Number.isInteger(value) && value >= 400 && value <= 599 ? value : null;

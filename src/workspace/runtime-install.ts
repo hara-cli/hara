@@ -310,6 +310,13 @@ export class WorkspaceRuntimeInstaller {
     return this.locals.read().loginSources.find(row => row.runtimeId === runtimeId)?.source
       ?? this.state.read().loginSources.find(row => row.runtimeId === runtimeId)?.source ?? "isolated";
   }
+  /** Non-secret metadata for invalidating optional receipts when the login registration changes. */
+  boundLoginRevision(runtimeId: OptionalRuntimeId): { loginSource: RuntimeLoginSource; registrationRevision: number } {
+    const local = this.locals.read(), installed = this.state.read();
+    return { loginSource: local.loginSources.find(row => row.runtimeId === runtimeId)?.source
+      ?? installed.loginSources.find(row => row.runtimeId === runtimeId)?.source ?? "isolated",
+      registrationRevision: local.entries.some(row => row.runtimeId === runtimeId) ? local.revision : installed.revision };
+  }
   /**
    * Explicit, confirmed switch between the host login and this Workspace's private home.
    * Core records the decision; the renderer's confirmation card is the human gate. Re-registering the

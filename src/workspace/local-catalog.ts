@@ -1,11 +1,12 @@
 import { migrateDefaultLabels, markDefaultWorkspaces, validDefaultLabel, type DefaultLabel } from "../i18n/default-labels.js";
 import { randomUUID } from "node:crypto";
-import { isAbsolute } from "node:path";
-import { realpathSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
 import {
   bindPrivateHaraStateFile, ensurePrivateStateSubdirectory, assertPrivateStateDirectory, readPrivateStateFileSnapshotSync, withPrivateStateLockSync, writePrivateStateFileSync,
 } from "../security/private-state.js";
-import { parseWorkspaceResourceScope, type WorkspaceResourceScope } from "./resource-context.js";
+import { parseWorkspaceResourceScope, WorkspaceResourceStorage, workspaceResourceScopeKey, type WorkspaceResourceScope } from "./resource-context.js";
+import { clearWorkspaceClaudeOutcomes } from "./claude-outcome-store.js";
 import { exact, plain, positive, text, UUID } from "./local-state.js";
 import { isWorkspaceId } from "./registry.js";
 
@@ -135,13 +136,26 @@ export class LocalWorkspaceCatalog {
   }
   /** Host-owner operation, not an Agent tool or model-call option. Does not change foreground selection authority. */
   revoke(workspaceId: string, expectedRevision: number): void {
-    this.update(expectedRevision, state => {
+    const revoked = this.update(expectedRevision, state => {
       const row = state.workspaces.find(row => row.scope.workspaceId === workspaceId && row.active);
       if (!row || row.grantRevision >= Number.MAX_SAFE_INTEGER) throw new Error("Workspace grant unavailable");
       if (row.personal) throw new Error("The personal Workspace cannot be revoked or replaced");
       row.active = false; row.grantRevision++;
       if (state.activeWorkspaceId === workspaceId) state.activeWorkspaceId = null;
     });
+    const row = revoked.workspaces.find(row => row.scope.workspaceId === workspaceId)!;
+    // Revocation is authoritative before optional cleanup. Never open every workspace or initialize missing state.
+    const scopeMarker = join(this.home, ".hara", "workspace-data", "v1", workspaceResourceScopeKey(row.scope), "scope.json");
+    if (!existsSync(scopeMarker)) return;
+    try {
+      const storage = new WorkspaceResourceStorage(this.home, row.scope, () => {
+        const latest = this.read(), match = latest.workspaces.find(entry => entry.scope.workspaceId === workspaceId);
+        if (!match || match.active || match.grantId !== row.grantId || match.grantRevision !== row.grantRevision
+          || latest.hostEpoch !== revoked.hostEpoch || !existsSync(scopeMarker)) throw new Error("Revoked resource cleanup is no longer current");
+      });
+      storage.initialize();
+      clearWorkspaceClaudeOutcomes(storage);
+    } catch { /* Revoked content cannot be projected even when optional cleanup is unavailable. */ }
   }
   resolve(workspaceId: string): LocalWorkspaceRecord {
     const row = this.read().workspaces.find(row => row.scope.workspaceId === workspaceId && row.active);
