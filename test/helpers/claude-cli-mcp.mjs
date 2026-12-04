@@ -61,7 +61,10 @@ async function fakeCli() {
   }
   await request("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "fake-codex", version: "1" } });
   await request("notifications/initialized", {});
-  meta.tools = (await request("tools/list", {})).tools.map(tool => tool.name); save();
+  const visible = (await request("tools/list", {})).tools;
+  meta.tools = visible.map(tool => tool.name);
+  meta.annotations = visible.flatMap(tool => tool.annotations ? [{ name: tool.name, annotations: tool.annotations }] : []);
+  save();
   if (mode === "crash") { process.exitCode = 7; return; }
   if (mode === "create") {
     meta.intake = await call("task_intake", { intent: "change", goal: "Create one test colleague after confirmation",
@@ -96,7 +99,8 @@ export async function claudeCliMcpFixture(t, mode = "list", runtimeId = "claude"
   const account = join(root, "account"), command = join(account, ".local/bin", runtimeId);
   fs.mkdirSync(dirname(command), { recursive: true });
   if (runtimeId === "claude") fs.mkdirSync(join(account, ".claude/debug"), { recursive: true });
-  fs.writeFileSync(command, "#!" + process.execPath + "\n(" + (options.script ?? fakeCli).toString() + ")();\n", { mode: 0o755 });
+  if (options.binary) fs.symlinkSync(options.binary, command);
+  else fs.writeFileSync(command, "#!" + process.execPath + "\n(" + (options.script ?? fakeCli).toString() + ")();\n", { mode: 0o755 });
   fs.writeFileSync(command + ".mode.json", JSON.stringify({ mode }));
   fs.mkdirSync(join(root, "workspace"), { mode: 0o700 });
   const handle = await startLocalWorkspaceServe({ host: "127.0.0.1", port: 0 }, { root: join(root, "workspace"), mode: "workspace",

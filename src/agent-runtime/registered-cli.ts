@@ -24,7 +24,7 @@ import { assertWorkspaceRunAdmission, attachWorkspaceRuntimeModel, recordWorkspa
   workspaceRunHasManagedProject, workspaceRunRuntimeStages } from "../workspace/execution.js";
 import type { WorkspaceClaudeFailure } from "../workspace/claude-outcome-store.js";
 import { redactToolSubprocessOutput } from "../security/subprocess-env.js";
-import { createRegisteredCliMcpTurn, WORKSPACE_MCP_TOKEN_ENV } from "./registered-cli-mcp.js";
+import { createRegisteredCliMcpTurn, createWorkspaceMcpEndpoint, WORKSPACE_MCP_TOKEN_ENV, type WorkspaceMcpAttemptInput } from "./registered-cli-mcp.js";
 import { codexHostToolOverrides } from "./codex-host-config.js";
 import { runtimeProxyFailure } from "../security/runtime-proxy.js";
 import { createRuntimeStageProcessObserver } from "./stage-observer.js";
@@ -113,6 +113,8 @@ export function registeredCliDriver(id: "codex" | "claude", installer: Workspace
     let hostSeed: { ledger: WorkspaceContextCompactions; summary: ContextSummary; source: NonNullable<ReturnType<typeof workspaceCompactionSource>>; tokens: number; historyBoundary: number; sourceKey: string } | undefined;
     const native = createRegisteredCliMcpTurn({
       signal: options.signal!, assertCurrent, jsonEvents: id === "codex",
+      ...(id === "claude" && workspaceRunPermissionTier(permit) === "controlled"
+        ? { createEndpoint: (input: WorkspaceMcpAttemptInput) => createWorkspaceMcpEndpoint(input, options.extraTools) } : {}),
       ...(session ? { bearerToken: session.token, createEndpoint: session.createEndpoint.bind(session),
         prompt: (args: import("../providers/types.js").TurnArgs) => args.history.flatMap(message => message.role === "user" ? [message.content] : []).join("\n\n"),
         takeUsage: () => session.takeUsage(), decorateResult: session.decorateResult.bind(session),

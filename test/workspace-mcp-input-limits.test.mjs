@@ -9,7 +9,7 @@ import { ResidentWorkspaceMcp, WORKSPACE_ATTEMPT_MARKER } from "../dist/agent-ru
 for (const mode of ["per-attempt", "resident"]) {
   test(`${mode} Workspace MCP enforces bytes and cumulative argument elements before tool dispatch`, async t => {
     const tool = {
-      name: "fixture_observe",
+      name: "workspace_read",
       description: "Synthetic argument acceptance check",
       input_schema: { type: "object" },
     };
@@ -57,6 +57,12 @@ for (const mode of ["per-attempt", "resident"]) {
     });
     assert.equal(initialized.status, 200);
     assert.ok(initialized.reply.result);
+    const listed = await request("tools/list", {});
+    const inputSchema = resident ? { ...tool.input_schema, properties: {
+      [WORKSPACE_ATTEMPT_MARKER]: { type: "string", description: "Exact __hara_attempt in the current Host turn reminder; never use an earlier turn marker." },
+    }, required: [WORKSPACE_ATTEMPT_MARKER] } : tool.input_schema;
+    assert.equal(listed.status, 200);
+    assert.deepEqual(listed.reply.result.tools, [{ name: tool.name, description: tool.description, inputSchema }]);
     const toolCall = (args, token) => request("tools/call", { name: tool.name, arguments: { ...args, ...marker } }, token);
     assert.equal((await toolCall({ text: "hello" }, "invalid")).status, 401);
     const tooManyBytes = await toolCall({ text: "x".repeat(WORKSPACE_MCP_MAX_REQUEST_BYTES) });

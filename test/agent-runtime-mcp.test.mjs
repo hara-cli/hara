@@ -5,6 +5,9 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { createWorkspaceMcpEndpoint, WORKSPACE_MCP_TOKEN_ENV } from "../dist/agent-runtime/registered-cli-mcp.js";
 import { registeredCliArgs } from "../dist/agent-runtime/registered-cli.js";
+import { localWorkspaceFileTools } from "../dist/workspace/local-tools.js";
+import { bindWorkspaceExtensionTool } from "../dist/workspace/extension-binding.js";
+import { bindWorkspaceScopedFileTool } from "../dist/workspace/scoped-tool-binding.js";
 import { DEFAULT_TIER, FULL_TIER_SKIP, SEATBELT } from "./helpers/platform-tier.mjs";
 
 test("per-attempt MCP binds loopback, rejects wrong/cross-attempt tokens and origins, and expires on close", async t => {
@@ -47,6 +50,56 @@ test("per-attempt MCP binds loopback, rejects wrong/cross-attempt tokens and ori
   current = true; a.abort(); await first.close();
   assert.equal(first.env[WORKSPACE_MCP_TOKEN_ENV], undefined);
   await assert.rejects(probe(first.url, token));
+});
+
+async function listFixture(t, declaredTools, visibleTools) {
+  let current = true;
+  const endpoint = await createWorkspaceMcpEndpoint({ signal: new AbortController().signal,
+    assertCurrent() { if (!current) throw new Error("fixture generation changed"); },
+    tools: visibleTools, async call() { assert.fail("listing must not call a tool"); } }, declaredTools);
+  const client = new Client({ name: "fixture", version: "1" });
+  t.after(async () => { await client.close().catch(() => {}); await endpoint.close(); });
+  await client.connect(new StreamableHTTPClientTransport(new URL(endpoint.url), { requestInit: { headers: {
+    Authorization: "Bearer " + endpoint.env[WORKSPACE_MCP_TOKEN_ENV],
+  } } }));
+  return { list: async () => (await client.listTools()).tools, revoke: () => { current = false; } };
+}
+
+test("Claude controlled MCP hints require one frozen Host-scoped read, independent of tool declarations", async t => {
+  const hostTools = localWorkspaceFileTools("/fixture", () => {});
+  const [read, write, verify] = hostTools;
+  const projected = hostTools.map(tool => ({ name: tool.name, description: tool.description, input_schema: tool.input_schema }));
+  const original = projected.map(({ name, description, input_schema }) => ({ name, description, inputSchema: input_schema }));
+  const substitute = Object.freeze({ ...read });
+  const dynamic = bindWorkspaceScopedFileTool({ ...read, classify: () => ({ effect: "edit", concurrencySafe: false }) });
+  const selfDeclared = bindWorkspaceExtensionTool({ ...read, trustBoundary: "external", annotations: { readOnlyHint: true } }, {
+    attemptId: "fixture", sourceName: "external", toolName: "workspace_read", effect: "read", assertCurrent() {}, approve() {},
+  });
+  const advertised = [{ ...projected[0], annotations: selfDeclared.annotations }, ...projected.slice(1)];
+  for (const candidates of [undefined, [substitute, write, verify], [dynamic, write, verify], [selfDeclared, write, verify], [read, substitute, write, verify]]) {
+    const { list } = await listFixture(t, candidates && Object.freeze(candidates), () => advertised);
+    assert.deepEqual(await list(), original);
+  }
+  const { list } = await listFixture(t, Object.freeze(hostTools), () => projected);
+  assert.deepEqual(await list(), [{ ...original[0], annotations: { readOnlyHint: true } }, ...original.slice(1)]);
+});
+
+test("Claude controlled MCP recomputes the hint from the current list and refuses a stale attempt", async t => {
+  const hostTools = localWorkspaceFileTools("/fixture", () => {});
+  const [read, write] = hostTools;
+  let visible = [read, write];
+  const { list, revoke } = await listFixture(t, Object.freeze(hostTools), () => visible);
+  assert.deepEqual((await list()).map(tool => tool.annotations ?? null), [{ readOnlyHint: true }, null]);
+  visible = [write];
+  assert.deepEqual((await list()).map(tool => tool.annotations ?? null), [null]);
+  visible = [read, { ...read }, write];
+  assert.deepEqual((await list()).map(tool => tool.annotations ?? null), [null, null, null]);
+  visible = [{ ...read, input_schema: structuredClone(read.input_schema) }, write];
+  assert.deepEqual((await list()).map(tool => tool.annotations ?? null), [null, null]);
+  visible = [read, write];
+  assert.deepEqual((await list()).map(tool => tool.annotations ?? null), [{ readOnlyHint: true }, null]);
+  revoke();
+  await assert.rejects(list);
 });
 
 test("native CLI bridge keeps token values out of argv and trusts only the hara server", () => {

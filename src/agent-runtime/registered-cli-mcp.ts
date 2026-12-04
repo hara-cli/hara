@@ -8,6 +8,9 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { CallToolRequestSchema, ListToolsRequestSchema, McpError, ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 import type { NeutralMsg, ToolResult, ToolSpec, TurnArgs, TurnResult } from "../providers/types.js";
 import type { ExternalCommandCaptureResult } from "../external-sessions/process.js";
+import type { Tool } from "../tools/registry.js";
+import { isWorkspaceExtensionTool } from "../workspace/extension-binding.js";
+import { isWorkspaceScopedFileTool } from "../workspace/scoped-tool-binding.js";
 import { CLI_TOOL_GUIDANCE } from "./tool-guidance.js";
 
 export const WORKSPACE_MCP_TOKEN_ENV = "HARA_WORKSPACE_MCP_TOKEN";
@@ -55,11 +58,18 @@ export interface WorkspaceMcpAttemptInput {
   /** Host deadline; authentication never extends beyond the attempt. */
   expiresAt?: number;
 }
-export async function createWorkspaceMcpEndpoint(input: WorkspaceMcpAttemptInput): Promise<WorkspaceMcpEndpoint> {
+export async function createWorkspaceMcpEndpoint(input: WorkspaceMcpAttemptInput,
+  claudeControlledTools?: readonly Tool[]): Promise<WorkspaceMcpEndpoint> {
   input.assertCurrent();
   if (input.expiresAt !== undefined && (!Number.isFinite(input.expiresAt) || input.expiresAt <= Date.now())) throw new Error("Workspace MCP attempt expired");
   if (input.signal.aborted) throw new Error("Workspace MCP attempt ended");
   if (input.bearerToken !== undefined && !/^[a-f0-9]{64}$/.test(input.bearerToken)) throw new Error("Invalid Workspace MCP bearer");
+  // Claude plan mode uses this display hint. Authority comes from the permit-bound Host adapter,
+  // never from a ToolSpec or an upstream MCP annotation.
+  const reads = claudeControlledTools?.filter(tool => tool.name === "workspace_read") ?? [];
+  const candidate = reads[0];
+  const readOnlySchema = reads.length === 1 && candidate && isWorkspaceScopedFileTool(candidate) && !isWorkspaceExtensionTool(candidate)
+    && candidate.kind === "read" && candidate.classify === undefined && candidate.trustBoundary === undefined ? candidate.input_schema : undefined;
   let token = input.bearerToken ?? randomBytes(32).toString("hex"), closed = false, closing: Promise<void> | undefined;
   const env: NodeJS.ProcessEnv = { [WORKSPACE_MCP_TOKEN_ENV]: token };
   const expected = Buffer.from("Bearer " + token);
@@ -78,7 +88,12 @@ export async function createWorkspaceMcpEndpoint(input: WorkspaceMcpAttemptInput
   };
   server.setRequestHandler(ListToolsRequestSchema, async () => safeRequest(async () => {
     assertLive();
-    return { tools: input.tools().map(tool => ({ name: tool.name, description: tool.description, inputSchema: tool.input_schema })) };
+    const tools = input.tools();
+    const visibleReads = readOnlySchema ? tools.filter(tool => tool.name === "workspace_read") : [];
+    const read = visibleReads[0];
+    const annotated = visibleReads.length === 1 && read?.input_schema === readOnlySchema ? read : undefined;
+    return { tools: tools.map(tool => ({ name: tool.name, description: tool.description, inputSchema: tool.input_schema,
+      ...(tool === annotated ? { annotations: { readOnlyHint: true } } : {}) })) };
   }));
   server.setRequestHandler(CallToolRequestSchema, async request => safeRequest(async () => {
     assertLive();
