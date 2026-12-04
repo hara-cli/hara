@@ -42,6 +42,7 @@ import { readWorkspaceFileLinkNativeBody, WORKSPACE_FILE_LINKS_CAPABILITY, works
 import { CONVERSATION_DIAGNOSTICS_CAPABILITY, type ConversationDiagnosticScope } from "../workspace/conversation-diagnostics.js";
 import { WORKSPACE_CHAT_WORK_CAPABILITY, WORKSPACE_CHAT_WORK_COMMANDS_CAPABILITY, workSeq, workUuid } from "../workspace/chat-work.js";
 import { WORKSPACE_CLAUDE_OUTCOME_CAPABILITY } from "../workspace/claude-outcome-store.js";
+import { WORKSPACE_RUNTIME_ADMISSION_REASONS_CAPABILITY } from "../agent-runtime/failure-envelope.js";
 
 const CAPABILITY = "workspace.local-dev.v2";
 function tokenMatches(actual: unknown, expected: string): boolean {
@@ -74,7 +75,7 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
   if (input.agentBoundaries?.ownerCredential === token) throw new AgentBoundaryContractError("AUTHORITY_UNVERIFIED", "authority.bootstrap");
   const boundaryTransports = input.agentBoundaries ? new AgentBoundaryTransports(input.agentBoundaries.ownerCredential) : undefined;
   type Client = { id: string; initialized: boolean; credentialEpoch: number; conversationDiagnostics?: boolean; fileLinks?: boolean; chatWork?: boolean;
-    reasoningSummary?: boolean; claudeOutcome?: boolean; boundaryTransport?: AgentBoundaryTransport };
+    reasoningSummary?: boolean; claudeOutcome?: boolean; runtimeAdmissionReasons?: boolean; boundaryTransport?: AgentBoundaryTransport };
   const origins = new Set(["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost", ...(input.allowedOrigins ?? [])]);
   const dispatch: typeof dispatchMethod = (client, method, params, rpcId, receivedAt) => {
     if (!plain(params)) return Promise.reject(new Error("invalid Workspace RPC parameters"));
@@ -174,6 +175,7 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
       client.chatWork = false;
       client.reasoningSummary = false;
       client.claudeOutcome = false;
+      client.runtimeAdmissionReasons = false;
       fileLinks.disconnect(client.id);
       host.invalidateFileLinkView(client.id);
       host.setChatWorkCapability(client.id, false);
@@ -190,6 +192,8 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
       if (input.agentBoundaries?.commandControl || host.hasProtectedAgentCommands()) host.assertBoundaryTransport(client.boundaryTransport);
       const liveTrace = Array.isArray(params.clientCapabilities) && params.clientCapabilities.includes(WORKSPACE_LIVE_TRACE_CAPABILITY);
       const supportsLiveContent = input.mode === "workspace" && !input.agentBoundaries && !host.hasProtectedAgentCommands();
+      client.runtimeAdmissionReasons = supportsLiveContent && Array.isArray(params.clientCapabilities)
+        && params.clientCapabilities.includes(WORKSPACE_RUNTIME_ADMISSION_REASONS_CAPABILITY);
       client.claudeOutcome = supportsLiveContent && process.platform !== "win32" && Array.isArray(params.clientCapabilities)
         && params.clientCapabilities.includes(WORKSPACE_CLAUDE_OUTCOME_CAPABILITY);
       host.setLiveTraceCapability(client.id, liveTrace);
@@ -226,6 +230,7 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
       if (client.chatWork) initialized.capabilities.push(WORKSPACE_CHAT_WORK_CAPABILITY);
       if (chatWorkCommands) initialized.capabilities.push(WORKSPACE_CHAT_WORK_COMMANDS_CAPABILITY);
       if (client.claudeOutcome) initialized.capabilities.push(WORKSPACE_CLAUDE_OUTCOME_CAPABILITY);
+      if (client.runtimeAdmissionReasons) initialized.capabilities.push(WORKSPACE_RUNTIME_ADMISSION_REASONS_CAPABILITY);
       return initialized;
     }
     if (!client.initialized) throw new Error("unauthorized");
@@ -408,8 +413,18 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
       const view = host.agentBoundaryView(client.boundaryTransport, workspaceId, params.agentId);
       if (!view.current || !view.policy?.rights.privateRead) throw new AgentBoundaryContractError("AUTHORIZATION_DENIED", "control.privateRead");
     }
-    if (method === "workspace.select" || method === "workspace.settings.select") { fields(["workspaceId", "expectedRevision"]); if (!positive(params.expectedRevision)) throw new Error("invalid Workspace selection"); host.select(client.id, workspaceId, params.expectedRevision, method === "workspace.settings.select"); return host.snapshot(workspaceId, undefined, client.id, false, client.claudeOutcome); }
-    if (method === "workspace.snapshot") { fields(["workspaceId", "agentId"]); if (params.agentId !== null && !text(params.agentId)) throw new Error("invalid Agent selection"); return host.snapshot(workspaceId, typeof params.agentId === "string" ? params.agentId : undefined, client.id, client.fileLinks && nativeFileLinks?.isCurrent(), client.claudeOutcome); }
+    if (method === "workspace.select" || method === "workspace.settings.select") {
+      fields(["workspaceId", "expectedRevision"]);
+      if (!positive(params.expectedRevision)) throw new Error("invalid Workspace selection");
+      host.select(client.id, workspaceId, params.expectedRevision, method === "workspace.settings.select");
+      return host.snapshot(workspaceId, undefined, client.id, false, client.claudeOutcome, client.runtimeAdmissionReasons);
+    }
+    if (method === "workspace.snapshot") {
+      fields(["workspaceId", "agentId"]);
+      if (params.agentId !== null && !text(params.agentId)) throw new Error("invalid Agent selection");
+      return host.snapshot(workspaceId, typeof params.agentId === "string" ? params.agentId : undefined,
+        client.id, client.fileLinks && nativeFileLinks?.isCurrent(), client.claudeOutcome, client.runtimeAdmissionReasons);
+    }
     if (method === "workspace.media.import") {
       // Chunked so each frame stays under maxPayload. Any refusal, including a stale generation, drops what was staged.
       fields(["workspaceId", "expectedGeneration", "importId", "mime", "index", "total", "bytes", "chunkBase64"]);
@@ -607,7 +622,12 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
     if (method === "workspace.runtime.cancel") { fields(["workspaceId", "expectedGeneration", "operationId"]);
       if (typeof params.operationId !== "string" || !UUID.test(params.operationId)) throw new Error("invalid runtime operation");
       host.cancelRuntime(workspaceId, params.operationId); return { state: "cancelling" }; }
-    if (method === "workspace.agent.select") { fields(["workspaceId", "expectedGeneration", "agentId"]); if (!text(params.agentId)) throw new Error("invalid Agent selection"); host.selectAgent(client.id, workspaceId, params.agentId); return host.snapshot(workspaceId, params.agentId, client.id, client.fileLinks && nativeFileLinks?.isCurrent(), client.claudeOutcome); }
+    if (method === "workspace.agent.select") {
+      fields(["workspaceId", "expectedGeneration", "agentId"]);
+      if (!text(params.agentId)) throw new Error("invalid Agent selection");
+      host.selectAgent(client.id, workspaceId, params.agentId);
+      return host.snapshot(workspaceId, params.agentId, client.id, client.fileLinks && nativeFileLinks?.isCurrent(), client.claudeOutcome, client.runtimeAdmissionReasons);
+    }
     if (method === "workspace.defaultRuntime.get") { fields(["workspaceId", "expectedGeneration"]); return host.getDefaultRuntime(workspaceId); }
     if (method === "workspace.defaultRuntime.set") {
       fields(["workspaceId", "expectedGeneration", "expectedRevision", "defaultRuntimeId"]);

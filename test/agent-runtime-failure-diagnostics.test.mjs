@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { classifyRuntimeFailure, runtimeFailureMessage, safeRuntimeVersion, RuntimeLaunchCooldown } from "../dist/agent-runtime/failure-diagnostics.js";
+import { projectRuntimeFailureMessage, runtimeFailureKind } from "../dist/agent-runtime/failure-envelope.js";
 
 const fixtures = [
   [{ code: "ENOENT" }, "not_installed"],
@@ -66,6 +67,31 @@ test("diagnostic summary projects exactly the eight allowlisted fields and never
   assert.deepEqual(body, { runtime: "codex", kind: "runtime_auth_rejected", version: "0.163.0", loginSource: "host", homeMatchesAccount: false,
     elapsedMs: 1234, retryAtMs: 1700000000000, consecutiveFailures: 2 });
   assert(!text.includes("PRIVATE"));
+});
+
+test("admission reasons are closed, runtime-bound and stripped for legacy readers", () => {
+  for (const [runtime, kind, admissionReason] of [
+    ["cursor", "runtime_permission_denied", "prompt_reference_refused"],
+    ["gemini", "runtime_permission_denied", "prompt_reference_refused"],
+    ["copilot", "runtime_permission_denied", "copilot_paused"],
+    ["claude", "runtime_failed", "instruction_import_unverified"],
+    ["gemini", "runtime_failed", "instruction_import_unverified"],
+  ]) {
+    const input = { runtime, kind, elapsedMs: 0, version: null, loginSource: "unknown", homeMatchesAccount: null };
+    const legacy = runtimeFailureMessage(input);
+    const diagnostic = runtimeFailureMessage({ ...input, admissionReason });
+    assert.equal(JSON.parse(diagnostic.split("=", 2)[1]).admissionReason, admissionReason);
+    assert.equal(runtimeFailureKind(diagnostic), kind);
+    assert.equal(projectRuntimeFailureMessage(diagnostic), legacy);
+    assert.equal(projectRuntimeFailureMessage(diagnostic, runtime), diagnostic);
+    assert.equal(projectRuntimeFailureMessage("[openai error] " + diagnostic, runtime), "[openai error] " + diagnostic);
+    assert.equal(projectRuntimeFailureMessage("[openai error] " + diagnostic), "[openai error] " + legacy);
+    assert.equal(projectRuntimeFailureMessage("untrusted prose " + diagnostic, runtime), "untrusted prose " + legacy);
+    assert.equal(projectRuntimeFailureMessage(diagnostic, "codex"), legacy);
+    assert.equal(projectRuntimeFailureMessage(diagnostic + " old hint", runtime), legacy + " old hint");
+    assert.equal(runtimeFailureMessage({ ...input, admissionReason: "PRIVATE_UNRECOGNIZED" }), legacy);
+    assert.doesNotMatch(runtimeFailureMessage({ ...input, kind: "timeout", admissionReason }), /admissionReason/);
+  }
 });
 
 test("untrusted versions and malformed summary values become unknown or bounded values", () => {

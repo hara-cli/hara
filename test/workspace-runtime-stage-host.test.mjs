@@ -8,6 +8,8 @@ import { once } from "node:events";
 import { WebSocket } from "ws";
 import { LocalWorkspaceHost } from "../dist/workspace/local-host.js";
 import { startLocalWorkspaceServe } from "../dist/serve/local-workspace.js";
+import { WORKSPACE_RUNTIME_ADMISSION_REASONS_CAPABILITY } from "../dist/agent-runtime/failure-envelope.js";
+import { MemoryCredentialVault } from "../dist/workspace/credential-vault.js";
 import { scriptedWorkspaceProvider } from "./fixtures/scripted-workspace-provider.mjs";
 function dir(){return fs.realpathSync.native(fs.mkdtempSync(join(tmpdir(),"hara-stage-host-")));}
 function setup(options){const root=dir(),host=new LocalWorkspaceHost(root,options),w=host.createWorkspace("Fixture",host.list().revision);host.configureSynthetic(w.workspaceId,0);return{root,host,w};}
@@ -42,6 +44,23 @@ test("cancelling an actual pending model wait records cancellation and no late s
 async function connect(handle){const socket=new WebSocket(`ws://127.0.0.1:${handle.port}`),pending=new Map();let id=0;
  socket.on("message",raw=>{const data=JSON.parse(raw),wait=pending.get(data.id);if(wait){pending.delete(data.id);clearTimeout(wait.timer);data.error?wait.reject(new Error(data.error.message)):wait.resolve(data.result);}});await once(socket,"open");
  return{request(method,params={}){return new Promise((resolve,reject)=>{const n=++id,timer=setTimeout(()=>reject(new Error("RPC deadline")),10000);pending.set(n,{resolve,reject,timer});socket.send(JSON.stringify({jsonrpc:"2.0",id:n,method,params}));});},async close(){socket.close();await once(socket,"close");}};}
+test("runtime admission reasons require a fresh capability negotiation on each connection", async () => {
+  const root = dir();
+  const handle = await startLocalWorkspaceServe({ host: "127.0.0.1", port: 0, cwd: root },
+    { root, hostHome: root, legacySourceHome: root, mode: "workspace", version: "fixture", credentialVault: new MemoryCredentialVault() });
+  const client = await connect(handle);
+  try {
+    const capability = WORKSPACE_RUNTIME_ADMISSION_REASONS_CAPABILITY;
+    const negotiated = await client.request("initialize", { token: handle.token, clientCapabilities: [capability] });
+    assert.ok(negotiated.capabilities.includes(capability));
+    const legacy = await client.request("initialize", { token: handle.token });
+    assert.ok(!legacy.capabilities.includes(capability));
+  } finally {
+    await client.close();
+    await handle.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 test("diagnostic export RPC requires authentication, current generation and exact stored attempt; accepts no body/path",async()=>{
  const root=dir(),handle=await startLocalWorkspaceServe({host:"127.0.0.1",port:0,cwd:root},{root,version:"fixture"}),client=await connect(handle);
  try{await assert.rejects(client.request("workspace.runtime.diagnostics.export",{}),/unauthorized/);

@@ -213,6 +213,7 @@ export function registerExpandedRuntimeIntegration(selected) {
         const result = await f.run(async () => assert.fail("Copilot must not prepare a process wrapper"));
         assert.equal(result.status, "error");
         assert.match(result.error, /runtime_permission_denied/);
+        assert.match(result.error, /"admissionReason":"copilot_paused"/);
         assert.equal(fs.existsSync(f.argv), false);
         assert.deepEqual(f.state(), { calls: 0, wrapped: 0, closed: 0, collected: 0, owned: 0, drained: 0 });
         assert.equal(f.installer.list().options.find(row => row.runtimeId === "copilot").versionStatus.lastSuccessfulVersion, null);
@@ -246,6 +247,7 @@ if (selected === "cursor") {
     const outcome = await f.run(async () => assert.fail("Cursor must not prepare an ambiguous task"));
     assert.equal(outcome.status, "error");
     assert.match(outcome.error, /runtime_permission_denied/);
+    assert.match(outcome.error, /"admissionReason":"prompt_reference_refused"/);
     assert.equal(fs.existsSync(f.argv), false);
     assert.equal(fs.readFileSync(join(f.project, ".cursor/mcp.json"), "utf8"), f.originalCursor);
     assert.deepEqual(f.state(), { calls: 0, wrapped: 0, closed: 0, collected: 0, owned: 0, drained: 0 });

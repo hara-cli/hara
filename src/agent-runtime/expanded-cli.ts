@@ -8,6 +8,7 @@ import type { WorkspaceRuntimeModels } from "../workspace/runtime-models.js";
 import { runExternalCommandCapture, JsonlRpcClient, ExternalJsonlRpcRequestError, ExternalJsonlRpcTransportError, type ExternalCommandCaptureResult } from "../external-sessions/process.js";
 import { createRegisteredCliMcpTurn, WORKSPACE_MCP_TOKEN_ENV, type WorkspaceMcpEndpoint } from "./registered-cli-mcp.js";
 import { classifyRuntimeFailure, runtimeFailureMessage } from "./failure-diagnostics.js";
+import type { RuntimeAdmissionReason } from "./failure-envelope.js";
 import { runtimeFailureTracker } from "./failure-tracker.js";
 import { createRuntimeStageProcessObserver } from "./stage-observer.js";
 import { runtimeProxyFailure } from "../security/runtime-proxy.js";
@@ -100,12 +101,12 @@ export function expandedCliDriver(id: ExpandedRuntimeId, installer: WorkspaceRun
     assertCurrent();
     if (options.signal?.aborted) return { status: "error", error: "Expanded Runtime execution cancelled" };
     if (id === "copilot") return { status: "error", error: runtimeFailureMessage({
-      ...installer.failureContext(id), kind: "runtime_permission_denied", elapsedMs: 0,
+      ...installer.failureContext(id), kind: "runtime_permission_denied", admissionReason: "copilot_paused", elapsedMs: 0,
     }) };
     if (!models) return { status: "error", error: "Expanded Runtime model inventory unavailable" };
     const resolved = installer.resolveBound(id);
-    const diagnostic = (kind: Parameters<typeof runtimeFailureMessage>[0]["kind"]) => ({
-      status: "error" as const, error: runtimeFailureMessage({ ...installer.failureContext(id, resolved), kind, elapsedMs: 0 }),
+    const diagnostic = (kind: Parameters<typeof runtimeFailureMessage>[0]["kind"], admissionReason?: RuntimeAdmissionReason) => ({
+      status: "error" as const, error: runtimeFailureMessage({ ...installer.failureContext(id, resolved), kind, admissionReason, elapsedMs: 0 }),
     });
     if (resolved.loginSource !== "host") return diagnostic("runtime_auth_required");
     try { (protect as PreflightExpandedRuntimeProtection).assertLaunchSupported?.(id); }
@@ -125,7 +126,7 @@ export function expandedCliDriver(id: ExpandedRuntimeId, installer: WorkspaceRun
       loginSource: "host", model: selection.modelId, effort: selection.effort, effortSource: selection.effortSource }); } catch { /* diagnostic metadata only */ }
     let successfulUse: (() => void) | undefined;
     const native = createRegisteredCliMcpTurn({ signal: options.signal!, assertCurrent, jsonEvents: false,
-      atReferenceBlockReason: id === "cursor" ? () => diagnostic("runtime_permission_denied").error : undefined,
+      atReferenceBlockReason: id === "cursor" ? () => diagnostic("runtime_permission_denied", "prompt_reference_refused").error : undefined,
       async launch(endpoint, prompt, activity) {
         const started = Date.now();
         let protection: ProtectedExpandedRuntime | undefined, config: { path: string; close(): void } | undefined;

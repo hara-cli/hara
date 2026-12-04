@@ -1852,7 +1852,8 @@ export class LocalWorkspaceHost {
     this.changed(workspaceId, agentId);
     return agent;
   }
-  snapshot(workspaceId: string, agentId?: string, clientId?: string, includeFileLinkSources = false, includeClaudeOutcome = false) {
+  snapshot(workspaceId: string, agentId?: string, clientId?: string, includeFileLinkSources = false, includeClaudeOutcome = false,
+    includeRuntimeAdmissionReasons = false) {
     const row = this.catalog.resolve(workspaceId), context = this.context(workspaceId), catalog = context.resources.agents.list();
     const selected = agentId ?? catalog.mainAgentId;
     if (!selected || !catalog.agents.some(agent => agent.agentId === selected)) throw new Error("Workspace Agent unavailable; no legacy roster was selected");
@@ -1874,6 +1875,13 @@ export class LocalWorkspaceHost {
     const providerFailure = live ? {} : this.providerFailureSnapshot(context, value, runtimeStages);
     const runtimeProviderOutcome = !live && includeClaudeOutcome && clientId
       ? this.claudeOutcomeSnapshot(clientId, row, context, selectedAgent, value) : undefined;
+    const attempt = value.attempt, task = value.task, runtime = selectedAgent.runtime.id;
+    const admissionReasonRuntime = includeRuntimeAdmissionReasons && !live && attempt?.state === "blocked"
+      && task?.lastOutcome === "error" && task.workspaceRunBinding?.runId === attempt.runId && task.workspaceRunBinding.agent.runtimeId === runtime
+      && runtimeStages.some(report => report.attemptId === attempt.attemptId && report.runId === attempt.runId
+        && report.runtime.id === runtime && report.state === "error" && report.errorKind === runtimeFailureKind(task.checkpoint?.blockReason)
+        && report.droppedEvents === 0 && !report.events.some(event => event.kind === "spawn"))
+      ? runtime : undefined;
     const rateLimit = this.rateLimitProjection(context, value, Boolean(live?.rateLimitWait));
     const pausedCloseout = !live && !pendingQuestion && !rateLimit ? this.pausedCloseout(context, value, resumeAdmission.allowed) : undefined;
     const connectionRecovery = !live && this.options.mode === "workspace" && !this.agentCommandProtectionActive(workspaceId)
@@ -1899,7 +1907,7 @@ export class LocalWorkspaceHost {
         permissionTier: value.task?.workspaceAgentBinding?.permissionTier ?? "controlled",
         completion: value.task?.checkpoint?.completion ?? null,
         blockReason: nativeSessionFailure ? coreText("core.closeout.codex_session_origin_mismatch")
-          : workspaceProviderBlockReason(value.task?.checkpoint?.blockReason, resumeAdmission.reason, Boolean(providerFailure.providerRequestRejection)),
+          : workspaceProviderBlockReason(value.task?.checkpoint?.blockReason, resumeAdmission.reason, Boolean(providerFailure.providerRequestRejection), admissionReasonRuntime),
         ...(nativeSessionFailure ? { nativeSessionFailure } : {}),
         ...providerFailure,
         ...(runtimeProviderOutcome ? { runtimeProviderOutcome } : {}),

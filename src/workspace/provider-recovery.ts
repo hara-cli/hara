@@ -1,5 +1,5 @@
 import { classifyError, providerFailureCopy, type ErrKind } from "../agent/failover.js";
-import { runtimeFailureKind } from "../agent-runtime/failure-envelope.js";
+import { projectRuntimeFailureMessage, runtimeFailureKind } from "../agent-runtime/failure-envelope.js";
 import { coreText } from "../i18n/messages.js";
 import { providerErrorMetadata } from "../providers/retry.js";
 import type { Provider, ProviderErrorMetadata } from "../providers/types.js";
@@ -65,8 +65,10 @@ const RECOVERY_COPY_KIND = new Map<string, ErrKind | "model_unavailable">([
 ]);
 
 /** A display projection only. The checkpoint and scoped recovery record remain the admission evidence. */
-export function workspaceProviderBlockReason(reason: string | undefined, admissionReason: string | null, subscriptionOrBilling = false): string | null {
-  if (runtimeFailureKind(reason) !== undefined && !workspaceProviderLegacyHttpError(reason)) return reason ?? null;
+export function workspaceProviderBlockReason(reason: string | undefined, admissionReason: string | null, subscriptionOrBilling = false,
+  admissionReasonRuntime?: string): string | null {
+  if (reason && runtimeFailureKind(reason) !== undefined && !workspaceProviderLegacyHttpError(reason))
+    return projectRuntimeFailureMessage(reason, admissionReasonRuntime);
   if (subscriptionOrBilling) return coreText("core.provider.subscription_or_billing");
   const error = legacyProviderError(reason);
   if (!error) return reason ?? null;

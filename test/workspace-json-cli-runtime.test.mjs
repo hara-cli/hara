@@ -60,6 +60,10 @@ for (const tier of ["controlled", "full-protected"]) {
     const view = f.read();
     assert.equal(view.conversation.state, "blocked");
     assert.match(view.conversation.blockReason, /"kind":"runtime_permission_denied"/);
+    assert.doesNotMatch(view.conversation.blockReason, /admissionReason/);
+    const negotiated = f.host.snapshot(f.workspaceId, f.main, "fixture", false, false, true);
+    assert.match(negotiated.conversation.blockReason, /"admissionReason":"prompt_reference_refused"/);
+    assert.deepEqual(negotiated.conversation.runtimeStages, view.conversation.runtimeStages);
     assert.equal(fs.existsSync(f.metaPath), false);
     assert.deepEqual(f.policyCalls, []);
     assert.equal(view.runtimes.options.find(row => row.runtimeId === "gemini").versionStatus.lastSuccessfulVersion, null);

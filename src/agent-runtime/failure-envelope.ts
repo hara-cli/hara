@@ -7,20 +7,25 @@ export const RUNTIME_FAILURE_KINDS = [
 export type RuntimeFailureKind = typeof RUNTIME_FAILURE_KINDS[number];
 const KINDS: ReadonlySet<string> = new Set(RUNTIME_FAILURE_KINDS);
 const FAILURE_MARKER = "hara_runtime_failure_v1=";
+export const WORKSPACE_RUNTIME_ADMISSION_REASONS_CAPABILITY = "workspace.runtime-admission-reasons.v1";
+export type RuntimeAdmissionReason = "prompt_reference_refused" | "instruction_import_unverified" | "copilot_paused";
+
+export function validRuntimeAdmissionReason(runtime: unknown, kind: unknown, value: unknown): value is RuntimeAdmissionReason {
+  if (value === "instruction_import_unverified") return kind === "runtime_failed" && (runtime === "claude" || runtime === "gemini");
+  return kind === "runtime_permission_denied" && (value === "copilot_paused" && runtime === "copilot"
+    || value === "prompt_reference_refused" && (runtime === "gemini" || runtime === "cursor"));
+}
+
 export function isRuntimeFailureKind(value: unknown): value is RuntimeFailureKind {
   return typeof value === "string" && KINDS.has(value);
 }
 
-/** Undefined means no Runtime marker. A present but invalid envelope remains a Runtime failure;
- * never send its diagnostic fields, numeric timings or trailing prose to provider regexes.
- * Historical envelopes may have a human hint after their one flat object. Only kind is consumed. */
-export function runtimeFailureKind(message: string | undefined): RuntimeFailureKind | undefined {
-  if (!message) return undefined;
+function readEnvelope(message: string) {
   const marker = message.indexOf(FAILURE_MARKER);
-  if (marker < 0) return undefined;
-  if (message.length >= 4096 || message.indexOf(FAILURE_MARKER, marker + FAILURE_MARKER.length) >= 0) return "runtime_failed";
-  const source = message.slice(marker + FAILURE_MARKER.length);
-  if (source[0] !== "{") return "runtime_failed";
+  if (marker < 0 || message.length >= 4096 || message.indexOf(FAILURE_MARKER, marker + FAILURE_MARKER.length) >= 0) return;
+  const startOfBody = marker + FAILURE_MARKER.length;
+  const source = message.slice(startOfBody);
+  if (source[0] !== "{") return;
   let quoted = false, escaped = false, start = 0;
   const keys = new Set<string>();
   for (let i = 1; i < source.length; i++) {
@@ -34,20 +39,39 @@ export function runtimeFailureKind(message: string | undefined): RuntimeFailureK
         if (/^\s*:/.test(source.slice(i + 1))) {
           try {
             const key: string = JSON.parse(source.slice(start, i + 1));
-            if (keys.has(key)) return "runtime_failed";
+            if (keys.has(key)) return;
             keys.add(key);
-          } catch { return "runtime_failed"; }
+          } catch { return; }
         }
       }
     } else if (c === '"') { quoted = true; start = i; }
     else if (c === "{" || c === "[") break;
     else if (c === "}") {
       try {
-        const data = JSON.parse(source.slice(0, i + 1));
-        if (isRuntimeFailureKind(data?.kind)) return data.kind;
+        const data = JSON.parse(source.slice(0, i + 1)) as Record<string, unknown>;
+        return { data, startOfBody, endOfBody: startOfBody + i + 1 };
       } catch { /* A malformed Runtime diagnostic cannot become a provider failure. */ }
       break;
     }
   }
-  return "runtime_failed";
+}
+
+/** Undefined means no Runtime marker. A present but invalid envelope remains a Runtime failure;
+ * never send its diagnostic fields, numeric timings or trailing prose to provider regexes. */
+export function runtimeFailureKind(message: string | undefined): RuntimeFailureKind | undefined {
+  if (!message?.includes(FAILURE_MARKER)) return undefined;
+  const kind = readEnvelope(message)?.data.kind;
+  return isRuntimeFailureKind(kind) ? kind : "runtime_failed";
+}
+
+/** Legacy clients use an exact field allowlist. Only a negotiated, current Runtime view may
+ * read the added reason, and only in the Host's canonical diagnostic shape. */
+export function projectRuntimeFailureMessage(message: string, admissionReasonRuntime?: string): string {
+  const envelope = readEnvelope(message);
+  if (!envelope || !Object.hasOwn(envelope.data, "admissionReason")) return message;
+  const { admissionReason, ...legacy } = envelope.data;
+  const prefix = message.slice(0, envelope.startOfBody - FAILURE_MARKER.length);
+  if (admissionReasonRuntime === legacy.runtime && (!prefix || /^\[[a-z][a-z0-9_-]{0,63} error\] $/u.test(prefix))
+    && envelope.endOfBody === message.length && validRuntimeAdmissionReason(legacy.runtime, legacy.kind, admissionReason)) return message;
+  return message.slice(0, envelope.startOfBody) + JSON.stringify(legacy) + message.slice(envelope.endOfBody);
 }

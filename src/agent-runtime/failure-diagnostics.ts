@@ -1,6 +1,6 @@
 import { runtimeErrorFirstLine } from "../security/runtime-error.js";
 import { expandedExtensionsIsolation } from "./expanded-isolation.js";
-import { RUNTIME_FAILURE_KINDS, type RuntimeFailureKind } from "./failure-envelope.js";
+import { RUNTIME_FAILURE_KINDS, validRuntimeAdmissionReason, type RuntimeAdmissionReason, type RuntimeFailureKind } from "./failure-envelope.js";
 export { RUNTIME_FAILURE_KINDS, type RuntimeFailureKind } from "./failure-envelope.js";
 export interface RuntimeFailureContext {
   runtime: "codex" | "claude" | "opencode" | "pi" | "gemini" | "kimi" | "copilot" | "cursor" | "grok";
@@ -24,6 +24,7 @@ export interface RuntimeFailureDiagnostic extends RuntimeFailureContext, Partial
   extensionsIsolation?: "inherited";
   errorFirstLine?: string;
   kind: RuntimeFailureKind;
+  admissionReason?: RuntimeAdmissionReason;
   elapsedMs: number;
   retryAtMs: number;
   consecutiveFailures: number;
@@ -84,7 +85,7 @@ const MAX_DATE_MS = 8_640_000_000_000_000;
 
 /** Whitelist projection: only closed metadata and a redacted first native error line may be copied. */
 export function runtimeFailureMessage(input: RuntimeFailureContext & {
-  kind: RuntimeFailureKind; elapsedMs: number; retryAtMs?: number; consecutiveFailures?: number; errorFirstLine?: string; rpc?: RuntimeRpcDiagnostic;
+  kind: RuntimeFailureKind; admissionReason?: RuntimeAdmissionReason; elapsedMs: number; retryAtMs?: number; consecutiveFailures?: number; errorFirstLine?: string; rpc?: RuntimeRpcDiagnostic;
 }): string {
   if (!["codex", "claude", "opencode", "pi", "gemini", "kimi", "copilot", "cursor", "grok"].includes(input.runtime)) throw new Error("Invalid diagnostic runtime");
   const diagnostic: RuntimeFailureDiagnostic = {
@@ -93,6 +94,7 @@ export function runtimeFailureMessage(input: RuntimeFailureContext & {
     ...(runtimeErrorFirstLine(input.errorFirstLine) ? { errorFirstLine: runtimeErrorFirstLine(input.errorFirstLine) } : {}),
     ...(input.runtime === "kimi" || expandedExtensionsIsolation(input.runtime) ? { extensionsIsolation: "inherited" as const } : {}),
     kind: knownKind(input.kind) ? input.kind : "runtime_failed",
+    ...(validRuntimeAdmissionReason(input.runtime, input.kind, input.admissionReason) ? { admissionReason: input.admissionReason } : {}),
     version: safeRuntimeVersion(input.version),
     loginSource: input.loginSource === "host" || input.loginSource === "isolated" ? input.loginSource : "unknown",
     homeMatchesAccount: typeof input.homeMatchesAccount === "boolean" ? input.homeMatchesAccount : null,
