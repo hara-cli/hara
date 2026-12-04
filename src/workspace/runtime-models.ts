@@ -388,7 +388,7 @@ export class WorkspaceRuntimeModels {
     this.bound(runtimeId);
     const selected = models.find(value => value.id === row?.selectedModelId);
     return { runtimeId, ...(runtimeId === "gemini" || runtimeId === "kimi" || runtimeId === "agy" ? { source: "documented" as const, sourceURL: runtimeId === "gemini"
-      ? "https://geminicli.com/docs/cli/model/" : runtimeId === "kimi" ? "https://moonshotai.github.io/kimi-code/en/configuration/providers.html" : "https://antigravity.google/docs/cli/reference.md" } : {}), ...(["copilot", "cursor", "grok"].includes(runtimeId) ? { source: runtimeId === "cursor" ? "live" as const : "documented" as const, sourceUrl: EXPANDED_MODEL_SOURCES[runtimeId as keyof typeof EXPANDED_MODEL_SOURCES] } : {}), revision: row?.revision ?? 0, selectedModelId: row?.selectedModelId ?? null,
+      ? "https://geminicli.com/docs/cli/model/" : runtimeId === "kimi" ? "https://moonshotai.github.io/kimi-code/en/configuration/providers.html" : "https://antigravity.google/docs/cli/reference" } : {}), ...(["copilot", "cursor", "grok"].includes(runtimeId) ? { source: runtimeId === "cursor" ? "live" as const : "documented" as const, sourceUrl: EXPANDED_MODEL_SOURCES[runtimeId as keyof typeof EXPANDED_MODEL_SOURCES] } : {}), revision: row?.revision ?? 0, selectedModelId: row?.selectedModelId ?? null,
       selectedEffort: row && Object.hasOwn(row, "selectedEffort") ? row.selectedEffort ?? null
         : runtimeId === "opencode" ? null : defaultEffortForLevels(selected?.supportedReasoningEfforts), models };
   }

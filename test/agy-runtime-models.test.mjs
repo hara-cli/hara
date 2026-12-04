@@ -96,7 +96,8 @@ test("WorkspaceRuntimeModels: agy exposes CLI default before/after confirmation,
   const listed = await models.list("agy");
   assert.equal(listed.runtimeId, "agy");
   assert.equal(listed.source, "documented");
-  assert.equal(listed.sourceURL, "https://antigravity.google/docs/cli/reference.md");
+  assert.equal(listed.sourceURL, "https://antigravity.google/docs/cli/reference");
+  assert.equal(new URL(listed.sourceURL).protocol, "https:");
   assert.equal(listed.selectedModelId, null);
   assert.equal(listed.selectedEffort, null);
   assert.equal(listed.revision, 0);
@@ -122,7 +123,7 @@ test("WorkspaceRuntimeModels: agy exposes CLI default before/after confirmation,
   assert.deepEqual(explicitLaunch, { modelId: "default", effort: null, effortSource: "default" });
 });
 
-test("attachWorkspaceRuntimeModel accepts agy and rejects duplicate attachment",
+test("attachWorkspaceRuntimeModel refuses agy because agy runs native ACP directly without Host model transport",
   { skip: process.platform !== "darwin" }, async (t) => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "hara-agy-attach-")));
     t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -201,7 +202,6 @@ test("attachWorkspaceRuntimeModel accepts agy and rejects duplicate attachment",
     });
     try {
       const execute = async () => ({ text: "ok", toolUses: [], stopReason: "end_turn" });
-      attachWorkspaceRuntimeModel(permit, options, "agy", execute);
       assert.throws(
         () => attachWorkspaceRuntimeModel(permit, options, "agy", execute),
         /unavailable or already attached/,
