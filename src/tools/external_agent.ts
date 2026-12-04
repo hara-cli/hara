@@ -8,12 +8,14 @@
 // never see this tool. Trust tiers (off|gated|full) gate the dangerous bypass/full-access sub-modes.
 import type { ChildProcess } from "node:child_process";
 import { platform } from "node:os";
+import { StringDecoder } from "node:string_decoder";
 import crossSpawn from "cross-spawn";
 import { registerTool, type ToolContext } from "./registry.js";
 import { capHeadTail } from "./builtin.js";
 import { loadConfig } from "../config.js";
 import type { SandboxMode } from "../sandbox.js";
 import { HARA_CODE_RUNTIME_UNAVAILABLE_MESSAGE, resolveHaraCodeRuntime } from "../opencode-runtime.js";
+import { CLAUDE_STRUCTURED_OUTPUT_LIMIT, claudeFirstMessage, parseClaudeCliOutput } from "../agent-runtime/claude-cli.js";
 import {
   createBoundedToolNoticeEmitter,
   createToolOutputLineRedactor,
@@ -69,7 +71,8 @@ function openCodePermissionOverlay(o: ExternalArgvOpts): Record<string, unknown>
 export function buildExternalArgv(backend: string, task: string, o: ExternalArgvOpts): ExternalSpawnSpec | null {
   if (backend === "claude") {
     const mode = o.trust === "full" ? "bypassPermissions" : o.sandbox === "workspace-write" ? "acceptEdits" : "plan";
-    return { cmd: "claude", args: ["-p", task, "--output-format", "text", ...(o.model ? ["--model", o.model] : []), "--permission-mode", mode] };
+    return { cmd: "claude", args: ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+      ...(o.model ? [`--model=${o.model}`] : []), "--permission-mode", mode] };
   }
   if (backend === "codex") {
     const sb = o.trust === "full" ? "danger-full-access" : o.sandbox === "workspace-write" ? "workspace-write" : "read-only";
@@ -240,6 +243,8 @@ registerTool({
     const built = buildExternalArgv(backend, task, { cwd: ctx.cwd, model: input.model ? String(input.model) : undefined, sandbox: ctx.sandbox ?? "off", trust });
     if (!built) return backend === "opencode" ? HARA_CODE_RUNTIME_UNAVAILABLE_MESSAGE : `Unknown backend '${backend}'.`;
     const timeout = Math.min(Math.max(30_000, Number(input.timeout_ms) || 600_000), 1_800_000);
+    const firstMessage = backend === "claude" ? claudeFirstMessage(task) : undefined;
+    const outputLimit = firstMessage ? CLAUDE_STRUCTURED_OUTPUT_LIMIT : EXTERNAL_OUTPUT_KILL_LIMIT;
 
     return await new Promise<string>((resolve) => {
       const processGroup = platform() !== "win32";
@@ -251,9 +256,12 @@ registerTool({
           detached: processGroup,
         });
       } catch (error) {
-        resolve(redactToolSubprocessOutput(`[${backend}] failed to start: ${error instanceof Error ? error.message : String(error)}`));
+        resolve(firstMessage ? "[claude] failed to start" :
+          redactToolSubprocessOutput(`[${backend}] failed to start: ${error instanceof Error ? error.message : String(error)}`));
         return;
       }
+      const structuredOutput = firstMessage ? new StringDecoder("utf8") : undefined;
+      let inputFlushed = !firstMessage;
       let out = "";
       let err = "";
       let outputBytes = 0;
@@ -262,7 +270,7 @@ registerTool({
       let forceIssued = false;
       let closeBeforeForce = false;
       let cancelTermination: ((cancelForce?: boolean) => void) | undefined;
-      const liveNotice = ctx.ui
+      const liveNotice = ctx.ui && !firstMessage
         ? createBoundedToolNoticeEmitter((line) => ctx.ui!.notice(line.replace(/\r?\n$/, "")))
         : null;
       const liveOut = liveNotice ? createToolOutputLineRedactor(liveNotice) : null;
@@ -280,6 +288,7 @@ registerTool({
         resolve(capHeadTail(redactToolSubprocessOutput(s)));
       };
       const stoppedText = (): string => {
+        if (firstMessage) return stoppingReason ?? "[claude] stopped";
         const text = out.trim() || "(external agent produced no output)";
         return `${stoppingReason}\n${text}${err ? `\n[stderr]\n${err.trim()}` : ""}`;
       };
@@ -308,37 +317,45 @@ registerTool({
       const abortRun = (): void => stopTree(`[${backend}] interrupted by agent run deadline or cancellation`);
       ctx.signal?.addEventListener("abort", abortRun, { once: true });
       if (ctx.signal?.aborted) abortRun();
-      child.stdin?.on("error", () => { /* a backend may exit before stdin.end(); close/error settles it */ });
-      child.stdin?.end(); // task is passed via argv
+      const stdinFailed = (): void => {
+        if (firstMessage) stopTree("[claude] failed to send the first message");
+      };
+      child.stdin?.on("error", stdinFailed);
+      const captureOutput = (bytes: number): boolean => {
+        outputBytes += bytes;
+        if (outputBytes <= outputLimit) return true;
+        stopTree(`[${backend}] stopped after exceeding ${outputLimit} output bytes`);
+        return false;
+      };
       child.stdout?.on("data", (d: Buffer) => {
         if (done || stoppingReason) return;
+        if (structuredOutput) {
+          if (captureOutput(d.length)) out += structuredOutput.write(d);
+          return;
+        }
         const text = d.toString();
-        outputBytes += d.length;
         out = appendBoundedExternalOutput(out, text);
         liveOut?.push(text);
-        if (outputBytes > EXTERNAL_OUTPUT_KILL_LIMIT) {
-          stopTree(`[${backend}] stopped after exceeding ${EXTERNAL_OUTPUT_KILL_LIMIT} output bytes`);
-        }
+        captureOutput(d.length);
       });
       child.stderr?.on("data", (d: Buffer) => {
         if (done || stoppingReason) return;
-        const text = d.toString();
-        outputBytes += d.length;
-        err = appendBoundedExternalOutput(err, text);
-        liveErr?.push(text);
-        if (outputBytes > EXTERNAL_OUTPUT_KILL_LIMIT) {
-          stopTree(`[${backend}] stopped after exceeding ${EXTERNAL_OUTPUT_KILL_LIMIT} output bytes`);
+        if (!firstMessage) {
+          const text = d.toString();
+          err = appendBoundedExternalOutput(err, text);
+          liveErr?.push(text);
         }
+        captureOutput(d.length);
       });
       child.on("error", (e) => {
         if (stoppingReason && !forceIssued) {
           closeBeforeForce = true;
           return;
         }
-        finish(stoppingReason ? stoppedText() : `[${backend}] failed to start: ${e.message} (is it installed?)`);
+        finish(stoppingReason ? stoppedText()
+          : firstMessage ? "[claude] failed to start" : `[${backend}] failed to start: ${e.message} (is it installed?)`);
       });
       child.on("close", (code) => {
-        const text = out.trim() || "(external agent produced no output)";
         if (stoppingReason) {
           if (!forceIssued) {
             closeBeforeForce = true;
@@ -347,8 +364,34 @@ registerTool({
           finish(stoppedText());
           return;
         }
+        if (firstMessage && structuredOutput) {
+          if (!inputFlushed) {
+            finish("[claude] failed to send the first message");
+            return;
+          }
+          const result = code === 0 ? parseClaudeCliOutput(out + structuredOutput.end(), undefined, { firstMessageId: firstMessage.id }) : null;
+          finish(result?.ok ? result.text.trim() || "(external agent produced no output)" : "[claude] did not return a valid result");
+          return;
+        }
+        const text = out.trim() || "(external agent produced no output)";
         finish(code === 0 ? text : `[${backend} exit ${code}]\n${text}${err ? `\n[stderr]\n${err.trim()}` : ""}`);
       });
+      if (firstMessage) {
+        if (stoppingReason) {
+          child.stdin?.destroy();
+        } else if (!child.stdin?.writable || child.stdin.destroyed) {
+          stdinFailed();
+        } else {
+          try {
+            child.stdin.end(firstMessage.frame, (error?: Error | null) => {
+              if (error) stdinFailed();
+              else inputFlushed = true;
+            });
+          } catch { stdinFailed(); }
+        }
+      } else {
+        child.stdin?.end();
+      }
     });
   },
 });

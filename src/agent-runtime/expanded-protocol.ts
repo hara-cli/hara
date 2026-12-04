@@ -110,13 +110,11 @@ export function parseExpandedRun(id: "copilot" | "cursor", result: ExternalComma
   return { text: (assembled || deltas).trim(), completed: true, tools, failure: null };
 }
 export function expandedCliArgs(input: { id: ExpandedRuntimeId; prompt: string; model: string | null; effort: string | null;
-  fullProtected: boolean; mcpConfigPath?: string;
+  fullProtected: boolean;
   /** True only inside the macOS Seatbelt boundary. Defaults to the Host platform (decision B). */
   osWriteSandbox?: boolean }): string[] {
   const model = input.model ? ["--model", input.model] : [];
-  if (input.id === "copilot") return ["-p", input.prompt, "--output-format", "json", "--no-auto-update", ...(input.fullProtected ? ["--allow-all-tools", "--allow-all-paths"] : ["--allow-tool=read", "--allow-tool=hara", "--deny-tool=write", "--deny-tool=shell"]),
-    ...model, ...(input.effort ? ["--effort", input.effort] : []),
-    ...(input.mcpConfigPath ? ["--additional-mcp-config=@" + input.mcpConfigPath] : [])];
+  if (input.id === "copilot") throw new Error("runtime_permission_denied");
   if (input.effort) throw new Error("invalid_model");
   if (input.id === "cursor") return ["--print", "--output-format", "stream-json", ...(input.fullProtected ? ["--force"] : ["--mode", "ask"]),
     // Cursor's own sandbox is disabled only where the outer Seatbelt boundary governs; elsewhere keep its default.

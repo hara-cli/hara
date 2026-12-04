@@ -3213,9 +3213,11 @@ async function runAgentInner(
       }
       const approvalKind = approvalKindForOperation(operation);
       const preview = redactToolSubprocessOutput(
-        String(input.path ?? input.command ?? input.pattern ?? input.url ?? input.task ?? input.server ?? "")
-          .replace(/\s+/g, " ")
-          .trim(),
+        tool.name === "external_agent" && typeof input.task === "string"
+          ? input.task.trim()
+          : String(input.path ?? input.command ?? input.pattern ?? input.url ?? input.task ?? input.server ?? "")
+            .replace(/\s+/g, " ")
+            .trim(),
       );
       // Command rules apply only to the concrete shell tool. Input-level traits independently answer whether
       // this exact operation mutates state; an allow rule must never turn a mutation into an investigation.

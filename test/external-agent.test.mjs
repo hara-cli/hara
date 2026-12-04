@@ -103,8 +103,8 @@ test("external_agent re-probes a CLI installed after a miss in the same Serve pr
     writeCommand(
       bin,
       "claude",
-      "if [ \"$1\" = \"--version\" ]; then exit 0; fi\nprintf 'installed-now\\n'",
-      "if \"%~1\" == \"--version\" exit /b 0\necho installed-now",
+      "if [ \"$1\" = \"--version\" ]; then exit 0; fi\nIFS= read -r request || exit 1\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"installed-now\"}'",
+      "if \"%~1\" == \"--version\" exit /b 0\nset /p request=\necho {\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"installed-now\"}",
     );
     const unrelatedProbe = join(home, "codex-was-probed");
     writeCommand(
@@ -131,7 +131,8 @@ test("external_agent re-probes a CLI installed after a miss in the same Serve pr
 
 test("buildExternalArgv: claude permission-mode maps from sandbox/trust", () => {
   const plan = buildExternalArgv("claude", "do x", { cwd: "/w", sandbox: "read-only", trust: "gated" });
-  assert.deepEqual(plan, { cmd: "claude", args: ["-p", "do x", "--output-format", "text", "--permission-mode", "plan"] });
+  assert.deepEqual(plan, { cmd: "claude", args: ["-p", "--input-format", "stream-json", "--output-format", "stream-json",
+    "--verbose", "--permission-mode", "plan"] });
 
   const edits = buildExternalArgv("claude", "do x", { cwd: "/w", sandbox: "workspace-write", trust: "gated" });
   assert.equal(edits.args.at(-1), "acceptEdits");
@@ -140,7 +141,96 @@ test("buildExternalArgv: claude permission-mode maps from sandbox/trust", () => 
   assert.equal(full.args.at(-1), "bypassPermissions"); // dangerous mode only at trust=full
 
   const withModel = buildExternalArgv("claude", "t", { cwd: "/w", sandbox: "off", trust: "gated", model: "claude-opus-4-8" });
-  assert.ok(withModel.args.includes("--model") && withModel.args.includes("claude-opus-4-8"));
+  assert.ok(withModel.args.includes("--model=claude-opus-4-8"));
+});
+
+test("Claude delegation writes one literal frame and only returns a valid terminal result", { timeout: 20_000 }, async t => {
+  const project = mkdtempSync(join(tmpdir(), "hara-claude-delegation-"));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const attempts = join(project, "attempts.jsonl");
+  const fixture = join(project, "cli.mjs");
+  writeFileSync(fixture, [
+    "import { appendFileSync, closeSync } from 'node:fs';",
+    "import { setTimeout } from 'node:timers/promises';",
+    "const args = process.argv.slice(2);",
+    "const log = data => appendFileSync(" + JSON.stringify(attempts) + ", JSON.stringify(data) + '\\n');",
+    "if (args[0] === '--version') { log({ version: true }); process.exit(0); }",
+    "const variant = args.find(arg => arg.startsWith('--model=')).slice('--model='.length);",
+    "if (variant === 'closed') { log({ variant, pid: process.pid }); closeSync(0); await new Promise(r => { setInterval(r, 60_000); }); }",
+    "const input = []; for await (const chunk of process.stdin) input.push(chunk);",
+    "const bytes = Buffer.concat(input).toString('utf8');",
+    "const lines = bytes.split('\\n');",
+    "const frame = JSON.parse(lines[0]); log({ variant, args, lines: lines.length, frame });",
+    "const emit = value => process.stdout.write(JSON.stringify(value) + '\\n');",
+    "emit({ type: 'system', subtype: 'init', session_id: 'claude-fixture' });",
+    "emit({ type: 'assistant', session_id: 'claude-fixture', message: { content: [{ type: 'thinking', thinking: 'PRIVATE_REASONING' }, { type: 'text', text: 'PRIVATE_PARTIAL' }] } });",
+    "process.stderr.write('PRIVATE_STDERR\\n');",
+    "if (variant === 'overflow') process.stdout.write('x'.repeat(2 * 1024 * 1024) + '\\n');",
+    "if (variant === 'error') emit({ type: 'result', session_id: 'claude-fixture', subtype: 'error_during_execution', is_error: true, result: 'PRIVATE_ERROR' });",
+    "else {",
+    "  const result = Buffer.from(JSON.stringify({ type: 'result', session_id: 'claude-fixture', subtype: 'success', is_error: false, result: '完成 🚪' }) + '\\n');",
+    "  const middle = result.indexOf(Buffer.from('🚪')) + 1;",
+    "  process.stdout.write(result.subarray(0, middle));",
+    "  await setTimeout(15);",
+    "  process.stdout.write(result.subarray(middle));",
+    "}",
+  ].join("\n"));
+  writeCommand(project, "claude", "exec " + JSON.stringify(process.execPath) + " " + JSON.stringify(fixture) + ' "$@"',
+    cmdPath(process.execPath) + " " + cmdPath(fixture) + " %*");
+  const previous = { PATH: process.env.PATH, PATHEXT: process.env.PATHEXT, HARA_EXTERNAL_AGENT_TRUST: process.env.HARA_EXTERNAL_AGENT_TRUST };
+  process.env.PATH = project;
+  process.env.HARA_EXTERNAL_AGENT_TRUST = "gated";
+  if (process.platform === "win32") process.env.PATHEXT = ".COM;.EXE;.BAT;.CMD";
+  t.after(() => {
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  const live = [];
+  const ctx = { cwd: project, sandbox: "read-only", ask: async () => true, ui: { notice: line => live.push(line) } };
+  const tool = getTool("external_agent");
+  const task = "Write to @teammate as text.\nKeep the second line. 🚪";
+  const base = { task, backend: "claude" };
+  const prompts = [];
+  const deniedHistory = [{ role: "user", content: "Delegate the reviewed task." }];
+  await runAgent(deniedHistory, {
+    provider: providerWithToolUses([{ id: "delegate", name: "external_agent", input: { ...base, path: "unrelated-preview" } }]),
+    ctx,
+    approval: "full-auto",
+    async confirm(question) { prompts.push(question); return false; },
+    extraTools: [{ ...tool, visibility: "eager" }],
+    quiet: true,
+    hooks: false,
+  });
+  assert.equal(prompts.length, 1);
+  assert.ok(prompts[0].includes(task), "approval must show the complete delegated task");
+  assert.doesNotMatch(prompts[0], /unrelated-preview/);
+  assert.match(JSON.stringify(deniedHistory), /User denied this action/);
+  const preCancelled = await tool.run(base, { ...ctx, signal: AbortSignal.abort() });
+  assert.match(preCancelled, /cancelled before execution/);
+  assert.equal(existsSync(attempts), false);
+
+  assert.equal(await tool.run({ ...base, model: "ok" }, ctx), "完成 🚪");
+  assert.equal(await tool.run({ ...base, model: "error" }, ctx), "[claude] did not return a valid result");
+  assert.equal(await tool.run({ ...base, model: "overflow" }, ctx), "[claude] stopped after exceeding 2097152 output bytes");
+  if (process.platform !== "win32") {
+    assert.equal(await tool.run({ ...base, task: "x".repeat(1024 * 1024), model: "closed" }, ctx), "[claude] failed to send the first message");
+  }
+  assert.deepEqual(live, []);
+  const rows = readFileSync(attempts, "utf8").trim().split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(rows.map(row => row.variant ?? "version"), ["version", "ok", "error", "overflow", ...(process.platform === "win32" ? [] : ["closed"])]);
+  for (const row of rows.filter(row => row.frame)) {
+    assert.deepEqual(row.args, ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+      "--model=" + row.variant, "--permission-mode", "plan"]);
+    assert.equal(row.lines, 2, "one newline-delimited frame and EOF");
+    assert.equal(row.frame.client_composed, true);
+    assert.equal(row.frame.type, "user");
+    assert.equal(row.frame.parent_tool_use_id, null);
+    assert.deepEqual(row.frame.message, { role: "user", content: task });
+  }
+  const closed = rows.find(row => row.variant === "closed");
+  if (closed) assert.throws(() => process.kill(closed.pid, 0), { code: "ESRCH" });
 });
 
 test("buildExternalArgv: codex --sandbox maps from sandbox/trust, --cd = cwd", () => {

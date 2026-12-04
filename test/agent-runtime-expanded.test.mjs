@@ -16,14 +16,20 @@ import { SEATBELT } from "./helpers/platform-tier.mjs";
 const ids = ["copilot", "cursor", "grok"], endpoint = { url: "http://127.0.0.1:1/mcp", env: { HARA_WORKSPACE_MCP_TOKEN: "a".repeat(64) } };
 const result = frames => ({ ok: true, stdout: frames.map(value => JSON.stringify(value)).join("\n"), code: 0, timedOut: false });
 function root(t) { const dir = mkdtempSync(join(tmpdir(), "hara-runtime-b-")); t.after(() => rmSync(dir, { recursive: true, force: true })); return dir; }
-for (const id of ids) test(id + " has an explicit ID and full parameters require a protected launch", async () => {
+test("Copilot has an explicit ID but cannot build old argv in either tier", () => {
+  assert.ok(AGENT_RUNTIME_IDS.includes("copilot"));
+  for (const fullProtected of [false, true]) {
+    assert.throws(() => expandedCliArgs({ id: "copilot", prompt: "fixture", model: null, effort: null, fullProtected }),
+      { message: "runtime_permission_denied" });
+  }
+});
+for (const id of ["cursor", "grok"]) test(id + " has an explicit ID and full parameters require a protected launch", async () => {
   assert.ok(AGENT_RUNTIME_IDS.includes(id));
   const controlled = expandedCliArgs({ id, prompt: "fixture", model: null, effort: null, fullProtected: false });
   for (const flag of ["--allow-all-tools", "--allow-all-paths", "--force", "--always-approve"]) assert.equal(controlled.includes(flag), false);
   await assert.rejects(unavailableExpandedProtection(), /permission/);
-  const args = expandedCliArgs({ id, prompt: "fixture", model: null, effort: null, fullProtected: true, mcpConfigPath: "/fixture/mcp.json" });
+  const args = expandedCliArgs({ id, prompt: "fixture", model: null, effort: null, fullProtected: true });
   for (const forbidden of ["login", "--reauth", "--resume", "--continue"]) assert.equal(args.includes(forbidden), false);
-  if (id === "copilot") { assert.ok(args.includes("--allow-all-tools")); assert.ok(args.includes("--allow-all-paths")); assert.ok(args.includes("--additional-mcp-config=@/fixture/mcp.json")); }
   if (id === "cursor") { assert.ok(args.includes("--force")); assert.ok(args.includes("--approve-mcps")); for (const launch of [args, controlled]) {
     // Decision B: Cursor's own sandbox is disabled only inside Seatbelt; without it the flag is omitted (Cursor default).
     if (SEATBELT) assert.equal(launch[launch.indexOf("--sandbox") + 1], "disabled"); else assert.equal(launch.includes("--sandbox"), false);

@@ -14,7 +14,7 @@ import { runtimeProxyFailure } from "../security/runtime-proxy.js";
 import { redactToolSubprocessOutput } from "../security/subprocess-env.js";
 import type { ExpandedRuntimeId } from "./expanded-models.js";
 import { expandedCliArgs, grokPermissionResult, grokUpdate, parseExpandedRun } from "./expanded-protocol.js";
-import { overlayCursorMcpConfig, writeCopilotMcpConfig } from "./expanded-mcp-config.js";
+import { overlayCursorMcpConfig } from "./expanded-mcp-config.js";
 import { unavailableExpandedProtection, type ExpandedRuntimeProtection, type PreflightExpandedRuntimeProtection, type ProtectedExpandedRuntime } from "./expanded-protection.js";
 
 const object = (value: unknown): Record<string, unknown> | null =>
@@ -99,6 +99,9 @@ export function expandedCliDriver(id: ExpandedRuntimeId, installer: WorkspaceRun
     const assertCurrent = () => assertWorkspaceRunAdmission(permit, options, id);
     assertCurrent();
     if (options.signal?.aborted) return { status: "error", error: "Expanded Runtime execution cancelled" };
+    if (id === "copilot") return { status: "error", error: runtimeFailureMessage({
+      ...installer.failureContext(id), kind: "runtime_permission_denied", elapsedMs: 0,
+    }) };
     if (!models) return { status: "error", error: "Expanded Runtime model inventory unavailable" };
     const resolved = installer.resolveBound(id);
     const diagnostic = (kind: Parameters<typeof runtimeFailureMessage>[0]["kind"]) => ({
@@ -137,9 +140,8 @@ export function expandedCliDriver(id: ExpandedRuntimeId, installer: WorkspaceRun
           if (id === "cursor") config = overlayCursorMcpConfig(options.ctx.cwd, endpoint);
           protection = await protect({ runtimeId: id, options, command: current.command, env, installer, resolved: current });
           protection.assertCurrent();
-          if (id === "copilot") config = writeCopilotMcpConfig(protection.temporaryDirectory, endpoint);
           const args = expandedCliArgs({ id, prompt, model: selection.modelId, effort: selection.effort,
-            fullProtected: protection.fullProtected, ...(id === "copilot" && config ? { mcpConfigPath: config.path } : {}) });
+            fullProtected: protection.fullProtected });
           const recordSuccessfulUse = installer.captureSuccessfulUse(id, current.command);
           let result: ExternalCommandCaptureResult;
           if (id === "grok") { result = await grokTurn({ command: current.command, env, cwd: options.ctx.cwd, args, prompt,

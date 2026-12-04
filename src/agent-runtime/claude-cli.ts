@@ -3,6 +3,8 @@ import type { NormalizedNativeRuntimeEvent } from "./execution-policy.js";
 import { exact, plain, UUID } from "../workspace/local-state.js";
 import { classifyClaudeProviderFailure, claudeHttpStatus, type ClaudeProviderFailure } from "./claude-outcome.js";
 
+export const CLAUDE_STRUCTURED_OUTPUT_LIMIT = 2 * 1024 * 1024;
+
 export function claudeRestrictedSettingsArgs(): string[] {
   return ["--setting-sources", "", "--settings", JSON.stringify({ disableAllHooks: true, sandbox: { enabled: false } })];
 }
@@ -56,7 +58,7 @@ export function parseClaudeCliOutput(output: string,
   observe?: (event: NormalizedNativeRuntimeEvent) => void,
   options: { hostLoginUndetected?: boolean; resetUnitsVerified?: boolean; firstMessageId?: string; now?: number } = {}): ClaudeOutput {
   const failed = (): ClaudeOutput => ({ ok: false, text: "" });
-  if (Buffer.byteLength(output) > 2 * 1024 * 1024) return failed();
+  if (Buffer.byteLength(output) > CLAUDE_STRUCTURED_OUTPUT_LIMIT) return failed();
   let terminal: Record<string, unknown> | undefined, session: string | undefined, initialized = false, frames = 0, commandCompleted = false;
   let assistantError: unknown, assistantStatus: number | null = null, rateLimit: unknown, conflictingError = false;
   const calls = new Map<string, NormalizedNativeRuntimeEvent>();

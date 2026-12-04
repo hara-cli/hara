@@ -193,6 +193,22 @@ async function fixture(t, id, kind = "main", mode = "ok", tier = DEFAULT_TIER) {
 export function registerExpandedRuntimeIntegration(selected) {
   assert.ok(["copilot", "cursor", "grok"].includes(selected));
 
+  if (selected === "copilot") {
+    for (const tier of ["controlled", "full-protected"]) for (const kind of ["main", "colleague"]) {
+      test("Copilot " + tier + " " + kind + " is refused before model selection or process launch", async t => {
+        const f = await fixture(t, "copilot", kind, "ok", tier);
+        f.models.launchSelection = async () => assert.fail("Copilot must not select a model");
+        const result = await f.run(async () => assert.fail("Copilot must not prepare a process wrapper"));
+        assert.equal(result.status, "error");
+        assert.match(result.error, /runtime_permission_denied/);
+        assert.equal(fs.existsSync(f.argv), false);
+        assert.deepEqual(f.state(), { calls: 0, wrapped: 0, closed: 0, collected: 0, owned: 0, drained: 0 });
+        assert.equal(f.installer.list().options.find(row => row.runtimeId === "copilot").versionStatus.lastSuccessfulVersion, null);
+      });
+    }
+    return;
+  }
+
 if (selected === "grok") test("Grok ACP through the protected run adapter records a native step and a separate governed MCP call", async t => {
   const f = await fixture(t, "grok", "main", "trace-native"), result = await f.run(f.testProtector);
   assert.equal(result.status, "completed", result.error);
@@ -215,12 +231,7 @@ for (const id of [selected]) for (const kind of ["main", "colleague"])
     const version = f.installer.list().options.find(row => row.runtimeId === id).versionStatus;
     assert.equal(version.lastSuccessfulVersion, "1.2.3"); assert.equal(version.compatibility, "previously_succeeded");
   });
-if (selected === "copilot") test("a missing common protector cannot start a full CLI process", async t => {
-  const f = await fixture(t, "copilot"), result = await f.run(async () => { throw new Error("runtime_permission_denied"); });
-  assert.equal(result.status, "error"); assert.equal(fs.existsSync(f.argv), false); assert.equal(f.state().calls, 0);
-  assert.match(result.error, /runtime_permission_denied/);
-});
-for (const [id, mode] of [["copilot", "terminal-error"], ["grok", "foreign-permission"], ["grok", "no-mcp"], ["grok", "native-schedule"]].filter(([id]) => id === selected))
+for (const [id, mode] of [["grok", "foreign-permission"], ["grok", "no-mcp"], ["grok", "native-schedule"]].filter(([id]) => id === selected))
   // The grok permission/schedule frames are emitted only by a full-tier session (the fake mirrors the native CLI).
   test(id + " " + mode + " cannot record a successful version or leak a raw account error", { skip: id === "grok" && mode !== "no-mcp" ? FULL_TIER_SKIP : false }, async t => {
     const f = await fixture(t, id, "main", mode, id === "grok" && mode !== "no-mcp" ? "full-protected" : DEFAULT_TIER), result = await f.run(f.testProtector);
