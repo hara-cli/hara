@@ -8,6 +8,7 @@ import { MemoryCredentialVault } from "../../dist/workspace/credential-vault.js"
 import { createJsonCliExecutionPolicy } from "../../dist/agent-runtime/json-cli-policy.js";
 import { SYNTHETIC_CONNECTION } from "../../dist/workspace/synthetic-provider.js";
 import { DEFAULT_TIER } from "./platform-tier.mjs";
+import { nativePromptText } from "./native-prompt-text.mjs";
 
 export async function jsonCliFixture(t, id, { mode = "list", protectedFactory = true, productionPolicy = false, bind = true, recordReceipt = true, tier = DEFAULT_TIER, helpFailure = false, defaultLayout = false, onLiveTrace } = {}) {
   const root = fs.realpathSync.native(fs.mkdtempSync(join(tmpdir(), `hara-${id}-fixture-`))), account = join(root, "account"); fs.mkdirSync(join(account, ".local/bin"), { recursive: true, mode: 0o700 });
@@ -57,6 +58,7 @@ const metadata = { runtime, pid: process.pid, home: process.env.HOME, cwd: proce
   yolo: protocol ? protocol.mode === 'auto' : args.includes('--yolo'), plan: protocol ? protocol.mode === 'plan' : args.includes('--plan'), tokenPresent: !!token, tokenInArgv: args.some(value => token && value.includes(token)), wrapped: process.env.HARA_SYNTHETIC_POLICY_WRAP === 'yes',
   mcpNames: Object.keys(config.mcpServers), url, proxy: !!process.env.HTTP_PROXY, noProxy: process.env.NO_PROXY || '' };
 if (protocol) metadata.priorPlanInPrompt = protocol.priorPlanInPrompt;
+if (protocol?.literalPrompt) metadata.literalPrompt = protocol.literalPrompt;
 if (runtime === 'gemini') {
  if (config.hooksConfig?.enabled !== false || config.skills?.enabled !== false || config.tools?.discoveryCommand !== '' || config.tools?.callCommand !== '' || config.tools?.sandbox !== false
    || !config.tools.core.includes('run_shell_command') || config.tools.core.some(name => /background|cron|schedule|agent/i.test(name)) || args[args.indexOf('--extensions') + 1] !== 'none') throw Error('fixture isolation config absent');
@@ -162,7 +164,19 @@ else {
   else if(request.method==='session/new') { const server=request.params.mcpServers[0];config={mcpServers:{hara:{url:server.url}}}; answer({sessionId:'fixture-session',modes:{availableModes:[{id:'auto'},{id:'plan'}],currentModeId:'default'}}); }
   else if(request.method==='session/set_mode') {protocol.mode=request.params.modeId;answer({});}
   else if(request.method==='session/set_config_option') {protocol.model=request.params.value;answer({configOptions:[]});}
-  else if(request.method==='session/prompt') {try {protocol.priorPlanInPrompt=JSON.stringify(request.params.prompt).includes('KIMI_PLAN_FIXTURE');await executeFixture(config,protocol);if(protocol.failure) console.log(JSON.stringify({jsonrpc:'2.0',id:request.id,error:{code:-32000,...protocol.failure}}));else answer({stopReason:'end_turn'});}catch {process.stderr.write('fixture MCP failed\\n');process.exit(1);}}
+  else if(request.method==='session/prompt') {
+   try {
+    const blocks = request.params.prompt;
+    protocol.priorPlanInPrompt = JSON.stringify(blocks).includes('KIMI_PLAN_FIXTURE');
+    if (mode === 'literal-prompt') protocol.literalPrompt = {
+      types: blocks.map(block => block.type), literalUser: blocks[0]?.text?.includes(${JSON.stringify(nativePromptText)}),
+      promptInArgv: args.some(arg => arg.includes('@teammate')),
+    };
+    await executeFixture(config,protocol);
+    if (protocol.failure) console.log(JSON.stringify({jsonrpc:'2.0',id:request.id,error:{code:-32000,...protocol.failure}}));
+    else answer({stopReason:'end_turn'});
+   } catch {process.stderr.write('fixture MCP failed\\n');process.exit(1);}
+  }
  });
 }
 

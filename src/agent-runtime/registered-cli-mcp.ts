@@ -171,6 +171,8 @@ export function createRegisteredCliMcpTurn(input: {
   takeUsage?(): TurnResult["usage"];
   /** Explicit Host follow-up after a successful, physically drained native turn. At most once per run. */
   prepareContinuation?(): Promise<void>;
+  /** Engines without a verified literal input mode reject an at sign anywhere in the assembled prompt. */
+  atReferenceBlockReason?(): string;
   launch(endpoint: WorkspaceMcpEndpoint, prompt: string, activity: () => void, args: TurnArgs): Promise<ExternalCommandCaptureResult>;
 }) {
   const stopped = new AbortController();
@@ -211,6 +213,17 @@ export function createRegisteredCliMcpTurn(input: {
       }
       tools = args.tools; activity = args.onActivity; preview = args.onAssistantPreview; publicPlan = args.onPublicPlan; flush(args.history, args);
       if (!physical) {
+        const prompt = input.prompt?.(args) ?? [args.system, CLI_TOOL_GUIDANCE, ...args.history.map(message => message.role === "user" ? "User: " + message.content
+          : message.role === "assistant" ? "Assistant: " + message.text : "")]
+          .filter(Boolean).join("\n\n");
+        if (!prompt.trim() || prompt.length > 200_000 || args.history.some(message => message.role === "user" && message.images?.length)) {
+          await close(); return { text: "", toolUses: [], stop: "error", errorMsg: "Native Agent Runtime context is unsupported or too large" };
+        }
+        if (input.atReferenceBlockReason && prompt.normalize("NFKC").includes("@")) {
+          const errorMsg = input.atReferenceBlockReason();
+          await close();
+          return { text: "", toolUses: [], stop: "error", errorMsg };
+        }
         endpoint = await (input.createEndpoint ?? createWorkspaceMcpEndpoint)({ signal: AbortSignal.any([input.signal, stopped.signal]), assertCurrent: input.assertCurrent,
           bearerToken: input.bearerToken,
           tools: () => tools, call(name, parameters) {
@@ -229,12 +242,6 @@ export function createRegisteredCliMcpTurn(input: {
               const item = { call, resolve }; pending.set(call.id, item); queue.push(item); notify();
             });
           } });
-        const prompt = input.prompt?.(args) ?? [args.system, CLI_TOOL_GUIDANCE, ...args.history.map(message => message.role === "user" ? "User: " + message.content
-          : message.role === "assistant" ? "Assistant: " + message.text : "")]
-          .filter(Boolean).join("\n\n");
-        if (!prompt.trim() || prompt.length > 200_000 || args.history.some(message => message.role === "user" && message.images?.length)) {
-          await close(); return { text: "", toolUses: [], stop: "error", errorMsg: "Native Agent Runtime context is unsupported or too large" };
-        }
         physical = (async () => {
           try {
             const result = await input.launch(endpoint!, prompt, () => activity?.(), { ...args, onAssistantPreview: value => preview?.(value),

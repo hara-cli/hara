@@ -125,6 +125,7 @@ export function expandedCliDriver(id: ExpandedRuntimeId, installer: WorkspaceRun
       loginSource: "host", model: selection.modelId, effort: selection.effort, effortSource: selection.effortSource }); } catch { /* diagnostic metadata only */ }
     let successfulUse: (() => void) | undefined;
     const native = createRegisteredCliMcpTurn({ signal: options.signal!, assertCurrent, jsonEvents: false,
+      atReferenceBlockReason: id === "cursor" ? () => diagnostic("runtime_permission_denied").error : undefined,
       async launch(endpoint, prompt, activity) {
         const started = Date.now();
         let protection: ProtectedExpandedRuntime | undefined, config: { path: string; close(): void } | undefined;

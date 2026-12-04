@@ -36,6 +36,9 @@ export function jsonCliDriver(id: JsonCliRuntimeId, installer: WorkspaceRuntimeI
     let policy: JsonCliPolicyHandle | undefined, directory: string | undefined, success: (() => void) | undefined;
     let projectSettings: ReturnType<typeof overlayGeminiProjectSettings> | undefined;
     const native = createRegisteredCliMcpTurn({ signal: options.signal!, assertCurrent,
+      atReferenceBlockReason: id === "gemini" ? () => runtimeFailureMessage({
+        ...installer.failureContext(id), kind: "runtime_permission_denied", elapsedMs: 0,
+      }) : undefined,
       parseOutput: output => normalizeJsonCliOutput(id, output).turn,
       async launch(endpoint, prompt, activity, turn) {
         assertCurrent(); const started = Date.now();

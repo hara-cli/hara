@@ -5,6 +5,7 @@ import fs from "node:fs";
 import { createServer } from "node:net";
 import { jsonCliFixture } from "./helpers/json-cli-fixture.mjs";
 import { GEMINI_SKIP, OFF_MACOS_ONLY } from "./helpers/platform-tier.mjs";
+import { nativePromptText, nativePriorReply } from "./helpers/native-prompt-text.mjs";
 async function until(read) { const deadline = Date.now() + 10000; while (Date.now() < deadline) { const value = read(); if (value) return value; await new Promise(resolve => setTimeout(resolve, 20)); } throw Error("bounded JSON CLI fixture wait"); }
 for (const runtime of ["gemini"]) {
   test(`${runtime}: host binding, documented model source, MCP governor, stages and successful-version history`, { skip: GEMINI_SKIP }, async t => {
@@ -50,6 +51,27 @@ test("Gemini off macOS is refused explicitly before any native model process", {
 test("Gemini controlled adds plan, omits yolo and retains the outer policy before its MCP read", { skip: GEMINI_SKIP }, async t => {
   const f = await jsonCliFixture(t, "gemini", { tier: "controlled" }), sent = await f.send(); await f.host.wait(sent.runId);
   assert.equal(f.read().conversation.state, "completed"); assert.equal(f.meta().yolo, false); assert.ok(f.policyCalls.some(row => row.kind === "wrap"));
+});
+for (const tier of ["controlled", "full-protected"]) {
+  test("Gemini " + tier + " refuses a reference marker before preparing the native launch", { skip: GEMINI_SKIP }, async t => {
+    const f = await jsonCliFixture(t, "gemini", { tier });
+    const sent = await f.send(tier === "controlled" ? nativePromptText : nativePriorReply);
+    await f.host.wait(sent.runId);
+    const view = f.read();
+    assert.equal(view.conversation.state, "blocked");
+    assert.match(view.conversation.blockReason, /"kind":"runtime_permission_denied"/);
+    assert.equal(fs.existsSync(f.metaPath), false);
+    assert.deepEqual(f.policyCalls, []);
+    assert.equal(view.runtimes.options.find(row => row.runtimeId === "gemini").versionStatus.lastSuccessfulVersion, null);
+  });
+}
+test("Kimi sends the same reference-marker fixture in one ACP text block", async t => {
+  const f = await jsonCliFixture(t, "kimi", { mode: "literal-prompt", tier: "controlled" });
+  const sent = await f.send(nativePromptText);
+  await f.host.wait(sent.runId);
+  const view = f.read().conversation;
+  assert.equal(view.state, "completed", view.blockReason);
+  assert.deepEqual(f.meta().literalPrompt, { types: ["text"], literalUser: true, promptInArgv: false });
 });
 test("Kimi host registration enables binding and advertises inherited extensions", async t => {
   const f = await jsonCliFixture(t, "kimi", { bind: false, productionPolicy: true }), view = f.read();

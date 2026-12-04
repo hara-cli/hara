@@ -3493,7 +3493,7 @@ export class LocalWorkspaceHost {
             ...(folderNotice ? [owned.folderAccess
               ? "The user named a folder outside the admitted read roots. Use workspace_folder_request if you need its contents. Read only after the Host returns a grant. If declined or unavailable, explain the limit and continue independent work."
               : `The request identifies a folder outside your admitted read roots. Explain the access limit in your reply, even if no tools are needed: ${folderNotice} Do not ask the user to identify the folder or claim to have read it. Continue any independent work that the available evidence supports.`] : []),
-            ...(preloadedCreationSkill ? [`Complete code-shipped help already loaded for this request: ${preloadedCreationSkill.id}@${preloadedCreationSkill.version}, cards/create-colleague.md.\n${management.preloadedNotice}\n${preloadedCreationSkill.files["cards/create-colleague.md"]}`] : []),
+            ...(preloadedCreationSkill ? [`Complete code-shipped help already loaded for this request: ${preloadedCreationSkill.id} version ${preloadedCreationSkill.version}, cards/create-colleague.md.\n${management.preloadedNotice}\n${preloadedCreationSkill.files["cards/create-colleague.md"]}`] : []),
           ].filter(Boolean).join("\n\n") }],
         continuationSession: false, // Workspace recovery has its own bounded, fresh-observation wake brief.
         taskIntake: { task, current: () => owned.value.task!, onUpdate: next => { owned.value.task = next; },

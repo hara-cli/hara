@@ -457,7 +457,7 @@ export const WORKSPACE_OPERATION_CARDS = [
 ] as const satisfies readonly WorkspaceOperationCard[];
 
 export const WORKSPACE_OPERATION_SKILL_ID = "hara-operations";
-const description = "Hara 操作指南：runtime/登录、模型/强度、建同事确认卡、群聊@、失败恢复、代理边界、权限档位、聊天定时、核验交接。回答怎么做时先读索引，再只读相关卡。";
+const description = "Hara 操作指南：runtime/登录、模型/强度、建同事确认卡、群聊点名、失败恢复、代理边界、权限档位、聊天定时、核验交接。回答怎么做时先读索引，再只读相关卡。";
 const files: Record<string, string> = {
   "SKILL.md": `---
 name: ${WORKSPACE_OPERATION_SKILL_ID}

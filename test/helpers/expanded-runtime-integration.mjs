@@ -23,6 +23,7 @@ import { sharedExpandedRuntimeProtection } from "../../dist/agent-runtime/expand
 import { AgentRuntimeRegistry } from "../../dist/agent-runtime/registry.js";
 import { runConfiguredAgent } from "../../dist/agent-runtime/dispatch.js";
 import { DEFAULT_TIER, FULL_TIER_SKIP } from "./platform-tier.mjs";
+import { nativePromptText, nativePriorReply } from "./native-prompt-text.mjs";
 
 const fixtureRoots = [];
 after(() => fixtureRoots.forEach(value => fs.rmSync(value, { recursive: true, force: true })));
@@ -80,7 +81,18 @@ if(id==="grok"){
   const request=JSON.parse(line);if(request.jsonrpc!=="2.0")process.exit(11);
   if(request.method==="initialize"){if(mode==="initialize-error"){output({jsonrpc:"2.0",id:request.id,error:{code:-32000,message:["401 authentication rejected /Users/private/auth.json account=PRIVATE_ACCOUNT","PRIVATE_SECOND_LINE"].join(String.fromCharCode(10)),data:{private:"PRIVATE_RPC_DATA"}}});return;}output({jsonrpc:"2.0",id:request.id,result:{protocolVersion:1,agentCapabilities:{mcpCapabilities:{http:mode!=="no-mcp"}}}});}
   else if(request.method==="session/new"){remote=request.params.mcpServers[0];if(request.params.cwd!==process.cwd())process.exit(12);output({jsonrpc:"2.0",id:request.id,result:{sessionId:"fixture-session"}});}
-  else if(request.method==="session/prompt"){promptId=request.id;if(mode==="cancel")return;if(!full){await finish();return;}output({jsonrpc:"2.0",id:99,method:"session/request_permission",params:{sessionId:mode==="foreign-permission"?"foreign":"fixture-session",toolCall:{title:mode==="native-schedule"?"CronCreate":"read_file"},options:[{kind:"allow_once",optionId:"once"}]}});}
+  else if(request.method==="session/prompt"){
+    promptId=request.id;if(mode==="cancel")return;
+    if(mode==="trace-native"){
+      const blocks=request.params.prompt,text=blocks[0]?.text;
+      fs.writeFileSync(${JSON.stringify(argv + ".prompt")},JSON.stringify({
+        types:blocks.map(block=>block.type),literalUser:text?.includes(${JSON.stringify(nativePromptText)}),
+        literalReply:text?.includes(${JSON.stringify(nativePriorReply)}),
+        promptInArgv:args.some(arg=>arg.includes('@teammate')||arg.includes('＠mention')),
+      }));
+    }
+    if(!full){await finish();return;}output({jsonrpc:"2.0",id:99,method:"session/request_permission",params:{sessionId:mode==="foreign-permission"?"foreign":"fixture-session",toolCall:{title:mode==="native-schedule"?"CronCreate":"read_file"},options:[{kind:"allow_once",optionId:"once"}]}});
+  }
   else if(request.id===99){
     if(request.result?.outcome?.outcome!=="selected"){output({jsonrpc:"2.0",id:promptId,error:{code:-32000,message:"permission cancelled account=PRIVATE_ACCOUNT"}});return;}
     await finish();
@@ -210,8 +222,13 @@ export function registerExpandedRuntimeIntegration(selected) {
   }
 
 if (selected === "grok") test("Grok ACP through the protected run adapter records a native step and a separate governed MCP call", async t => {
-  const f = await fixture(t, "grok", "main", "trace-native"), result = await f.run(f.testProtector);
+  const f = await fixture(t, "grok", "main", "trace-native");
+  f.history[0].content = nativePromptText;
+  f.history.unshift({ role: "user", content: "Keep the prior reply." }, { role: "assistant", text: nativePriorReply, toolUses: [] });
+  const result = await f.run(f.testProtector);
   assert.equal(result.status, "completed", result.error);
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.argv + ".prompt", "utf8")),
+    { types: ["text"], literalUser: true, literalReply: true, promptInArgv: false });
   const trace = f.stages.live(null);
   assert.equal(trace.delivery, "live");
   const native = trace.report.events.filter(row => row.kind === "tool_call" && row.source === "native_event");
@@ -220,6 +237,20 @@ if (selected === "grok") test("Grok ACP through the protected run adapter record
   assert.equal(f.state().calls, 1);
   assert.doesNotMatch(JSON.stringify(trace), /PRIVATE_NATIVE_|fixture-native-call|src\//);
 });
+
+if (selected === "cursor") {
+  for (const tier of ["controlled", "full-protected"]) test("Cursor " + tier + " rejects a reference marker before task launch", async t => {
+    const f = await fixture(t, "cursor", "main", "ok", tier);
+    if (tier === "controlled") f.history[0].content = nativePromptText;
+    else f.history.unshift({ role: "user", content: "Keep the prior reply." }, { role: "assistant", text: nativePriorReply, toolUses: [] });
+    const outcome = await f.run(async () => assert.fail("Cursor must not prepare an ambiguous task"));
+    assert.equal(outcome.status, "error");
+    assert.match(outcome.error, /runtime_permission_denied/);
+    assert.equal(fs.existsSync(f.argv), false);
+    assert.equal(fs.readFileSync(join(f.project, ".cursor/mcp.json"), "utf8"), f.originalCursor);
+    assert.deepEqual(f.state(), { calls: 0, wrapped: 0, closed: 0, collected: 0, owned: 0, drained: 0 });
+  });
+}
 
 for (const id of [selected]) for (const kind of ["main", "colleague"])
   test(id + " " + kind + " reaches the governed Hara MCP bridge with only a fake host login", async t => {
