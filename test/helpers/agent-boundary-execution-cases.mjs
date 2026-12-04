@@ -25,7 +25,7 @@ import { runConfiguredAgent } from "../../dist/agent-runtime/dispatch.js";
 
 const DENY_CONFIGS = [{ access: ["read"] }, { readOnly: true }, { omitTool: "workspace_write" }, { approvalRequired: ["write"] }, { maxEffects: 0 }];
 const UNSUPPORTED_NAMES = ["mcp_fixture", "agent_delegate", "agent", "spawn_agent", "innocent_name"];
-const NATIVE_RUNTIMES = ["codex", "claude", "opencode", "gemini", "kimi", "copilot", "cursor", "grok"];
+const NATIVE_RUNTIMES = ["codex", "claude", "opencode", "agy", "gemini", "kimi", "copilot", "cursor", "grok"];
 
 export const PARTITIONS = Object.freeze({
   "agent-boundary-execution.test.mjs": Object.freeze([

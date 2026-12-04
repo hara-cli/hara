@@ -1214,10 +1214,10 @@ export function asksHumanQuestion(text: string): boolean {
   return /[?？]/u.test((paragraphs.at(-1) ?? "").slice(-600));
 }
 export async function runGovernedAgent(
-  history: NeutralMsg[], opts: RunOpts, runtimeId: "hara" | "pi" | "codex" | "claude" | "opencode" | "gemini" | "kimi" | "copilot" | "cursor" | "grok", executeTurn?: AgentRuntimeTurn,
+  history: NeutralMsg[], opts: RunOpts, runtimeId: "hara" | "pi" | "codex" | "claude" | "opencode" | "agy" | "gemini" | "kimi" | "copilot" | "cursor" | "grok", executeTurn?: AgentRuntimeTurn,
 ): Promise<RunOutcome> {
-  if (!["hara", "pi", "codex", "claude", "opencode", "gemini", "kimi", "copilot", "cursor", "grok"].includes(runtimeId) || (runtimeId !== "hara" && !executeTurn)
-    || ((runtimeId === "codex" || runtimeId === "claude" || runtimeId === "opencode" || runtimeId === "gemini" || runtimeId === "kimi" || runtimeId === "copilot" || runtimeId === "cursor" || runtimeId === "grok") && !opts.workspaceRun)) {
+  if (!["hara", "pi", "codex", "claude", "opencode", "agy", "gemini", "kimi", "copilot", "cursor", "grok"].includes(runtimeId) || (runtimeId !== "hara" && !executeTurn)
+    || ((runtimeId === "codex" || runtimeId === "claude" || runtimeId === "opencode" || runtimeId === "agy" || runtimeId === "gemini" || runtimeId === "kimi" || runtimeId === "copilot" || runtimeId === "cursor" || runtimeId === "grok") && !opts.workspaceRun)) {
     return { status: "error", error: "Agent Runtime kernel is unavailable; no fallback was started." };
   }
   // CLI/headless callers also reach this compatibility engine directly. A persisted task bound to
