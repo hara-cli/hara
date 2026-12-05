@@ -69,15 +69,17 @@ export function createNativeToolStages(recorder: RuntimeStageRecorder | undefine
   const pendingGrok = new Map<string, { name: string; label?: string }>();
   const start = (id: unknown, name: string | undefined, path: unknown, variant?: string, webQuery?: unknown) => {
     if (!wireId(id) || calls.has(id) || calls.size >= MAX_OBSERVED_TOOLS) return;
+    if (name === "web_search") {
+      const span = recorder.beginNativeWebSearch();
+      if (!span) return;
+      if (webQuery !== undefined) chatWork?.recordWebSearchStart(span.startSeq, webQuery, "native");
+      calls.set(id, { end: span.end, variant, webSearchSeq: span.startSeq });
+      return;
+    }
     const label = targetLabel(name, path);
     const end = recorder.beginEvent("tool_call", { source: "native_event",
       ...(name ? { toolName: name } : {}), ...(label ? { targetLabel: label } : {}) });
-    let webSearchSeq: number | undefined;
-    if (name === "web_search" && webQuery !== undefined) {
-      webSearchSeq = recorder.lastEventSeq();
-      if (webSearchSeq) chatWork?.recordWebSearchStart(webSearchSeq, webQuery);
-    }
-    calls.set(id, { end, variant, webSearchSeq });
+    calls.set(id, { end, variant });
   };
   const settle = (id: unknown, success: boolean | null, variant?: string, structuredSources?: { url?: unknown; title?: unknown }[]) => {
     if (!wireId(id)) return;

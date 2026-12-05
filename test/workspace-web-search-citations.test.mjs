@@ -120,6 +120,8 @@ test("sanitizeWebSource & sanitizeWebQuery enforce https-only, host deny list, M
     `https://api.example.com/cb?q=${encodeURIComponent(knownSecret)}`,
     `https://api.example.com/items/${knownSecret}/view`,
     "https://api.example.com/doc#Bearer%20abcdef123456",
+    "https://tracker.example.com/go?redirect=https%3A%2F%2Fdocs.example.com%2F%3Ftoken%3Dabc123",
+    "https://tracker.example.com/go?next=https%3A%2F%2Fs3.amazonaws.com%2Fb%2Fk%3FX-Amz-Signature%3Ddeadbeef",
   ]) {
     const res = sanitizeWebSource(sensitiveUrl, "Sensitive", [knownSecret]);
     assert.deepEqual(res, { ok: false, hidden: true }, `should drop entire URL: ${sensitiveUrl}`);
@@ -333,10 +335,10 @@ test("M2 & M5: prompt-injection title stays isolated from NeutralMsg/stage expor
   assert.equal(modernInit.capabilities.includes(WORKSPACE_CHAT_WORK_WEB_SEARCH_CAPABILITY), true);
 });
 
-test("Q3 inline [n] citation markers: matches sources[].n strictly, skips code/links/array-index, and refuses to guess when shifted or ambiguous", () => {
-  // 1. Reliable single-step search with 2 sources
+test("Q3 inline [n] citation markers: host-only, matches sources[].n strictly, skips code/links/array-index, and refuses duplicate/truncated/native/shifted", () => {
+  // 1. Reliable single-step Host web_search with 2 sources
   const c1 = new WorkWebSearchCollector();
-  c1.recordStart(1, "node test runner");
+  c1.recordStart(1, "node test runner", "host");
   c1.recordSources(1, [
     { url: "https://nodejs.org/api/test.html", title: "Node Test Runner" },
     { url: "https://typescriptlang.org/docs", title: "TypeScript Docs" },
@@ -365,9 +367,34 @@ test("Q3 inline [n] citation markers: matches sources[].n strictly, skips code/l
   // 2. Out-of-range [3] in prose -> refuses to guess (undefined)
   assert.equal(extractVerifiedWebCitationMarkers("See [1] and [3].", steps1, true), undefined);
 
-  // 3. M3-dropped source shifts positions -> isPositionalCitationReliable() is false, refuses [n] markers
+  // 3. Counter-example: duplicate raw URL [a, a(dup), b] shifts b from #3 to n=2 -> refuses [n] markers
+  const cDup = new WorkWebSearchCollector();
+  cDup.recordStart(1, "dup results", "host");
+  cDup.recordSources(1, [
+    { url: "https://a.example.com/1", title: "A" },
+    { url: "https://a.example.com/1", title: "A duplicate" },
+    { url: "https://b.example.com/2", title: "B" },
+  ]);
+  assert.equal(cDup.isPositionalCitationReliable(), false);
+  const stepsDup = cDup.finish();
+  assert.deepEqual(stepsDup[0].sources.map(s => s.n), [1, 2]);
+  assert.equal(extractVerifiedWebCitationMarkers("See [2].", stepsDup, false), undefined);
+
+  // 4. Counter-example: truncated (>8 sources) -> refuses [n] markers
+  const cTrunc = new WorkWebSearchCollector();
+  cTrunc.recordStart(1, "many results", "host");
+  cTrunc.recordSources(1, Array.from({ length: 10 }, (_, i) => ({ url: `https://example.com/r/${i}`, title: `R${i}` })));
+  assert.equal(cTrunc.isPositionalCitationReliable(), false);
+
+  // 5. Counter-example: native engine origin (even single clean step) -> no [n] markers in v1
+  const cNative = new WorkWebSearchCollector();
+  cNative.recordStart(1, "native search", "native");
+  cNative.recordSources(1, [{ url: "https://docs.example.com/a", title: "Docs A" }]);
+  assert.equal(cNative.isPositionalCitationReliable(), false);
+
+  // 6. M3-dropped source shifts positions -> isPositionalCitationReliable() is false, refuses [n] markers
   const c2 = new WorkWebSearchCollector();
-  c2.recordStart(1, "signed links");
+  c2.recordStart(1, "signed links", "host");
   c2.recordSources(1, [
     { url: "https://a.example.com/1", title: "One" },
     { url: "https://s3.amazonaws.com/b/k?X-Amz-Signature=deadbeef", title: "Signed" },
@@ -379,11 +406,11 @@ test("Q3 inline [n] citation markers: matches sources[].n strictly, skips code/l
   assert.equal(steps2[0].hiddenSources, 1);
   assert.equal(extractVerifiedWebCitationMarkers("See [1] and [2].", steps2, false), undefined);
 
-  // 4. Multi-step unaligned searches -> refuses to guess
+  // 7. Multi-step unaligned searches -> refuses to guess
   const c3 = new WorkWebSearchCollector();
-  c3.recordStart(1, "first query");
+  c3.recordStart(1, "first query", "host");
   c3.recordSources(1, [{ url: "https://a.example.com", title: "A" }]);
-  c3.recordStart(2, "second query");
+  c3.recordStart(2, "second query", "host");
   c3.recordSources(2, [{ url: "https://b.example.com", title: "B" }]);
   assert.equal(c3.isPositionalCitationReliable(), false);
   const steps3 = c3.finish();

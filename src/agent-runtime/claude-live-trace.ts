@@ -73,10 +73,10 @@ export function createClaudeLiveTraceObserver(recorder: RuntimeStageRecorder, si
         if (!name) continue;
         if (name === "web_search") {
           if (typeof block.input.query !== "string") continue;
-          const end = recorder.beginEvent("tool_call", { source: "native_event", toolName: "web_search" });
-          const webSearchSeq = recorder.lastEventSeq();
-          if (webSearchSeq) options.chatWork?.recordWebSearchStart(webSearchSeq, block.input.query);
-          calls.set(block.id, { end, webSearchSeq });
+          const span = recorder.beginNativeWebSearch();
+          if (!span) continue;
+          options.chatWork?.recordWebSearchStart(span.startSeq, block.input.query, "native");
+          calls.set(block.id, { end: span.end, webSearchSeq: span.startSeq });
           continue;
         }
         const target = name === "bash" ? undefined : block.input.file_path;

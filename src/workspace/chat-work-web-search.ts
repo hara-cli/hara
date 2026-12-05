@@ -188,7 +188,7 @@ export function sanitizeWebSource(
     return { ok: false, hidden: true };
   }
 
-  // Inspect query parameters: drop entire source on signing/credential param names or secret values
+  // Inspect query parameters: drop entire source on signing/credential param names, secret values, or nested URLs carrying them
   const paramNames: string[] = [];
   for (const [rawKey, rawVal] of parsed.searchParams.entries()) {
     const keyLower = rawKey.toLowerCase();
@@ -198,6 +198,25 @@ export function sanitizeWebSource(
     if (decodedVal === undefined) return { ok: false, hidden: true };
     if (hasSecret(rawVal, knownSecrets) || hasSecret(decodedVal, knownSecrets)) {
       return { ok: false, hidden: true };
+    }
+    if (/^https?:\/\//iu.test(decodedVal.trim())) {
+      try {
+        const nested = new URL(decodedVal.trim());
+        if (nested.username || nested.password) return { ok: false, hidden: true };
+        const nestedNames: string[] = [];
+        for (const [nk, nv] of nested.searchParams.entries()) {
+          const nkLower = nk.toLowerCase();
+          nestedNames.push(nkLower);
+          if (CREDENTIAL_PARAM_NAME.test(nkLower)) return { ok: false, hidden: true };
+          const nestedDecoded = decodeStrict(nv);
+          if (nestedDecoded === undefined || hasSecret(nv, knownSecrets) || hasSecret(nestedDecoded, knownSecrets)) {
+            return { ok: false, hidden: true };
+          }
+        }
+        if (nestedNames.includes("expires") && nestedNames.some(k => /(?:sig|sign|token|key|auth|policy|awsaccesskeyid)/iu.test(k))) {
+          return { ok: false, hidden: true };
+        }
+      } catch { /* Non-URL value; already checked above. */ }
     }
   }
   // `expires` paired with signing/auth params (e.g., S3 v2 / custom signed URLs)
@@ -354,12 +373,13 @@ export class WorkWebSearchCollector {
   private readonly urlToNumber = new Map<string, number>();
   private nextSourceNumber = 1;
   private totalSources = 0;
+  private hostOriginSteps = 0;
   private positionalShifted = false;
   private closed = false;
 
   constructor(private readonly knownSecrets: readonly (string | undefined)[] = []) {}
 
-  recordStart(seq: number, rawQuery: unknown): void {
+  recordStart(seq: number, rawQuery: unknown, origin: "host" | "native" = "native"): void {
     if (this.closed || !Number.isSafeInteger(seq) || seq <= 0 || this.bySeq.has(seq)) return;
     if (this.steps.length >= MAX_WEB_SEARCH_STEPS) return;
     const query = sanitizeWebQuery(rawQuery, this.knownSecrets);
@@ -367,6 +387,7 @@ export class WorkWebSearchCollector {
     const step: WorkWebSearchStep = { seq, query, sources: [] };
     this.steps.push(step);
     this.bySeq.set(seq, step);
+    if (origin === "host") this.hostOriginSteps++;
   }
 
   recordSources(seq: number, rawSources: ReadonlyArray<{ url?: unknown; title?: unknown }>): void {
@@ -387,9 +408,14 @@ export class WorkWebSearchCollector {
         if (checked.hidden) hidden = Math.min(1000, hidden + 1);
         continue;
       }
-      if (seen.has(checked.source.url)) continue;
+      if (seen.has(checked.source.url)) {
+        // Deduplicating a repeated raw URL shifts subsequent 1..N positions vs what the model saw.
+        this.positionalShifted = true;
+        continue;
+      }
       if (step.sources.length >= MAX_WEB_SOURCES_PER_STEP || this.totalSources >= MAX_WEB_SOURCES_PER_ATTEMPT) {
         truncated = true;
+        this.positionalShifted = true;
         continue;
       }
       let n = this.urlToNumber.get(checked.source.url);
@@ -405,9 +431,14 @@ export class WorkWebSearchCollector {
     if (truncated) step.truncated = true;
   }
 
-  /** True only when a single search step's 1..N ordering was not shifted by dropped/hidden sources. */
+  /** True only for a single Host web_search step whose 1..N ordering was never shifted or truncated. */
   isPositionalCitationReliable(): boolean {
-    return !this.positionalShifted && this.steps.length === 1 && this.steps[0]!.sources.length > 0 && !this.steps[0]!.hiddenSources;
+    return !this.positionalShifted
+      && this.steps.length === 1
+      && this.hostOriginSteps === 1
+      && this.steps[0]!.sources.length > 0
+      && !this.steps[0]!.hiddenSources
+      && !this.steps[0]!.truncated;
   }
 
   snapshot(): readonly WorkWebSearchStep[] | undefined {
@@ -442,6 +473,7 @@ export class WorkWebSearchCollector {
     this.urlToNumber.clear();
     this.nextSourceNumber = 1;
     this.totalSources = 0;
+    this.hostOriginSteps = 0;
     this.positionalShifted = false;
   }
 }

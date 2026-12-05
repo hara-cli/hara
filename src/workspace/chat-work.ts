@@ -255,8 +255,8 @@ export class WorkspaceChatWorkCollector {
     this.webSearchCollector = new WorkWebSearchCollector([apiKey]);
   }
 
-  recordWebSearchStart(seq: number, rawQuery: unknown): void {
-    if (!this.closed) this.webSearchCollector.recordStart(seq, rawQuery);
+  recordWebSearchStart(seq: number, rawQuery: unknown, origin: "host" | "native" = "native"): void {
+    if (!this.closed) this.webSearchCollector.recordStart(seq, rawQuery, origin);
   }
 
   recordWebSearchSources(seq: number, rawSources: ReadonlyArray<{ url?: unknown; title?: unknown }>): void {
@@ -377,7 +377,7 @@ export function observeWorkWebSearch(query: unknown, sources?: ReadonlyArray<{ u
   const current = captures.getStore();
   if (current?.tool !== "web_search" || !current.startSeq) return;
   try {
-    current.owner.recordWebSearchStart(current.startSeq, query);
+    current.owner.recordWebSearchStart(current.startSeq, query, "host");
     if (sources?.length) current.owner.recordWebSearchSources(current.startSeq, sources);
   } catch { /* Optional display evidence. */ }
 }
