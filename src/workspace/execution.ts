@@ -9,6 +9,7 @@ import { runtimeStageErrorKind } from "../agent-runtime/stage-observer.js";
 import { isRuntimeFailureKind, runtimeFailureKind } from "../agent-runtime/failure-envelope.js";
 import { providerErrorMetadata } from "../providers/retry.js";
 import { workspaceProviderOutcome, type WorkspaceProviderOutcome } from "./provider-outcome.js";
+import { protectQuotedModelResult, quotedModelError } from "./reply-output.js";
 import { decorateWorkspaceExtensionTool, isWorkspaceExtensionTool } from "./extension-binding.js";
 import type { CompletionEvidenceLedger } from "../agent/completion-evidence.js";
 import { createWorkspaceCompletionEvidence } from "./completion-evidence-store.js";
@@ -265,8 +266,13 @@ export function createWorkspaceRunPermit(input: {
       if (signal?.aborted) throw new Error("Workspace model preparation cancelled");
       state.boundaryExecution?.beforeModel(state.usage.modelCalls);
       if (state.runtimeModel) return undefined; // Native CLI owns its model transport; never prepare another provider route.
-      const result = await track(state, Promise.resolve().then(() => { assertLive(); return input.provider.prepareTurn?.(history, signal); }));
-      assertLive(); return result;
+      try {
+        const result = await track(state, Promise.resolve().then(() => { assertLive(); return input.provider.prepareTurn?.(history, signal); }));
+        assertLive(); return result;
+      } catch (error) {
+        if (state.modelHistory?.replyReference) throw new Error("Workspace quoted model preparation failed");
+        throw error;
+      }
     },
     async turn(args) {
       assertLive();
@@ -276,8 +282,10 @@ export function createWorkspaceRunPermit(input: {
         if (reference !== undefined && (state.runtimeModel || binding.agent.runtimeId !== "pi" || binding.agent.permissionTier !== "controlled"
           || args.history.filter(row => row.role === "user" && row.content === reference).length !== 1))
           throw new Error("Workspace reply reference unavailable");
+        return reference;
       };
-      assertQuote(); // Do not let context-budget truncation silently remove the reference.
+      const quotedReference = assertQuote(); // Do not let context-budget truncation silently remove the reference.
+      const quoted = quotedReference !== undefined;
       if (args.signal?.aborted || (binding.budget.mode !== "interactive" && (state.usage.modelCalls >= binding.budget.maxRounds
         || state.usage.inputTokens + state.usage.outputTokens >= binding.budget.maxTokens))) throw new Error("Workspace model budget exhausted or cancelled");
       if (state.questionFollowUp) {
@@ -309,18 +317,23 @@ export function createWorkspaceRunPermit(input: {
       };
       let lastActivityAt = -Infinity;
       const forwardActivity = forward(args.onActivity);
+      let privateReasoningObserved = false;
+      const privateReasoning = () => { privateReasoningObserved = true; forwardActivity(); };
       const guardedArgs = { ...args, signal: AbortSignal.any(signals), onText: forward((chunk: string) => {
         // A native MCP handoff is a governor wait, not proof of a model token. Native
         // output is observed by its driver from documented structured events only.
         if (chunk.length && !state.runtimeModel && state.runtimeStages && !state.firstStageToken) {
           state.firstStageToken = true; runtimeStageObserve(state, () => state.runtimeStages?.mark("first_token", "provider_stream"));
         }
-        args.onText?.(chunk);
+        // A quoted response is not observable prose until its terminal result
+        // passes the copy/continuation/error gate. Keep the watchdog alive only.
+        if (quoted) forwardActivity(); else args.onText?.(chunk);
       }),
-        onAssistantPreview: forward(args.onAssistantPreview),
-        onPublicPlan: args.onPublicPlan && forward(args.onPublicPlan),
-        onPublicReasoningSummary: args.onPublicReasoningSummary && forward(args.onPublicReasoningSummary),
-        onReasoning: forward(args.onReasoning), onActivity: () => {
+        onAssistantPreview: quoted ? undefined : forward(args.onAssistantPreview),
+        onPublicPlan: !quoted && args.onPublicPlan ? forward(args.onPublicPlan) : undefined,
+        onPublicReasoningSummary: !quoted && args.onPublicReasoningSummary ? forward(args.onPublicReasoningSummary) : undefined,
+        onPrivateReasoning: quoted ? forward(privateReasoning) : args.onPrivateReasoning,
+        onReasoning: quoted ? forward(privateReasoning) : forward(args.onReasoning), onActivity: () => {
           const now = performance.now();
           // Drop redundant payload-free watchdog ticks. Every delivered tick still runs the
           // original fresh check; no cached allow is reused for text, tools or side effects.
@@ -335,7 +348,7 @@ export function createWorkspaceRunPermit(input: {
         }) };
       const operation = Promise.resolve().then(async () => {
         assertLive();
-        assertQuote(); // Recheck immediately before the provider's physical request path.
+        if (assertQuote() !== quotedReference) throw new Error("Workspace reply reference unavailable");
         if (guardedArgs.signal.aborted) throw new Error("Workspace model cancelled");
         state.rateLimitRetryCheck?.();
         state.rateLimitRetryCheck = undefined;
@@ -352,31 +365,44 @@ export function createWorkspaceRunPermit(input: {
             status = providerFailure.httpStatus;
             errorKind = "provider_error";
           }
+          if (quoted) return guardedArgs.signal.aborted ? { text: "", toolUses: [], stop: "error" as const, errorMsg: "interrupted" }
+            : quotedModelError(providerFailure ?? workspaceProviderOutcome("", undefined));
           throw error;
         }
       });
       try {
-        const result: TurnResult = await track(state, operation);
+        const rawResult: TurnResult = await track(state, operation);
         // Even a cancelled/late request consumes its recorded telemetry, but never releases more tools.
-        try { if (result.usage) publishUsage(state, runtimeUsageDelta(result.usage, Boolean(state.runtimeModel) && binding.agent.runtimeId === "codex")); }
-        finally { input.observeContext?.({ ...observation, input: result.usage?.input ?? null, output: result.usage?.output ?? null,
-          inputWarning: (result.usage?.input ?? 0) > 12000 }); }
+        try { if (rawResult.usage) publishUsage(state, runtimeUsageDelta(rawResult.usage, Boolean(state.runtimeModel) && binding.agent.runtimeId === "codex")); }
+        finally { input.observeContext?.({ ...observation, input: rawResult.usage?.input ?? null, output: rawResult.usage?.output ?? null,
+          inputWarning: (rawResult.usage?.input ?? 0) > 12000 }); }
         assertLive();
-        if (result.usage && Number.isSafeInteger(result.usage.input) && result.usage.input >= 0) runtimeStageObserve(state, () => state.runtimeStages?.setContextTokens(result.usage!.input));
+        if (rawResult.usage && Number.isSafeInteger(rawResult.usage.input) && rawResult.usage.input >= 0) runtimeStageObserve(state, () => state.runtimeStages?.setContextTokens(rawResult.usage!.input));
         if (binding.budget.mode !== "interactive" && state.usage.inputTokens + state.usage.outputTokens > binding.budget.maxTokens) {
           errorKind = "budget_exhausted"; throw new Error("Workspace token telemetry safety ceiling reached");
         }
-        outcome = result.stop === "error" ? "error" : "completed"; errorKind = result.stop === "error" ? "provider_error" : null;
-        stageError = runtimeStageErrorKind(result.errorMetadata?.code ?? result.errorMsg);
-        status = result.errorMetadata?.status ?? null;
+        status = rawResult.errorMetadata?.status ?? null;
         // Keep a Host-typed Runtime diagnostic intact. An actual HTTP reply remains provider
         // evidence even if its untrusted body repeats a Runtime marker.
-        const runtimeCode = result.errorMetadata?.code;
-        const nativeDiagnostic = status === null && isRuntimeFailureKind(runtimeCode) && runtimeFailureKind(result.errorMsg) === runtimeCode;
-        if (outcome === "error" && observesProvider && result.errorMsg !== "interrupted" && !nativeDiagnostic) {
-          providerFailure = workspaceProviderOutcome(result.errorMsg ?? "", result.errorMetadata);
+        const runtimeCode = rawResult.errorMetadata?.code;
+        const nativeDiagnostic = !quoted && status === null && isRuntimeFailureKind(runtimeCode) && runtimeFailureKind(rawResult.errorMsg) === runtimeCode;
+        if (rawResult.stop === "error" && observesProvider && rawResult.errorMsg !== "interrupted" && !nativeDiagnostic) {
+          providerFailure ??= workspaceProviderOutcome(rawResult.errorMsg ?? "", rawResult.errorMetadata);
           status = providerFailure.httpStatus;
         }
+        let result = rawResult;
+        if (quotedReference !== undefined) {
+          result = rawResult.stop === "error"
+            ? rawResult.errorMsg === "interrupted" ? { text: "", toolUses: [], stop: "error", errorMsg: "interrupted" }
+              : quotedModelError(providerFailure ?? workspaceProviderOutcome("", undefined), rawResult.usage)
+            : protectQuotedModelResult(rawResult, quotedReference, privateReasoningObserved);
+          // A response/refusal was observed; do not retry it as if no model
+          // activity occurred, nor retain partially assembled tool calls.
+          if (result.stop === "error") forwardActivity();
+          else if (result.text) forward(args.onText)(result.text);
+        }
+        outcome = result.stop === "error" ? "error" : "completed"; errorKind = result.stop === "error" ? "provider_error" : null;
+        stageError = runtimeStageErrorKind(result.errorMetadata?.code ?? result.errorMsg);
         return result;
       } finally {
         if (input.signal.aborted || args.signal?.aborted || revoked.signal.aborted) { outcome = "cancelled"; errorKind = "cancelled"; }

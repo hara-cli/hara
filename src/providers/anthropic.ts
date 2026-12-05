@@ -168,7 +168,7 @@ export function createAnthropicProvider(opts: { apiKey: string; model: string; b
     model: opts.model,
     supportsToolImages: opts.supportsImages !== false,
     trailingTurnContext: true,
-    async turn({ system, systemParts, history, tools, onText, onReasoning, signal }: TurnArgs): Promise<TurnResult> {
+    async turn({ system, systemParts, history, tools, onText, onReasoning, onPrivateReasoning, signal }: TurnArgs): Promise<TurnResult> {
       const thinking = buildThinkingParam(opts.model, opts.reasoningEffort);
       const { system: cachedSystem, messages } = applyCacheControl(system, toAnthropic(history, opts.supportsImages !== false), systemParts);
       const stream = client.messages.stream(
@@ -201,6 +201,10 @@ export function createAnthropicProvider(opts: { apiKey: string; model: string; b
           ...(errorMetadata ? { errorMetadata } : {}),
         };
       }
+
+      // A redacted_thinking block has no visible thinking delta. Report only
+      // the fact that it existed, never its text, signature or opaque bytes.
+      if (msg.content.some(block => block.type === "thinking" || block.type === "redacted_thinking")) onPrivateReasoning?.();
 
       const text = msg.content
         .filter((b): b is Anthropic.TextBlock => b.type === "text")

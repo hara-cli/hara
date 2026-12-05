@@ -152,7 +152,7 @@ export function createOpenAIProvider(opts: {
     model: opts.model,
     supportsToolImages,
     trailingTurnContext: true,
-    async turn({ system, history, tools, onText, onReasoning, onActivity, signal }: TurnArgs): Promise<TurnResult> {
+    async turn({ system, history, tools, onText, onReasoning, onPrivateReasoning, onActivity, signal }: TurnArgs): Promise<TurnResult> {
       const oaiTools = tools.map((t) => ({
         type: "function" as const,
         function: { name: t.name, description: t.description, parameters: t.input_schema },
@@ -203,7 +203,10 @@ export function createOpenAIProvider(opts: {
             onText(delta.content);
           }
           const rc = (delta as any)?.reasoning_content ?? (delta as any)?.reasoning; // GLM-5 / DeepSeek
-          if (typeof rc === "string") reasoning += rc;
+          if (typeof rc === "string") {
+            reasoning += rc;
+            if (rc.length) onPrivateReasoning?.();
+          }
           // reasoningEffort="off" + a stream-reasoning model: server can't be silenced, so we just
           // don't surface it. Anything else (incl. undefined) shows the reasoning live.
           if (rc && opts.reasoningEffort !== "off") onReasoning?.(rc);

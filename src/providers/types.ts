@@ -145,6 +145,9 @@ export interface TurnArgs {
   onPublicReasoningSummary?: (delta: string, knownSecrets: readonly string[]) => void;
   /** stream reasoning/thinking deltas (shown dimmed); optional, provider-dependent */
   onReasoning?: (delta: string) => void;
+  /** Payload-free fact: the provider returned private reasoning, including an opaque block.
+   * Used by quoted rounds to refuse a tool continuation they cannot safely retain. */
+  onPrivateReasoning?: () => void;
   /** ANY stream activity (a content/reasoning/tool-call chunk arrived) — resets the stall watchdog even
    *  for chunks we don't render. Critical for reasoning models: they emit reasoning_content (possibly
    *  suppressed) for a long time before the first `content` token, and without this the watchdog would
