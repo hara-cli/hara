@@ -16,7 +16,10 @@ import {
   WORKSPACE_CHAT_WORK_WEB_SEARCH_CAPABILITY,
   WORKSPACE_LIVE_WEB_SEARCH_CAPABILITY,
   WorkWebSearchCollector,
+  extractVerifiedWebCitationMarkers,
+  isWorkWebCitationMarkerList,
   isWorkWebSearchList,
+  type WorkWebCitationMarker,
   type WorkWebSearchStep,
   type WorkWebSource,
 } from "./chat-work-web-search.js";
@@ -24,7 +27,7 @@ import {
 export const WORKSPACE_CHAT_WORK_CAPABILITY = "workspace.chat-work.v1";
 export const WORKSPACE_CHAT_WORK_COMMANDS_CAPABILITY = "workspace.chat-work.commands.v1";
 export { WORKSPACE_CHAT_WORK_HIDDEN, WORKSPACE_CHAT_WORK_WEB_SEARCH_CAPABILITY, WORKSPACE_LIVE_WEB_SEARCH_CAPABILITY };
-export type { WorkWebSearchStep, WorkWebSource };
+export type { WorkWebCitationMarker, WorkWebSearchStep, WorkWebSource };
 export const MAX_WORK_CARD_BYTES = 512 * 1024;
 const MAX_CHANGE_BYTES = 256 * 1024;
 const MAX_WRITE_SNAPSHOT = 128 * 1024;
@@ -58,6 +61,7 @@ export interface ConversationWorkV1 {
   changeSet?: WorkChangeSet;
   commands?: WorkCommandRun[];
   webSearches?: WorkWebSearchStep[];
+  webCitationMarkers?: WorkWebCitationMarker[];
 }
 
 export interface WorkFileLinkProof {
@@ -74,6 +78,7 @@ export interface CapturedWork {
   changeSet?: WorkChangeSet;
   commandWork?: SavedWorkCommands;
   webSearches?: WorkWebSearchStep[];
+  webCitationMarkers?: WorkWebCitationMarker[];
 }
 
 export const workSeq = (value: unknown): value is number => workInt(value, 1_000_000) && value > 0;
@@ -132,7 +137,7 @@ function command(value: unknown): value is WorkCommandRun {
     && (value.dir === "." || workRelativePath(value.dir)) && value.end === "exit" && workInt(value.exit, 0x7fff_ffff);
 }
 export function isConversationWorkV1(value: unknown): value is ConversationWorkV1 {
-  if (!plain(value) || !fields(value, ["version", "attemptId", "tools"], ["changeSet", "commands", "webSearches"]) || value.version !== 1
+  if (!plain(value) || !fields(value, ["version", "attemptId", "tools"], ["changeSet", "commands", "webSearches", "webCitationMarkers"]) || value.version !== 1
     || !workUuid(value.attemptId) || !Array.isArray(value.tools) || value.tools.length > MAX_RUNTIME_STAGE_EVENTS
     || (value.changeSet !== undefined && !isWorkChangeSet(value.changeSet))) return false;
   let previous = 0;
@@ -145,6 +150,7 @@ export function isConversationWorkV1(value: unknown): value is ConversationWorkV
   if (Object.hasOwn(value, "commands") && (!Array.isArray(value.commands) || !value.commands.length || value.commands.length > 3
     || !value.commands.every(command) || value.commands.some((row, i, all) => i > 0 && all[i - 1]!.startSeq >= row.startSeq))) return false;
   if (Object.hasOwn(value, "webSearches") && !isWorkWebSearchList(value.webSearches)) return false;
+  if (Object.hasOwn(value, "webCitationMarkers") && !isWorkWebCitationMarkerList(value.webCitationMarkers, value.webSearches as WorkWebSearchStep[] | undefined)) return false;
   return bytes(value) <= MAX_WORK_CARD_BYTES;
 }
 
@@ -316,12 +322,19 @@ export class WorkspaceChatWorkCollector {
     this.writes.set(path, { path, ref: { root: workProjectKey(this.project), rel }, before: first, after });
   }
 
-  finish(): CapturedWork {
+  finish(replyText?: string): CapturedWork {
     this.closed = true;
     try {
       const work: CapturedWork = { tools: this.details.splice(0) };
+      const positionalReliable = this.webSearchCollector.isPositionalCitationReliable();
       const webSearches = this.webSearchCollector.finish();
-      if (webSearches?.length) work.webSearches = webSearches;
+      if (webSearches?.length) {
+        work.webSearches = webSearches;
+        if (replyText) {
+          const markers = extractVerifiedWebCitationMarkers(replyText, webSearches, positionalReliable);
+          if (markers?.length) work.webCitationMarkers = markers;
+        }
+      }
       if (!workspaceProjectIdentityCurrent(this.project)) return work;
       if (this.commandWork) work.commandWork = this.commandWork;
       if (this.incompleteWrites || !this.writes.size) return work;

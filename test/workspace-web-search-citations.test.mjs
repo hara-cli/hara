@@ -12,7 +12,9 @@ import {
   WORKSPACE_CHAT_WORK_WEB_SEARCH_CAPABILITY,
   WORKSPACE_LIVE_WEB_SEARCH_CAPABILITY,
   WorkWebSearchCollector,
+  extractVerifiedWebCitationMarkers,
   isBlockedWebHost,
+  isWorkWebCitationMarkerList,
   isWorkWebSearchList,
   sanitizeWebQuery,
   sanitizeWebSource,
@@ -169,7 +171,7 @@ test("Native engine observers (Gemini, agy, Claude) record web_search steps, kee
     const steps = chatWork.finish().webSearches;
     assert.equal(steps.length, 2);
     assert.equal(steps[0].query, "node 22 test runner");
-    assert.deepEqual(steps[0].sources, [{ url: "https://nodejs.org/api/test.html", domain: "nodejs.org", title: "Node Test Runner" }]);
+    assert.deepEqual(steps[0].sources, [{ n: 1, url: "https://nodejs.org/api/test.html", domain: "nodejs.org", title: "Node Test Runner" }]);
     assert.equal(steps[1].query, "plain text only");
     assert.deepEqual(steps[1].sources, []); // Decision 1: never scrape prose
     const report = recorder.snapshot();
@@ -329,4 +331,62 @@ test("M2 & M5: prompt-injection title stays isolated from NeutralMsg/stage expor
   });
   assert.equal(modernInit.capabilities.includes(WORKSPACE_LIVE_WEB_SEARCH_CAPABILITY), true);
   assert.equal(modernInit.capabilities.includes(WORKSPACE_CHAT_WORK_WEB_SEARCH_CAPABILITY), true);
+});
+
+test("Q3 inline [n] citation markers: matches sources[].n strictly, skips code/links/array-index, and refuses to guess when shifted or ambiguous", () => {
+  // 1. Reliable single-step search with 2 sources
+  const c1 = new WorkWebSearchCollector();
+  c1.recordStart(1, "node test runner");
+  c1.recordSources(1, [
+    { url: "https://nodejs.org/api/test.html", title: "Node Test Runner" },
+    { url: "https://typescriptlang.org/docs", title: "TypeScript Docs" },
+  ]);
+  assert.equal(c1.isPositionalCitationReliable(), true);
+  const steps1 = c1.finish();
+  assert.deepEqual(steps1[0].sources.map(s => s.n), [1, 2]);
+
+  const reply = [
+    "Node ships a built-in test runner [1] and works with TS [2].",
+    "Ignore inline `arr[1]`, code:",
+    "```js",
+    "const x = items[1];",
+    "```",
+    "Ignore array indexing foo[1] and Markdown links [1](https://example.com).",
+  ].join("\n");
+  const markers = extractVerifiedWebCitationMarkers(reply, steps1, true);
+  assert.ok(markers);
+  assert.equal(markers.length, 2);
+  assert.equal(markers[0].n, 1);
+  assert.equal(reply.slice(markers[0].start, markers[0].end), "[1]");
+  assert.equal(markers[1].n, 2);
+  assert.equal(reply.slice(markers[1].start, markers[1].end), "[2]");
+  assert.equal(isWorkWebCitationMarkerList(markers, steps1), true);
+
+  // 2. Out-of-range [3] in prose -> refuses to guess (undefined)
+  assert.equal(extractVerifiedWebCitationMarkers("See [1] and [3].", steps1, true), undefined);
+
+  // 3. M3-dropped source shifts positions -> isPositionalCitationReliable() is false, refuses [n] markers
+  const c2 = new WorkWebSearchCollector();
+  c2.recordStart(1, "signed links");
+  c2.recordSources(1, [
+    { url: "https://a.example.com/1", title: "One" },
+    { url: "https://s3.amazonaws.com/b/k?X-Amz-Signature=deadbeef", title: "Signed" },
+    { url: "https://b.example.com/3", title: "Three" },
+  ]);
+  assert.equal(c2.isPositionalCitationReliable(), false);
+  const steps2 = c2.finish();
+  assert.deepEqual(steps2[0].sources.map(s => s.n), [1, 2]); // chips still have clean 1..2
+  assert.equal(steps2[0].hiddenSources, 1);
+  assert.equal(extractVerifiedWebCitationMarkers("See [1] and [2].", steps2, false), undefined);
+
+  // 4. Multi-step unaligned searches -> refuses to guess
+  const c3 = new WorkWebSearchCollector();
+  c3.recordStart(1, "first query");
+  c3.recordSources(1, [{ url: "https://a.example.com", title: "A" }]);
+  c3.recordStart(2, "second query");
+  c3.recordSources(2, [{ url: "https://b.example.com", title: "B" }]);
+  assert.equal(c3.isPositionalCitationReliable(), false);
+  const steps3 = c3.finish();
+  assert.deepEqual([steps3[0].sources[0].n, steps3[1].sources[0].n], [1, 2]);
+  assert.equal(extractVerifiedWebCitationMarkers("See [1].", steps3, false), undefined);
 });

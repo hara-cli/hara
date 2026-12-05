@@ -966,10 +966,13 @@ export class LocalWorkspaceHost {
         }
         const webSearches = card.webSearches && this.chatWorkClients.get(clientId)?.webSearch && report
           ? card.webSearches.filter(step => workWebSearchEndsInReport(step, report)) : [];
+        const webCitationMarkers = webSearches.length && card.webSearches?.length === webSearches.length && card.webCitationMarkers?.length
+          ? card.webCitationMarkers : undefined;
         this.selectedFileLinkView(clientId, view, view.viewEpoch);
         if (grantScope && context.folderGrants?.workGrantScope(agent.agentId).revision !== grantScope.revision) return null;
         const result: ConversationWorkV1 = { version: 1, attemptId: scope.attemptId, tools, ...(changeSet ? { changeSet } : {}),
-          ...(commands.length ? { commands } : {}), ...(webSearches.length ? { webSearches } : {}) };
+          ...(commands.length ? { commands } : {}), ...(webSearches.length ? { webSearches } : {}),
+          ...(webCitationMarkers ? { webCitationMarkers } : {}) };
         return (tools.length || changeSet || commands.length || webSearches.length) && isConversationWorkV1(result) ? result : null;
       });
       const indexes = result?.tools.filter(tool => tool.ref).map(tool => tool.endSeq) ?? [];
@@ -3722,8 +3725,8 @@ export class LocalWorkspaceHost {
       if (!drained || job.signal.aborted || !job.runtimeStages || !this.chatWorkClients.has(job.clientId)) return;
       const report = job.runtimeStages.snapshot();
       if (report.state === "running") return;
-      job.store.retainChatWork(job.id, job.lease.attemptId, work.historyStart, () => {
-        const capture = work.collector.finish();
+      job.store.retainChatWork(job.id, job.lease.attemptId, work.historyStart, (replyText) => {
+        const capture = work.collector.finish(replyText);
         const grants = job.context.folderGrants;
         const grantScope = grants?.workGrantScope(job.agentId), currentGrantIds = grantScope?.grantIds ?? [];
         const changeSet = work.grantRevision === grantScope?.revision ? capture.changeSet : undefined;
@@ -3740,8 +3743,11 @@ export class LocalWorkspaceHost {
           && selected.epoch === job.selectionEpoch ? capture.commandWork : undefined;
         const webSearches = clientCaps?.webSearch && capture.webSearches?.length
           ? capture.webSearches.filter(step => workWebSearchEndsInReport(step, report)) : undefined;
+        const webCitationMarkers = webSearches?.length && capture.webSearches?.length === webSearches.length && capture.webCitationMarkers?.length
+          ? capture.webCitationMarkers : undefined;
         return { tools, ...(changeSet ? { changeSet, contentGrantIds: currentGrantIds } : {}),
           ...(commandWork ? { commandWork } : {}), ...(webSearches?.length ? { webSearches } : {}),
+          ...(webCitationMarkers ? { webCitationMarkers } : {}),
           currentGrantIds, agentEpoch: job.binding.agent.agentEpoch };
       });
     } catch { /* Optional metadata; do not expose contents or change the outcome. */ }

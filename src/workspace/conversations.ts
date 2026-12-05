@@ -135,15 +135,17 @@ export class WorkspaceConversationStore {
     });
   }
   retainChatWork(runId: string, attemptId: string, historyStart: number,
-    capture: () => Pick<SavedConversationWork, "agentEpoch" | "tools" | "changeSet" | "contentGrantIds" | "commandWork" | "webSearches"> & { currentGrantIds: string[] }): void {
+    capture: (replyText?: string) => Pick<SavedConversationWork, "agentEpoch" | "tools" | "changeSet" | "contentGrantIds" | "commandWork" | "webSearches" | "webCitationMarkers"> & { currentGrantIds: string[] }): void {
     if (this.sessionId !== this.agentId.slice(3)) return;
     // Share the conversation lock with save/clear so a late completion cannot recreate a cleared card.
     this.state.withReadLock(() => {
       const value = this.read(), attempt = value.attempt;
       if (attempt?.attemptId !== attemptId || attempt.runId !== runId || !attempt.endedAt || value.history.length <= historyStart) return;
+      const lastMsg = value.history[value.history.length - 1];
       const reply = workspaceFileLinkMessageRef(value.history, value.history.length - 1);
       if (!reply) return;
-      const { currentGrantIds, ...work } = capture();
+      const replyText = lastMsg?.role === "assistant" && typeof lastMsg.text === "string" ? lastMsg.text : undefined;
+      const { currentGrantIds, ...work } = capture(replyText);
       new WorkspaceChatWorkStore(this.storage, this.agentId, this.sessionId).save({ ...work, attemptId, runId, reply }, value.history, currentGrantIds);
     });
   }

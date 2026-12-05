@@ -10,6 +10,7 @@ export const WORKSPACE_CHAT_WORK_WEB_SEARCH_CAPABILITY = "workspace.chat-work.we
 export const MAX_WEB_SEARCH_STEPS = 16;
 export const MAX_WEB_SOURCES_PER_STEP = 8;
 export const MAX_WEB_SOURCES_PER_ATTEMPT = 32;
+export const MAX_WEB_CITATION_MARKERS = 64;
 export const MAX_WEB_URL_CHARS = 512;
 export const MAX_WEB_DOMAIN_CHARS = 128;
 export const MAX_WEB_TITLE_CHARS = 120;
@@ -27,9 +28,20 @@ const CREDENTIAL_VALUE_PATTERN =
   /(?:\b(?:sk[-_][A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|A(?:KIA|SIA)[0-9A-Z]{16})\b|\bBearer\s+[A-Za-z0-9._~+/=-]{8,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|(?:^|[\s"'&;?])(?:api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|client[-_]?secret|password|passwd|secret|token|authorization)\s*[:=]\s*[^\s"'&;]{4,})/iu;
 
 export interface WorkWebSource {
+  /** 1-based unique citation index across the attempt's deduplicated sources. */
+  n: number;
   url: string;
   domain: string;
   title: string;
+}
+
+export interface WorkWebCitationMarker {
+  /** Matches a WorkWebSource.n in webSearches. */
+  n: number;
+  /** UTF-16 start offset of "[n]" in the final assistant reply text. */
+  start: number;
+  /** UTF-16 end offset (exclusive) of "[n]" in the final assistant reply text. */
+  end: number;
 }
 
 export interface WorkWebSearchStep {
@@ -41,7 +53,7 @@ export interface WorkWebSearchStep {
 }
 
 export type SanitizeWebSourceResult =
-  | { ok: true; source: WorkWebSource }
+  | { ok: true; source: Omit<WorkWebSource, "n"> }
   | { ok: false; hidden: boolean };
 
 const codePoints = (value: string) => Array.from(value);
@@ -209,7 +221,8 @@ export function sanitizeWebSource(
 }
 
 export function isWorkWebSource(value: unknown): value is WorkWebSource {
-  if (!plain(value) || !exact(value, ["url", "domain", "title"])) return false;
+  if (!plain(value) || !exact(value, ["n", "url", "domain", "title"])) return false;
+  if (typeof value.n !== "number" || !Number.isSafeInteger(value.n) || value.n <= 0 || value.n > MAX_WEB_SOURCES_PER_ATTEMPT) return false;
   if (typeof value.url !== "string" || typeof value.domain !== "string" || typeof value.title !== "string") return false;
   if (!value.url || value.url.length > MAX_WEB_URL_CHARS || !value.domain || value.domain.length > MAX_WEB_DOMAIN_CHARS) return false;
   if (!value.title || codePoints(value.title).length > MAX_WEB_TITLE_CHARS || /[\p{Cc}\p{Cf}\p{Cs}]/u.test(value.title)) return false;
@@ -253,6 +266,76 @@ export function isWorkWebSearchList(value: unknown): value is WorkWebSearchStep[
   return true;
 }
 
+export function isWorkWebCitationMarkerList(
+  value: unknown,
+  webSearches: readonly WorkWebSearchStep[] | undefined,
+): value is WorkWebCitationMarker[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_WEB_CITATION_MARKERS || !webSearches?.length) return false;
+  const validN = new Set<number>();
+  for (const step of webSearches) {
+    for (const src of step.sources) validN.add(src.n);
+  }
+  if (!validN.size) return false;
+  let prevEnd = 0;
+  for (const row of value) {
+    if (!plain(row) || !exact(row, ["n", "start", "end"])) return false;
+    if (typeof row.n !== "number" || !Number.isSafeInteger(row.n) || !validN.has(row.n)) return false;
+    if (typeof row.start !== "number" || !Number.isSafeInteger(row.start) || row.start < prevEnd) return false;
+    if (typeof row.end !== "number" || !Number.isSafeInteger(row.end) || row.end !== row.start + String(row.n).length + 2) return false;
+    prevEnd = row.end;
+  }
+  return true;
+}
+
+/**
+ * Extract verified inline `[n]` citation markers from the final assistant reply text.
+ *
+ * Conservative policy (Jeff Q3 + hara:1.2):
+ * - Only emits markers when positional 1-to-1 correspondence is reliable (single search step with
+ *   sources, no dropped/hidden/shifted sources).
+ * - Skips fenced code blocks, inline code spans, Markdown links `[n](...)`/`[n][...]`, and
+ *   identifier indexing like `arr[1]`.
+ * - If any prose `[k]` references an out-of-range index (`k` not in `sources[].n`), refuses to
+ *   guess and returns `undefined`.
+ */
+export function extractVerifiedWebCitationMarkers(
+  replyText: string,
+  webSearches: readonly WorkWebSearchStep[] | undefined,
+  positionalReliable: boolean,
+): WorkWebCitationMarker[] | undefined {
+  if (!positionalReliable || !replyText || !webSearches || webSearches.length !== 1) return undefined;
+  const step = webSearches[0]!;
+  if (!step.sources.length || step.hiddenSources) return undefined;
+  const validN = new Set(step.sources.map(s => s.n));
+
+  // Build masked copy replacing fenced code blocks and inline code spans with spaces (preserving UTF-16 offsets)
+  const mask = (s: string) => " ".repeat(s.length);
+  const masked = replyText
+    .replace(/(^|\n)(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n\2[ \t]*(?=\n|$)|$)/gu, m => mask(m))
+    .replace(/`+[^`\n]+`+/gu, m => mask(m));
+
+  const markers: WorkWebCitationMarker[] = [];
+  const re = /\[([1-9]\d{0,2})\]/gu;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(masked)) !== null) {
+    const start = match.index;
+    const end = start + match[0].length;
+    // Skip identifier/array indexing like `arr[1]`, `obj[1]`, `)[1]`, `][1]`
+    const prev = start > 0 ? masked[start - 1] : "";
+    if (prev && /[A-Za-z0-9_$\])]/u.test(prev)) continue;
+    // Skip Markdown link/reference syntax `[1](...)` or `[1][...]`
+    const next = end < masked.length ? masked[end] : "";
+    if (next === "(" || next === "[") continue;
+
+    const n = Number(match[1]);
+    if (!validN.has(n)) return undefined; // Out-of-range citation in prose: refuse to guess
+    if (replyText.slice(start, end) !== `[${n}]`) return undefined;
+    if (markers.length >= MAX_WEB_CITATION_MARKERS) break;
+    markers.push({ n, start, end });
+  }
+  return markers.length ? markers : undefined;
+}
+
 /** Verify that a persisted web search step corresponds to an observed web_search tool_call in the report. */
 export function workWebSearchEndsInReport(step: WorkWebSearchStep, report: RuntimeStageReport): boolean {
   const starts = report.events.filter(
@@ -268,7 +351,10 @@ export function workWebSearchEndsInReport(step: WorkWebSearchStep, report: Runti
 export class WorkWebSearchCollector {
   private readonly steps: WorkWebSearchStep[] = [];
   private readonly bySeq = new Map<number, WorkWebSearchStep>();
+  private readonly urlToNumber = new Map<string, number>();
+  private nextSourceNumber = 1;
   private totalSources = 0;
+  private positionalShifted = false;
   private closed = false;
 
   constructor(private readonly knownSecrets: readonly (string | undefined)[] = []) {}
@@ -291,9 +377,13 @@ export class WorkWebSearchCollector {
     let hidden = step.hiddenSources ?? 0;
     let truncated = step.truncated === true;
     for (const entry of rawSources) {
-      if (!entry || typeof entry !== "object") continue;
+      if (!entry || typeof entry !== "object") {
+        this.positionalShifted = true;
+        continue;
+      }
       const checked = sanitizeWebSource(entry.url, entry.title, this.knownSecrets);
       if (!checked.ok) {
+        this.positionalShifted = true;
         if (checked.hidden) hidden = Math.min(1000, hidden + 1);
         continue;
       }
@@ -302,12 +392,22 @@ export class WorkWebSearchCollector {
         truncated = true;
         continue;
       }
+      let n = this.urlToNumber.get(checked.source.url);
+      if (n === undefined) {
+        n = this.nextSourceNumber++;
+        this.urlToNumber.set(checked.source.url, n);
+      }
       seen.add(checked.source.url);
-      step.sources.push(checked.source);
+      step.sources.push({ n, ...checked.source });
       this.totalSources++;
     }
     if (hidden > 0) step.hiddenSources = hidden;
     if (truncated) step.truncated = true;
+  }
+
+  /** True only when a single search step's 1..N ordering was not shifted by dropped/hidden sources. */
+  isPositionalCitationReliable(): boolean {
+    return !this.positionalShifted && this.steps.length === 1 && this.steps[0]!.sources.length > 0 && !this.steps[0]!.hiddenSources;
   }
 
   snapshot(): readonly WorkWebSearchStep[] | undefined {
@@ -339,6 +439,9 @@ export class WorkWebSearchCollector {
     this.closed = true;
     this.steps.length = 0;
     this.bySeq.clear();
+    this.urlToNumber.clear();
+    this.nextSourceNumber = 1;
     this.totalSources = 0;
+    this.positionalShifted = false;
   }
 }
