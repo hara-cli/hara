@@ -2,6 +2,7 @@ import { isSafeRuntimeTargetLabel } from "./runtime-tool-label.js";
 import type { WorkspacePublicReasoningSummary } from "./live-reasoning-summary.js";
 import type { WorkspaceLivePlan } from "./live-plan.js";
 import type { WorkWebSearchStep } from "./chat-work-web-search.js";
+import type { WorkSubtaskItem } from "./chat-work-subtasks.js";
 import { expandedExtensionsIsolation } from "../agent-runtime/expanded-isolation.js";
 // Observational metadata only. A record is provenance, never execution authority or a receipt
 // proving a tool's external effect. Only trusted Host composition supplies these identities.
@@ -76,6 +77,9 @@ export interface WorkspaceLiveTrace {
   plan?: WorkspaceLivePlan;
   /** Latest sanitized web search steps for the current live view. Discarded when the run settles. */
   webSearches?: readonly WorkWebSearchStep[];
+  /** Latest sanitized Host-delegated colleague subtasks for the current live view. Discarded when settled. */
+  subtasks?: readonly WorkSubtaskItem[];
+  moreSubtasks?: number;
   delivery: "live" | "buffered";
   elapsedMs: number;
   waitingFor: RuntimeStageWaitingFor;
@@ -282,6 +286,15 @@ export class RuntimeStageRecorder {
   }
   lastEventSeq(): number | undefined {
     return this.report.events.at(-1)?.seq;
+  }
+  beginToolCall(input: { call?: number; toolName?: string; source?: RuntimeStageSource; targetLabel?: string; command?: boolean } = {}) {
+    if (this.closed) return { startSeq: undefined, end: () => undefined as number | undefined };
+    const candidate = Math.min(MAX_COUNTER, this.nextSeq);
+    const end = this.beginEvent("tool_call", input);
+    return { startSeq: this.active.has(candidate) ? candidate : undefined, end };
+  }
+  currentOffsetMs(): number {
+    return this.report.durationMs ?? this.offset();
   }
   beginEvent(kind: SpanKind, input: { call?: number; toolName?: string; source?: RuntimeStageSource; targetLabel?: string; command?: boolean } = {}):
     (outcome?: RuntimeStageOutcome | null, error?: RuntimeStageErrorKind | null) => number | undefined {

@@ -24,10 +24,19 @@ import {
   type WorkWebSource,
 } from "./chat-work-web-search.js";
 
+import {
+  WORKSPACE_CHAT_WORK_SUBTASKS_CAPABILITY,
+  WORKSPACE_LIVE_SUBTASKS_CAPABILITY,
+  isWorkSubtaskList,
+  type WorkSubtaskItem,
+  type WorkSubtaskResultCode,
+  type WorkSubtaskStatus,
+} from "./chat-work-subtasks.js";
+
 export const WORKSPACE_CHAT_WORK_CAPABILITY = "workspace.chat-work.v1";
 export const WORKSPACE_CHAT_WORK_COMMANDS_CAPABILITY = "workspace.chat-work.commands.v1";
-export { WORKSPACE_CHAT_WORK_HIDDEN, WORKSPACE_CHAT_WORK_WEB_SEARCH_CAPABILITY, WORKSPACE_LIVE_WEB_SEARCH_CAPABILITY };
-export type { WorkWebCitationMarker, WorkWebSearchStep, WorkWebSource };
+export { WORKSPACE_CHAT_WORK_HIDDEN, WORKSPACE_CHAT_WORK_WEB_SEARCH_CAPABILITY, WORKSPACE_LIVE_WEB_SEARCH_CAPABILITY, WORKSPACE_CHAT_WORK_SUBTASKS_CAPABILITY, WORKSPACE_LIVE_SUBTASKS_CAPABILITY };
+export type { WorkWebCitationMarker, WorkWebSearchStep, WorkWebSource, WorkSubtaskItem, WorkSubtaskResultCode, WorkSubtaskStatus };
 export const MAX_WORK_CARD_BYTES = 512 * 1024;
 const MAX_CHANGE_BYTES = 256 * 1024;
 const MAX_WRITE_SNAPSHOT = 128 * 1024;
@@ -62,6 +71,8 @@ export interface ConversationWorkV1 {
   commands?: WorkCommandRun[];
   webSearches?: WorkWebSearchStep[];
   webCitationMarkers?: WorkWebCitationMarker[];
+  subtasks?: WorkSubtaskItem[];
+  moreSubtasks?: number;
 }
 
 export interface WorkFileLinkProof {
@@ -137,7 +148,7 @@ function command(value: unknown): value is WorkCommandRun {
     && (value.dir === "." || workRelativePath(value.dir)) && value.end === "exit" && workInt(value.exit, 0x7fff_ffff);
 }
 export function isConversationWorkV1(value: unknown): value is ConversationWorkV1 {
-  if (!plain(value) || !fields(value, ["version", "attemptId", "tools"], ["changeSet", "commands", "webSearches", "webCitationMarkers"]) || value.version !== 1
+  if (!plain(value) || !fields(value, ["version", "attemptId", "tools"], ["changeSet", "commands", "webSearches", "webCitationMarkers", "subtasks", "moreSubtasks"]) || value.version !== 1
     || !workUuid(value.attemptId) || !Array.isArray(value.tools) || value.tools.length > MAX_RUNTIME_STAGE_EVENTS
     || (value.changeSet !== undefined && !isWorkChangeSet(value.changeSet))) return false;
   let previous = 0;
@@ -151,6 +162,8 @@ export function isConversationWorkV1(value: unknown): value is ConversationWorkV
     || !value.commands.every(command) || value.commands.some((row, i, all) => i > 0 && all[i - 1]!.startSeq >= row.startSeq))) return false;
   if (Object.hasOwn(value, "webSearches") && !isWorkWebSearchList(value.webSearches)) return false;
   if (Object.hasOwn(value, "webCitationMarkers") && !isWorkWebCitationMarkerList(value.webCitationMarkers, value.webSearches as WorkWebSearchStep[] | undefined)) return false;
+  if (Object.hasOwn(value, "moreSubtasks") && !Object.hasOwn(value, "subtasks")) return false;
+  if (Object.hasOwn(value, "subtasks") && !isWorkSubtaskList(value.subtasks, value.moreSubtasks, "persisted")) return false;
   return bytes(value) <= MAX_WORK_CARD_BYTES;
 }
 

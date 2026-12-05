@@ -8,6 +8,7 @@ import { sameWorkspaceResourceBinding, type WorkspaceResourceBinding, type Works
 import { canonical, exact, plain, positive, UUID, WorkspaceJsonState } from "./local-state.js";
 import { channelSessionId } from "./channel-session.js";
 import { WorkspaceChatWorkStore, type SavedConversationWork } from "./chat-work-store.js";
+import { WorkspaceChatWorkSubtaskStore, type SavedSubtaskCard } from "./chat-work-subtasks.js";
 import { workspaceFileLinkMessageRef } from "./file-link-source.js";
 import { WorkspaceClaudeOutcomeStore, type WorkspaceClaudeFailure } from "./claude-outcome-store.js";
 import { WorkspaceReplyIndex, WorkspaceReplyUnavailableError, type ReplyWrite } from "./reply-to.js";
@@ -160,6 +161,19 @@ export class WorkspaceConversationStore {
       new WorkspaceChatWorkStore(this.storage, this.agentId, this.sessionId).save({ ...work, attemptId, runId, reply }, value.history, currentGrantIds);
     });
   }
+  retainSubtaskWork(runId: string, attemptId: string, historyStart: number,
+    capture: () => Pick<SavedSubtaskCard, "agentEpoch" | "subtasks" | "moreSubtasks">): void {
+    if (this.sessionId !== this.agentId.slice(3)) return;
+    this.state.withReadLock(() => {
+      const value = this.read(), attempt = value.attempt;
+      if (attempt?.attemptId !== attemptId || attempt.runId !== runId || !attempt.endedAt || value.history.length <= historyStart) return;
+      const reply = workspaceFileLinkMessageRef(value.history, value.history.length - 1);
+      if (!reply) return;
+      const work = capture();
+      if (!work.subtasks.length) return;
+      new WorkspaceChatWorkSubtaskStore(this.storage, this.agentId, this.sessionId).save({ ...work, attemptId, runId, reply }, value.history);
+    });
+  }
   pruneRevokedChatWork(currentGrantIds: () => readonly string[]): void {
     if (this.sessionId !== this.agentId.slice(3)) return;
     this.state.withReadLock(() => new WorkspaceChatWorkStore(this.storage, this.agentId, this.sessionId).pruneRevokedGrants(currentGrantIds()));
@@ -215,8 +229,10 @@ export class WorkspaceConversationStore {
           || canonical(value.pastTasks.at(-1)?.task) !== canonical(previous.task)
           || canonical(value.pastTasks.at(-1)?.usage) !== canonical(previous.runUsage)) throw new Error("previous Workspace task must be archived atomically");
       } else if (canonical(value.pastTasks) !== canonical(previous.pastTasks)) throw new Error("retained Workspace task history cannot be rewritten");
-      if (this.sessionId === this.agentId.slice(3) && previous.history.length && !safe.history.length)
+      if (this.sessionId === this.agentId.slice(3) && previous.history.length && !safe.history.length) {
         new WorkspaceChatWorkStore(this.storage, this.agentId, this.sessionId).clear();
+        new WorkspaceChatWorkSubtaskStore(this.storage, this.agentId, this.sessionId).clear();
+      }
       if (this.sessionId === this.agentId.slice(3) && previous.task?.workspaceRunBinding?.agent.runtimeId === "claude"
         && (previous.attempt?.attemptId !== safe.attempt?.attemptId || (previous.history.length && !safe.history.length))) {
         try { new WorkspaceClaudeOutcomeStore(this.storage, this.agentId).clear(); }

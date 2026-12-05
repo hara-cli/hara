@@ -47,6 +47,8 @@ import {
   WORKSPACE_CHAT_WORK_COMMANDS_CAPABILITY,
   WORKSPACE_CHAT_WORK_WEB_SEARCH_CAPABILITY,
   WORKSPACE_LIVE_WEB_SEARCH_CAPABILITY,
+  WORKSPACE_CHAT_WORK_SUBTASKS_CAPABILITY,
+  WORKSPACE_LIVE_SUBTASKS_CAPABILITY,
   workSeq,
   workUuid,
 } from "../workspace/chat-work.js";
@@ -238,6 +240,8 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
         && params.clientCapabilities.includes(WORKSPACE_LIVE_PLAN_CAPABILITY));
       host.setLiveWebSearchCapability(client.id, supportsLiveContent && liveTrace && Array.isArray(params.clientCapabilities)
         && params.clientCapabilities.includes(WORKSPACE_LIVE_WEB_SEARCH_CAPABILITY));
+      host.setLiveSubtasksCapability(client.id, supportsLiveContent && liveTrace && Array.isArray(params.clientCapabilities)
+        && params.clientCapabilities.includes(WORKSPACE_LIVE_SUBTASKS_CAPABILITY));
       client.reasoningSummary = supportsLiveContent && liveTrace && Array.isArray(params.clientCapabilities)
         && params.clientCapabilities.includes(WORKSPACE_PUBLIC_REASONING_CAPABILITY);
       host.setReasoningSummaryEnabled(client.id, client.reasoningSummary && params.liveTraceReasoningSummary === true);
@@ -260,7 +264,9 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
         && params.clientCapabilities.includes(WORKSPACE_CHAT_WORK_COMMANDS_CAPABILITY);
       const chatWorkWebSearch = client.chatWork && Array.isArray(params.clientCapabilities)
         && params.clientCapabilities.includes(WORKSPACE_CHAT_WORK_WEB_SEARCH_CAPABILITY);
-      host.setChatWorkCapability(client.id, client.chatWork, chatWorkCommands, chatWorkWebSearch);
+      const chatWorkSubtasks = client.chatWork && Array.isArray(params.clientCapabilities)
+        && params.clientCapabilities.includes(WORKSPACE_CHAT_WORK_SUBTASKS_CAPABILITY);
+      host.setChatWorkCapability(client.id, client.chatWork, chatWorkCommands, chatWorkWebSearch, chatWorkSubtasks);
       client.replyTo = supportsLiveContent && host.supportsReplyTo() && Array.isArray(params.clientCapabilities)
         && params.clientCapabilities.includes(WORKSPACE_REPLY_TO_CAPABILITY);
       host.setReplyToCapability(client.id, client.replyTo);
@@ -271,12 +277,16 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
         runtimePlatform: { writeProtection: runtimeWriteProtection(), permissionTiers: availableRuntimePermissionTiers() }, capabilities: [capability, ...(boundaryTransports ? ["workspace.agent-boundaries.authority.v1"] : []), ...(input.agentBoundaries?.commandControl ? ["workspace.agent-command-control.v1", "workspace.agent-command-receipt-lookup.v1"] : [WORKSPACE_QUESTION_DECISIONS_CAPABILITY, WORKSPACE_READ_ONLY_RELEASE_CAPABILITY]), ...(input.agentBoundaries?.lifecycleControl ? ["workspace.agent-lifecycle.v1"] : []), ...(input.agentBoundaries?.routing ? ["workspace.agent-routing.v1"] : []), "workspace.extensions.v1", "workspace.extensions.manager.v1", "workspace.extensions.owner-review.v1", "workspace.user-interaction.v1", "workspace.interaction.v2", WORKSPACE_INTERACTION_LIFECYCLE_CAPABILITY, WORKSPACE_RATE_LIMIT_WAIT_CAPABILITY, WORKSPACE_QUESTION_WITHDRAWAL_CAPABILITY, WORKSPACE_PAUSED_CLOSEOUT_CAPABILITY, "workspace.chat-recovery.v1", "workspace.local-channels.v1", "workspace.local-channels.peer.v1", "workspace.channel-pass.v1", "workspace.channel-queue.v1", "workspace.channel-autonomy.v1", "workspace.colleague-schedules.v1", "workspace.runtime-login-effort.v1", "workspace.runtime-form.v1", "workspace.default-runtime.v1", "workspace.onboarding.v1", "workspace.agents.create-batch.v1", "workspace.media.v1", "workspace.media.states.v1", "workspace.media.import.v1", "workspace.i18n.v1", "workspace.agents.archive.v1", "workspace.agents.appearance.v1", "workspace.runtime-proxy.v1", "workspace.runtime-stage-events.v1", WORKSPACE_LIVE_TRACE_CAPABILITY, "workspace.message-timing.v1", "workspace.assistant-preview.v1","workspace.native-session.v1","workspace.runtime-permissions.v1", WORKSPACE_PROVIDER_OUTCOME_CAPABILITY, ...(input.mode === "workspace" ? ["workspace.connection-models.v1", "workspace.connection-catalog.v1", WORKSPACE_CONNECTION_PROBE_CAPABILITY, WORKSPACE_CONNECTION_RESPONSES_CAPABILITY, ...(!input.agentBoundaries?.commandControl ? [WORKSPACE_CONNECTION_RESUME_CAPABILITY] : []), CREDENTIAL_STORAGE_CAPABILITY, ...(process.platform === "darwin" && !input.agentBoundaries?.commandControl ? [FOLDER_GRANTS_CAPABILITY, FOLDER_ACCESS_CAPABILITY] : [])] : []), ...(input.realKeyFile ? ["workspace.real-key-slice.v1"] : [])], workspace: host.list(), ...mode };
       if (supportsDiagnostics) initialized.capabilities.push(CONVERSATION_DIAGNOSTICS_CAPABILITY);
       if (supportsLiveContent) initialized.capabilities.push(WORKSPACE_PUBLIC_REASONING_CAPABILITY, WORKSPACE_LIVE_PLAN_CAPABILITY, WORKSPACE_LIVE_WEB_SEARCH_CAPABILITY);
+      if (supportsLiveContent && liveTrace && Array.isArray(params.clientCapabilities) && params.clientCapabilities.includes(WORKSPACE_LIVE_SUBTASKS_CAPABILITY)) {
+        initialized.capabilities.push(WORKSPACE_LIVE_SUBTASKS_CAPABILITY);
+      }
       if (client.fileLinks) initialized.capabilities.push(WORKSPACE_FILE_LINKS_CAPABILITY);
       if (previewFormats.length) initialized.capabilities.push(FILE_PREVIEW_CAPABILITY);
       if (client.chatWork) initialized.capabilities.push(WORKSPACE_CHAT_WORK_CAPABILITY);
       if (chatWorkCommands) initialized.capabilities.push(WORKSPACE_CHAT_WORK_COMMANDS_CAPABILITY);
       if (chatWorkWebSearch) initialized.capabilities.push(WORKSPACE_CHAT_WORK_WEB_SEARCH_CAPABILITY);
       if (client.replyTo) initialized.capabilities.push(WORKSPACE_REPLY_TO_CAPABILITY);
+      if (chatWorkSubtasks) initialized.capabilities.push(WORKSPACE_CHAT_WORK_SUBTASKS_CAPABILITY);
       if (client.claudeOutcome) initialized.capabilities.push(WORKSPACE_CLAUDE_OUTCOME_CAPABILITY);
       if (client.runtimeAdmissionReasons) initialized.capabilities.push(WORKSPACE_RUNTIME_ADMISSION_REASONS_CAPABILITY);
       return previewFormats.length?{...initialized,filePreviewFormats:previewFormats}:initialized;

@@ -24,6 +24,13 @@ import { WindowsConversationDiagnostics, WorkspaceConversationDiagnostics, type 
 import { isConversationWorkV1, observeWorkRead, workProjectKey, WorkspaceChatWorkCollector, type ConversationWorkV1, type WorkToolDetail } from "./chat-work.js";
 import { workCommandDirectory, workCommandEndsInReport } from "./chat-work-commands.js";
 import { workWebSearchEndsInReport } from "./chat-work-web-search.js";
+import {
+  WorkSubtaskCollector,
+  WorkspaceChatWorkSubtaskStore,
+  classifySubtaskOutcome,
+  normalizeSubtaskToolName,
+  workSubtaskEndsInReport,
+} from "./chat-work-subtasks.js";
 import { chatWorkChangeSetForGrants, WorkspaceChatWorkStore } from "./chat-work-store.js";
 import { replyIndexUnavailable, replyUnavailable, replySourceHasKnownKey, workspaceReplyPrompt, WorkspaceReplyUnavailableError,
   type ReplyAuthority, type ReplySendInput, type ReplyTarget, type ReplyWrite, type WorkspaceReplyIndex } from "./reply-to.js";
@@ -228,6 +235,9 @@ interface LocalJob {
   chatWork?: { collector: WorkspaceChatWorkCollector; historyStart: number; grantRevision?: number };
   replySource?: { authority: ReplyAuthority; historyStart: number; apiKey?: string };
   replyReference?: () => string;
+  subtasks?: WorkSubtaskCollector;
+  subtasksHistoryStart?: number;
+  activeAgentContactStartSeq?: number;
   stageSavePending?: { report: RuntimeStageReport; handle: ReturnType<typeof setImmediate> };
   interaction?: WorkspaceUserInteraction;
   startContext?: ReturnType<typeof prepareWorkspaceStartContext>;
@@ -268,6 +278,7 @@ export class LocalWorkspaceHost {
   private readonly reasoningSummaryClients = new Map<string, symbol>();
   private readonly livePlanClients = new Map<string, symbol>();
   private readonly liveWebSearchClients = new Set<string>();
+  private readonly liveSubtasksClients = new Set<string>();
   private readonly pausedCloseoutClients = new Set<string>();
   private readonly previewClients = new Map<string, symbol>();
   private readonly ownerReviewClients = new Set<string>();
@@ -276,7 +287,7 @@ export class LocalWorkspaceHost {
   private readonly fileLinkTickets = new WorkspaceFileLinkTickets();
   private previewInvalidationListener?: (scopes:readonly Readonly<PreviewScope>[])=>void;
   private readonly filePreviewTickets = new WorkspaceFilePreviewTickets(() => performance.now(), scopes => this.previewInvalidationListener?.(scopes));
-  private readonly chatWorkClients = new Map<string, { commands: boolean; webSearch: boolean }>();
+  private readonly chatWorkClients = new Map<string, { commands: boolean; webSearch: boolean; subtasks: boolean }>();
   private readonly replyToClients = new Set<string>();
   private readonly chatWorkLinkViews = new Map<string, Map<string, { view: WorkspaceFileLinkView; indexes: Set<number> }>>();
   private readonly channels = new Map<string, WorkspaceLocalChannels>();
@@ -1209,12 +1220,15 @@ export class LocalWorkspaceHost {
     } catch { return { index: replyIndexUnavailable(), rows: new Map<number, import("./reply-to.js").ReplyMessageMeta>(), canSendReply: false }; }
   }
 
-  setChatWorkCapability(clientId: string, enabled: boolean, commands = false, webSearch = false): void {
-    if (enabled) this.chatWorkClients.set(clientId, { commands, webSearch });
+  setChatWorkCapability(clientId: string, enabled: boolean, commands = false, webSearch = false, subtasks = false): void {
+    if (enabled) this.chatWorkClients.set(clientId, { commands, webSearch, subtasks });
     else {
       this.chatWorkClients.delete(clientId);
       this.chatWorkLinkViews.delete(clientId);
-      for (const job of this.jobs.values()) if (job.clientId === clientId) job.chatWork?.collector.discard();
+      for (const job of this.jobs.values()) if (job.clientId === clientId) {
+        job.chatWork?.collector.discard();
+        if (!this.liveSubtasksClients.has(clientId)) job.subtasks?.discard();
+      }
     }
   }
 
@@ -1232,13 +1246,18 @@ export class LocalWorkspaceHost {
         const conversation = new WorkspaceConversationStore(context.storage, agent.agentId).read();
         if (conversation.sessionId !== scope.sessionId) return null;
         const card = new WorkspaceChatWorkStore(context.storage, agent.agentId, conversation.sessionId).read(scope.attemptId, conversation.history);
-        if (!card || card.runId !== scope.runId || card.reply.historyIndex !== scope.historyIndex || card.agentEpoch !== agent.agentEpoch) return null;
+        const clientCaps = this.chatWorkClients.get(clientId);
+        const subtaskCard = clientCaps?.subtasks
+          ? new WorkspaceChatWorkSubtaskStore(context.storage, agent.agentId, conversation.sessionId).read(scope.attemptId, conversation.history) : undefined;
+        const validCard = card && card.runId === scope.runId && card.reply.historyIndex === scope.historyIndex && card.agentEpoch === agent.agentEpoch ? card : undefined;
+        const validSubtaskCard = subtaskCard && subtaskCard.runId === scope.runId && subtaskCard.reply.historyIndex === scope.historyIndex && subtaskCard.agentEpoch === agent.agentEpoch ? subtaskCard : undefined;
+        if (!validCard && !validSubtaskCard) return null;
         const report = new WorkspaceRuntimeStageStore(context.storage, scope.sessionId, scope.agentId).list()
           .find(row => row.attemptId === scope.attemptId && row.runId === scope.runId && row.state !== "running");
         const ended = new Set(report?.events.filter(row => row.kind === "tool_call" && row.phase === "end"
           && row.outcome === "completed" && row.source === "host").map(row => row.seq));
         const tools: WorkToolDetail[] = [];
-        for (const tool of card.tools) {
+        for (const tool of validCard?.tools ?? []) {
           if (!ended.has(tool.endSeq)) continue;
           const proof = tool.file;
           const target = proof && fileLinks && agent.runtime.id === "pi" && agent.kind === "colleague"
@@ -1246,32 +1265,35 @@ export class LocalWorkspaceHost {
           const ref = target && canonical(target.proof) === canonical(proof) ? proof?.ref : undefined;
           if (ref || tool.query) tools.push({ endSeq: tool.endSeq, ...(ref ? { ref } : {}), ...(tool.query ? { query: tool.query } : {}) });
         }
-        const grantScope = card.changeSet ? context.folderGrants?.workGrantScope(agent.agentId) : undefined;
-        const scopedChanges = card.changeSet && chatWorkChangeSetForGrants(card, new Set(grantScope?.grantIds));
+        const grantScope = validCard?.changeSet ? context.folderGrants?.workGrantScope(agent.agentId) : undefined;
+        const scopedChanges = validCard?.changeSet && chatWorkChangeSetForGrants(validCard, new Set(grantScope?.grantIds));
         const workRoot = scopedChanges ? workProjectKey(captureWorkspaceProjectIdentity(this.runProject(context, agent, conversation, false))) : undefined;
         const changeSet = scopedChanges?.files.every(file => file.root === workRoot) ? scopedChanges : undefined;
         const commands = [];
-        if (card.commandWork && this.chatWorkClients.get(clientId)?.commands && report?.state === "completed") {
+        if (validCard?.commandWork && clientCaps?.commands && report?.state === "completed") {
           try {
             const project = captureWorkspaceProjectIdentity(this.runProject(context, agent, conversation, false));
-            if (workProjectKey(project) === card.commandWork.root) {
-              for (const row of card.commandWork.rows) {
+            if (workProjectKey(project) === validCard.commandWork.root) {
+              for (const row of validCard.commandWork.rows) {
                 const directory = workCommandDirectory(project, join(project.root, row.card.dir));
                 if (directory?.directoryKey === row.directoryKey && workCommandEndsInReport(row.card, report)) commands.push(row.card);
               }
             }
           } catch { /* A changed project suppresses command evidence only. */ }
         }
-        const webSearches = card.webSearches && this.chatWorkClients.get(clientId)?.webSearch && report
-          ? card.webSearches.filter(step => workWebSearchEndsInReport(step, report)) : [];
-        const webCitationMarkers = webSearches.length && card.webSearches?.length === webSearches.length && card.webCitationMarkers?.length
-          ? card.webCitationMarkers : undefined;
+        const webSearches = validCard?.webSearches && clientCaps?.webSearch && report
+          ? validCard?.webSearches.filter(step => workWebSearchEndsInReport(step, report)) : [];
+        const webCitationMarkers = webSearches.length && validCard?.webSearches?.length === webSearches.length && validCard?.webCitationMarkers?.length
+          ? validCard?.webCitationMarkers : undefined;
+        const subtasks = validSubtaskCard && report
+          ? validSubtaskCard.subtasks.filter(item => workSubtaskEndsInReport(item, report)) : [];
+        const moreSubtasks = subtasks.length && validSubtaskCard?.moreSubtasks ? validSubtaskCard.moreSubtasks : undefined;
         this.selectedFileLinkView(clientId, view, view.viewEpoch);
         if (grantScope && context.folderGrants?.workGrantScope(agent.agentId).revision !== grantScope.revision) return null;
         const result: ConversationWorkV1 = { version: 1, attemptId: scope.attemptId, tools, ...(changeSet ? { changeSet } : {}),
           ...(commands.length ? { commands } : {}), ...(webSearches.length ? { webSearches } : {}),
-          ...(webCitationMarkers ? { webCitationMarkers } : {}) };
-        return (tools.length || changeSet || commands.length || webSearches.length) && isConversationWorkV1(result) ? result : null;
+          ...(webCitationMarkers ? { webCitationMarkers } : {}), ...(subtasks.length ? { subtasks, ...(moreSubtasks ? { moreSubtasks } : {}) } : {}) };
+        return (tools.length || changeSet || commands.length || webSearches.length || subtasks.length) && isConversationWorkV1(result) ? result : null;
       });
       const indexes = result?.tools.filter(tool => tool.ref).map(tool => tool.endSeq) ?? [];
       if (indexes.length) {
@@ -1338,6 +1360,16 @@ export class LocalWorkspaceHost {
       this.setReasoningSummaryEnabled(clientId, false);
       this.setLivePlanCapability(clientId, false);
       this.setLiveWebSearchCapability(clientId, false);
+      this.setLiveSubtasksCapability(clientId, false);
+    }
+  }
+  setLiveSubtasksCapability(clientId: string, enabled: boolean): void {
+    if (enabled && this.liveTraceClients.has(clientId)) this.liveSubtasksClients.add(clientId);
+    else {
+      this.liveSubtasksClients.delete(clientId);
+      if (!this.chatWorkClients.get(clientId)?.subtasks) {
+        for (const job of this.jobs.values()) if (job.clientId === clientId) job.subtasks?.discard();
+      }
     }
   }
   setLiveWebSearchCapability(clientId: string, enabled: boolean): void {
@@ -2299,8 +2331,10 @@ export class LocalWorkspaceHost {
       const plan = trace.phase !== "settled" && this.livePlanClients.has(job.clientId) ? job.livePlan : undefined;
       const webSearches = trace.phase !== "settled" && this.liveWebSearchClients.has(job.clientId)
         ? job.chatWork?.collector.liveWebSearches() : undefined;
+      const subtaskSnap = trace.phase !== "settled" && this.liveSubtasksClients.has(job.clientId) ? job.subtasks?.snapshot() : undefined;
       return { ...trace, ...(reasoningSummary ? { reasoningSummary } : {}), ...(plan ? { plan } : {}),
-        ...(webSearches?.length ? { webSearches } : {}) };
+        ...(webSearches?.length ? { webSearches } : {}),
+        ...(subtaskSnap ? { subtasks: subtaskSnap.items, ...(subtaskSnap.moreSubtasks ? { moreSubtasks: subtaskSnap.moreSubtasks } : {}) } : {}) };
     } catch { return undefined; }
   }
 
@@ -2311,7 +2345,8 @@ export class LocalWorkspaceHost {
       .update(trace.reasoningSummary.truncated ? "1" : "0").digest("hex");
     const planKey = trace.plan && createHash("sha256").update(JSON.stringify(trace.plan)).digest("hex");
     const webSearchKey = trace.webSearches && createHash("sha256").update(JSON.stringify(trace.webSearches)).digest("hex");
-    const key = JSON.stringify([trace.report.state, trace.phase, trace.waitingFor, trace.steps, summaryKey, planKey, webSearchKey,
+    const subtasksKey = trace.subtasks && createHash("sha256").update(JSON.stringify([trace.subtasks, trace.moreSubtasks ?? 0])).digest("hex");
+    const key = JSON.stringify([trace.report.state, trace.phase, trace.waitingFor, trace.steps, summaryKey, planKey, webSearchKey, subtasksKey,
       trace.report.events.at(-1)?.seq, trace.report.droppedEvents, trace.active.map(stage => [stage.seq, stage.lastActivityMs, stage.quiet])]);
     if (key === job.liveTraceKey) return;
     try { if (this.options.onLiveTrace?.(job.clientId, trace)) job.liveTraceKey = key; }
@@ -3205,21 +3240,55 @@ export class LocalWorkspaceHost {
         const usagePlan = planColleagueUsageDispatch(usage, accounts.filter(row => row.agentId !== target.agentId
           && job.context.resources.agents.get(row.agentId)?.kind === "colleague")
           .map(row => ({ agentId: row.agentId, usage: host.usageCache.read(row) })));
-        if (usagePlan.action === "exhausted") return JSON.stringify({ status: "usage_exhausted",
-          recipient: { agentId: target.agentId, displayName: target.identity.displayName },
-          availability: usagePlan.availability, fresh: usagePlan.fresh,
-          alternatives: usagePlan.alternatives, resetAt: usagePlan.resetAt,
-          instruction: "该同事的账号额度已用尽。请让用户换同事或稍后再试；有重置时间时可告知时间。没有自动改派或自动续跑。" });
+        const startSeq = job.activeAgentContactStartSeq;
+        const startedOffsetMs = job.runtimeStages?.currentOffsetMs() ?? 0;
+        if (usagePlan.action === "exhausted") {
+          job.subtasks?.recordUsageExhausted(startSeq, target.agentId, target.identity.displayName, input.task, startedOffsetMs);
+          return JSON.stringify({ status: "usage_exhausted",
+            recipient: { agentId: target.agentId, displayName: target.identity.displayName },
+            availability: usagePlan.availability, fresh: usagePlan.fresh,
+            alternatives: usagePlan.alternatives, resetAt: usagePlan.resetAt,
+            instruction: "该同事的账号额度已用尽。请让用户换同事或稍后再试；有重置时间时可告知时间。没有自动改派或自动续跑。" });
+        }
         const prior = new WorkspaceConversationStore(job.context.storage, target.agentId, job.channelId).read();
         const sameDelegation = prior.task?.workspaceRunBinding?.lineage.parentRunId === job.id;
         if (sameDelegation && prior.task?.status === "completed" && prior.task.checkpoint?.completion?.state === "verified") {
+          job.subtasks?.recordRetainedReceipt(startSeq, prior.task.workspaceRunBinding!.runId, target.agentId, target.identity.displayName, input.task, startedOffsetMs);
           return handoff({ completed: true, agentId: target.agentId, taskId: prior.task.id,
             runId: prior.task.workspaceRunBinding!.runId, completion: prior.task.checkpoint.completion, retainedReceipt: true });
         }
-        const receipt = await host.start(job.clientId, job.workspaceId, target.agentId, input.task, randomUUID(), sameDelegation, job, toolContext.signal,
-          { source: "delegation", channel: "internal", clientId: job.clientId }, job.channelId ? { id: job.channelId, context: "Same local channel; delegated by a channel participant." } : undefined);
+        const pendingSubtask = job.subtasks?.beginPending(startSeq, target.agentId, target.identity.displayName, input.task, startedOffsetMs);
+        let receipt: Awaited<ReturnType<typeof host.start>>;
+        try {
+          receipt = await host.start(job.clientId, job.workspaceId, target.agentId, input.task, randomUUID(), sameDelegation, job, toolContext.signal,
+            { source: "delegation", channel: "internal", clientId: job.clientId }, job.channelId ? { id: job.channelId, context: "Same local channel; delegated by a channel participant." } : undefined);
+        } catch (error) {
+          pendingSubtask?.settle({ status: "error", resultCode: "failed", steps: 0 });
+          throw error;
+        }
         const child = host.jobs.get(receipt.runId)!;
-        await child.promise; assertCurrent();
+        const readLiveChild = () => {
+          const live = child.runtimeStages?.live(null);
+          if (!live) return undefined;
+          const activeTool = live.active.filter(row => row.kind === "tool_call").at(-1)?.toolName;
+          return { steps: live.steps, ...(activeTool ? { lastToolName: normalizeSubtaskToolName(activeTool) } : {}) };
+        };
+        // H3: Slice 1 never advertises cancellable:true until Slice 2 cancelSubtask + re-delegation latch ship.
+        pendingSubtask?.bindChild(receipt.runId, readLiveChild, false);
+        await child.promise;
+        // M5: freeze terminal state in-closure immediately after child.promise settles, before host.jobs drops it.
+        const classified = classifySubtaskOutcome({
+          cancelled: Boolean(child.stopRequested),
+          childSignalAborted: child.signal.aborted,
+          outcomeStatus: child.outcome?.status,
+          taskStatus: child.value.task?.status,
+          completionState: child.value.task?.checkpoint?.completion?.state,
+        });
+        pendingSubtask?.settle({
+          ...classified,
+          steps: child.runtimeStages?.live(null).steps ?? 0,
+        });
+        assertCurrent();
         if (!child.outcome || child.outcome.status !== "completed" || child.value.task?.status !== "completed"
           || child.value.task.checkpoint?.completion?.state !== "verified") throw new Error("同事任務未完成；請查看同事聊天，不重複執行");
         return handoff({ completed: true, agentId: target.agentId, taskId: child.value.task.id, runId: child.id,
@@ -3733,6 +3802,12 @@ export class LocalWorkspaceHost {
             grantRevision: context.folderGrants?.workGrantScope(agentId).revision };
         } catch { /* The work card is optional. A damaged grant store never installs a content collector. */ }
       }
+      if (!parent && !parentSignal && !scheduledConnection && !commandExecution && !followUpQuestion && !this.realKey
+        && origin.source === "ui" && origin.channel === "rpc" && agent.kind === "main"
+        && (this.liveSubtasksClients.has(clientId) || !channel && this.chatWorkClients.get(clientId)?.subtasks)) {
+        owned.subtasks = new WorkSubtaskCollector([connection.apiKey]);
+        owned.subtasksHistoryStart = value.history.length;
+      }
       if (liveContentView && (binding.agent.runtimeId === "codex" || binding.agent.runtimeId === "pi")
         && reasoningSummaryPreference && this.reasoningSummaryClients.get(clientId) === reasoningSummaryPreference) owned.reasoningSummary = new LiveReasoningSummary();
       const livePlanAdmitted = liveContentView && binding.agent.runtimeId === "kimi" && livePlanSubscription
@@ -3831,6 +3906,7 @@ export class LocalWorkspaceHost {
           this.changed(workspaceId, agentId);
         },
         onRuntimeStageChanged: () => { this.saveRuntimeStages(owned); this.changed(owned.workspaceId, owned.agentId); },
+        onToolStartSeq: (name, startSeq) => { if (name === "agent_contact") owned.activeAgentContactStartSeq = startSeq; },
         compactionSource: () => owned.value,
         interaction: owned.interaction, ...(followUpQuestion ? { questionFollowUp: true } : {}), interactionUsage: () => tree.read().usage, retryActionKey,
         onQuestion: question => {
@@ -4146,38 +4222,60 @@ export class LocalWorkspaceHost {
   }
   private saveChatWork(job: LocalJob, drained: boolean): void {
     const work = job.chatWork;
-    if (!work) return;
+    const subtasksCollector = job.subtasks;
+    if (!work && !subtasksCollector) return;
     try {
       if (!drained || job.signal.aborted || !job.runtimeStages || !this.chatWorkClients.has(job.clientId)) return;
       const report = job.runtimeStages.snapshot();
       if (report.state === "running") return;
-      job.store.retainChatWork(job.id, job.lease.attemptId, work.historyStart, (replyText) => {
-        const capture = work.collector.finish(replyText);
-        const grants = job.context.folderGrants;
-        const grantScope = grants?.workGrantScope(job.agentId), currentGrantIds = grantScope?.grantIds ?? [];
-        const changeSet = work.grantRevision === grantScope?.revision ? capture.changeSet : undefined;
-        const tools = capture.tools.flatMap(tool => {
-          if (!tool.file) return [tool];
-          const { ref } = tool.file;
-          const target = grants?.workFileLinkTarget(job.agentId, ref.root, ref.rel);
-          return target && canonical(target.proof) === canonical(tool.file) ? [tool] : [];
+      const clientCaps = this.chatWorkClients.get(job.clientId);
+      if (work) {
+        job.store.retainChatWork(job.id, job.lease.attemptId, work.historyStart, (replyText) => {
+          const capture = work.collector.finish(replyText);
+          const grants = job.context.folderGrants;
+          const grantScope = grants?.workGrantScope(job.agentId), currentGrantIds = grantScope?.grantIds ?? [];
+          const changeSet = work.grantRevision === grantScope?.revision ? capture.changeSet : undefined;
+          const tools = capture.tools.flatMap(tool => {
+            if (!tool.file) return [tool];
+            const { ref } = tool.file;
+            const target = grants?.workFileLinkTarget(job.agentId, ref.root, ref.rel);
+            return target && canonical(target.proof) === canonical(tool.file) ? [tool] : [];
+          });
+          const selected = this.clients.get(job.clientId);
+          const commandWork = clientCaps?.commands && report.state === "completed"
+            && selected?.workspaceId === job.workspaceId && selected.agentId === job.agentId && !selected.channelId
+            && selected.epoch === job.selectionEpoch ? capture.commandWork : undefined;
+          const webSearches = clientCaps?.webSearch && capture.webSearches?.length
+            ? capture.webSearches.filter(step => workWebSearchEndsInReport(step, report)) : undefined;
+          const webCitationMarkers = webSearches?.length && capture.webSearches?.length === webSearches.length && capture.webCitationMarkers?.length
+            ? capture.webCitationMarkers : undefined;
+          return { tools, ...(changeSet ? { changeSet, contentGrantIds: currentGrantIds } : {}),
+            ...(commandWork ? { commandWork } : {}), ...(webSearches?.length ? { webSearches } : {}),
+            ...(webCitationMarkers ? { webCitationMarkers } : {}),
+            currentGrantIds, agentEpoch: job.binding.agent.agentEpoch };
         });
-        const selected = this.clients.get(job.clientId);
-        const clientCaps = this.chatWorkClients.get(job.clientId);
-        const commandWork = clientCaps?.commands && report.state === "completed"
-          && selected?.workspaceId === job.workspaceId && selected.agentId === job.agentId && !selected.channelId
-          && selected.epoch === job.selectionEpoch ? capture.commandWork : undefined;
-        const webSearches = clientCaps?.webSearch && capture.webSearches?.length
-          ? capture.webSearches.filter(step => workWebSearchEndsInReport(step, report)) : undefined;
-        const webCitationMarkers = webSearches?.length && capture.webSearches?.length === webSearches.length && capture.webCitationMarkers?.length
-          ? capture.webCitationMarkers : undefined;
-        return { tools, ...(changeSet ? { changeSet, contentGrantIds: currentGrantIds } : {}),
-          ...(commandWork ? { commandWork } : {}), ...(webSearches?.length ? { webSearches } : {}),
-          ...(webCitationMarkers ? { webCitationMarkers } : {}),
-          currentGrantIds, agentEpoch: job.binding.agent.agentEpoch };
-      });
+      }
+      // M6: persist subtasks to independent sidecar file so rolling back never invalidates conversation-work-<session>.json.
+      if (subtasksCollector && !job.channelId && clientCaps?.subtasks && job.subtasksHistoryStart !== undefined) {
+        const finished = subtasksCollector.finish();
+        const aligned = finished?.subtasks.filter(item => workSubtaskEndsInReport(item, report)) ?? [];
+        if (aligned.length) {
+          job.store.retainSubtaskWork(job.id, job.lease.attemptId, job.subtasksHistoryStart, () => ({
+            agentEpoch: job.binding.agent.agentEpoch,
+            subtasks: aligned,
+            ...(finished?.moreSubtasks ? { moreSubtasks: finished.moreSubtasks } : {}),
+          }));
+        }
+      }
     } catch { /* Optional metadata; do not expose contents or change the outcome. */ }
-    finally { work.collector.discard(); job.chatWork = undefined; }
+    finally {
+      work?.collector.discard();
+      job.chatWork = undefined;
+      subtasksCollector?.discard();
+      job.subtasks = undefined;
+      job.subtasksHistoryStart = undefined;
+      job.activeAgentContactStartSeq = undefined;
+    }
   }
   private noteCredentialFailure(job: LocalJob, error: unknown) {
     if (job.binding.agent.runtimeId === "claude") return; // Claude uses its native login and never owns the Workspace connection key.
