@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocket } from "ws";
@@ -494,8 +494,10 @@ test("H2 / H3 / H4' end-to-end Host delegation: live-trace subtasks (cancellable
   const timingsJson = JSON.stringify(snap.conversation.messageTimings);
   const consoleJoined = capturedConsole.join("\n");
 
+  assert.ok(exportedDiag?.path && existsSync(exportedDiag.path), "runtime diagnostic export file must exist");
+  const exportedDiagContent = readFileSync(exportedDiag.path, "utf8");
   assert.equal(stagesJson.includes(canaryName), false, "canary must not leak into runtimeStages snapshot");
-  assert.equal(JSON.stringify(exportedDiag).includes(canaryName), false, "canary must not leak into runtime diagnostic export");
+  assert.equal(exportedDiagContent.includes(canaryName), false, "canary must not leak into runtime diagnostic export file");
   assert.equal(JSON.stringify(archivedDiag ?? "").includes(canaryName), false, "canary must not leak into conversation diagnostic archive");
   assert.equal(timingsJson.includes(canaryName), false, "canary must not leak into messageTimings");
   assert.equal(consoleJoined.includes(canaryName), false, "canary must not leak into console output");
