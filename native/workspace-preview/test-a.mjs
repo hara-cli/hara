@@ -14,17 +14,24 @@ const dir=mkdtempSync(join(realpathSync(tmpdir()),"hara-preview-a-fixture-"));
 const cwd=realpathSync(new URL(".",import.meta.url).pathname);
 const env={...process.env,MACOSX_DEPLOYMENT_TARGET:"13.3"};
 const clang=(args)=>execFileSync("/usr/bin/clang",["-std=c11","-D_DARWIN_C_SOURCE","-mmacosx-version-min=13.3","-Wall","-Wextra","-Werror",...args],{cwd,env,stdio:["ignore","pipe","pipe"]});
-const pin=path=>{const bytes=readFileSync(path);return {bytes,sha256:createHash("sha256").update(bytes).digest("hex")};};
+const gate=join(dir,"gate");
+const signing=["-framework","Security","-framework","CoreFoundation"];
+const local=["-DHARA_PREVIEW_LOCAL_B",...signing];
+const sign=path=>{execFileSync("/usr/bin/codesign",["--force","--sign","-","--options","runtime",path],{stdio:"pipe"});
+ chmodSync(path,0o555);execFileSync("/usr/bin/codesign",["--verify","--strict",path],{stdio:"pipe"});};
+const pin=path=>{const bytes=readFileSync(path);return {bytes,sha256:createHash("sha256").update(bytes).digest("hex"),
+ cdhash:execFileSync(gate,["hash",path],{encoding:"utf8"}).trim()};};
 const fixture=(name,source,extra=[])=>{
- const c=join(dir,name+".c"), exe=join(dir,name);writeFileSync(c,source,{mode:0o600});clang([c,...extra,"-o",exe]);chmodSync(exe,0o500);return pin(exe);
+ const c=join(dir,name+".c"), exe=join(dir,name);writeFileSync(c,source,{mode:0o600});clang([c,...extra,"-o",exe]);sign(exe);return pin(exe);
 };
 let n=0;
 async function check(name,fn){await fn();console.log(`ok ${++n} - ${name}`);}
 try{
  const lib=join(dir,"preview.a"), worker=join(dir,"worker"), supervisor=join(dir,"supervisor");
  execFileSync(process.env.HARA_PREVIEW_RUSTC ?? join(process.env.HOME,".cargo/bin/rustc"),["--edition=2024","--crate-type","staticlib","-C","opt-level=2","-C","panic=abort","-C","strip=debuginfo","preview.rs","-o",lib],{cwd,env,stdio:["ignore","pipe","pipe"]});
- clang(["worker.c",lib,"-o",worker]);clang(["supervisor.c","-O2","-o",supervisor]);chmodSync(worker,0o500);chmodSync(supervisor,0o500);
- const bundle={worker:pin(worker),supervisor:pin(supervisor)};
+ clang(["test-g3-audit-gate.c",...signing,"-lbsm","-o",gate]);sign(gate);
+ clang(["worker.c",lib,"-o",worker]);clang(["supervisor.c",...local,"-O2","-o",supervisor]);sign(worker);sign(supervisor);
+ const bundle={worker:pin(worker),supervisor:pin(supervisor),auditGate:pin(gate)};
  const preview=(f,input,b=bundle,deadline=performance.now()+3000,signal=new AbortController().signal)=>
   parseIsolatedLocalPreview(b,f,Buffer.isBuffer(input)?input:Buffer.from(input),deadline,signal);
  const rejects=(f,input,b=bundle)=>assert.rejects(preview(f,input,b),{message:"Workspace file preview unavailable"});
@@ -62,6 +69,11 @@ try{
   await rejects("pdf","x");
   const first=preview("md","x");await rejects("md","x");assert.equal((await first).text,"x");
  });
+ await check("kernel peer dynamic CDHash and static worker CDHash reject wrong pins",async()=>{
+  await rejects("md","synthetic",{...bundle,supervisor:{...bundle.supervisor,cdhash:"0".repeat(40)}});
+  await rejects("md","synthetic",{...bundle,worker:{...bundle.worker,cdhash:"0".repeat(40)}});
+  assert.equal((await preview("md","still usable")).text,"still usable");
+ });
  // The probe has no access to real user data; check a fixture file, loopback
  // connection to a freshly allocated local listener, and a no-op child only.
  const canary=join(dir,"private-canary");writeFileSync(canary,"synthetic-only",{mode:0o600});
@@ -97,7 +109,7 @@ int main(void){
   const ac=new AbortController();const p=preview("md","",{...bundle,worker:slow},performance.now()+3000,ac.signal);setTimeout(()=>ac.abort(),150);
   await assert.rejects(p);assert.equal((await preview("md","next")).text,"next");
  });
- const low=join(dir,"low");clang(["-DPREVIEW_FOOTPRINT_LIMIT=1","supervisor.c","-O2","-o",low]);chmodSync(low,0o500);
+ const low=join(dir,"low");clang(["-DPREVIEW_FOOTPRINT_LIMIT=1","supervisor.c",...local,"-O2","-o",low]);sign(low);
  await check("parent watchdog rejects actual footprint with a test-only lower threshold",async()=>await rejects("md","",{...bundle,worker:slow,supervisor:pin(low)}));
  const names=join(dir,"names");
  const namesC=join(dir,"names.c");writeFileSync(namesC,`
@@ -126,7 +138,24 @@ int main(int argc,char **argv){if(argc!=3)return 2;int fd=open(argv[1],O_RDONLY|
  // Last test: deliberately simulate a lost supervisor after the start handshake.
  // No worker is actually launched by this synthetic supervisor. The reference
  // runner must still hold the slot because it cannot prove native cleanup.
- const unknown=fixture("unknown-cleanup",'#include <unistd.h>\n#include <signal.h>\nint main(void){char c; if(write(1,"R",1)!=1||read(0,&c,1)!=1||c!=\'G\')return 1;raise(SIGTERM);return 1;}');
+ const unknown=fixture("unknown-cleanup",`
+#include <unistd.h>
+#include <signal.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <stddef.h>
+int main(int argc,char **argv){
+ if(argc!=5)return 1;
+ struct sockaddr_un a={0};a.sun_family=AF_UNIX;
+ size_t len=strlen(argv[3]);if(!len||len>=sizeof(a.sun_path))return 1;
+ a.sun_len=(unsigned char)(offsetof(struct sockaddr_un,sun_path)+len+1);
+ memcpy(a.sun_path,argv[3],len+1);
+ int s=socket(AF_UNIX,SOCK_STREAM,0);
+ if(s<0||connect(s,(struct sockaddr*)&a,a.sun_len)||write(s,"R",1)!=1)return 1;
+ char c;if(write(1,"R",1)!=1||read(0,&c,1)!=1||c!='G')return 1;
+ close(s);raise(SIGTERM);return 1;
+}`);
  await check("unknown supervisor cleanup after start quarantines the shared slot",async()=>{
   await rejects("md","",{...bundle,supervisor:unknown});await rejects("md","no reuse");
  });

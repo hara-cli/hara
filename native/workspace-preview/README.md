@@ -38,8 +38,33 @@ provenance are not part of A. Do not enable any format on the basis of these tes
   input/output counts and an absolute time bound; proc_pid_rusage physical
   footprint polling (256 MiB threshold) is a watchdog, not a hard OS RAM cap.
   On rejection it kills and reaps the child; unknown cleanup holds the slot.
-- The reference runner verifies SHA-pinned binary bytes and writes only those
-  binaries to a private ephemeral directory, never document contents.
+- G3 requires one compile-time supervisor mode: HARA_PREVIEW_LOCAL_B or
+  HARA_PREVIEW_DISTRIBUTION_A. The latter embeds exact supervisor and worker
+  role/build identifiers; no default or runtime mode selection exists.
+  Link Security and CoreFoundation. The worker remains unchanged and receives
+  no socket, file path, authorization metadata or inherited ambient environment.
+  The signed helpers must be regular canonical single-link files, current UID,
+  mode 0555. Formal supervisor verifies its own Developer ID requirement and
+  the worker's matching Team, distinct role and same build identifier. Local
+  supervisor verifies the exact worker CDHash and ad-hoc hardened identity.
+  Both require a parsed empty/absent entitlement set and verify the worker
+  immediately before readiness and immediately before spawn.
+- In G3 the parent first opens a short, canonical 0700 private directory and
+  one-shot UDS listener. Local argv is worker, format, socket, worker CDHash;
+  distribution argv is worker, format, socket only. The supervisor connects
+  after exec and writes exactly R on both the UDS and stdout. The actual native
+  parent must authenticate the UDS peer's kernel LOCAL_PEERTOKEN (full token,
+  child PID and effective UID), obtain the actual running SecCode guest with
+  kSecGuestAttributeAudit, check its exact requirement (including build ID in
+  formal mode; exact CDHash in local mode), flags and empty entitlements, and
+  recheck child/operation/authorization and absolute deadline. Only then send
+  G and snapshot bytes on stdin. No PID-only or old stdout-only fallback.
+  Socket and pipes close on failure. This static worker check is not atomic
+  exec; no claim against an OS-compromised same-user trust boundary.
+- The private reference runner verifies SHA-pinned bytes, stages only those
+  binaries at 0555 and uses the test-only audit-token gate for synthetic
+  LOCAL_PEERTOKEN verification. The gate is never shipped or an RPC. The
+  reference runner never stages document contents.
   No raw worker response goes to the DTO consumer: strict schema, UTF-8,
   size and canonical serialization checks first. The real Desk port must
   validate/re-encode itself and visibly escape all Unicode Cf format controls
@@ -52,7 +77,11 @@ Local test (Node 22.23.1 and existing compatible dependencies, Darwin):
     node node_modules/typescript/bin/tsc
     node --import ./test/setup-isolated-home.mjs --test test/workspace-file-preview-a.test.mjs
     node native/workspace-preview/test-a.mjs
+    python3 native/workspace-preview/test-g3-native.py
 
 The last test builds short-lived synthetic binaries from this directory and
 runs the actual worker under Seatbelt. It uses only a private fixture canary,
 a new loopback test listener and synthetic file names. No real user state.
+
+The G3 test uses only ad-hoc signed synthetic binaries (no distribution keys).
+Actual minimum-OS, true signed App parent, formal bundle and delivery checks stay pending.
