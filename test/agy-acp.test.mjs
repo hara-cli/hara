@@ -495,3 +495,13 @@ test("runAgyAcpTurn: skips session/set_config_option for default model, applies 
     assert.equal(await waitPidDead(Number(readFileSync(pidFile, "utf8").trim())), true);
   }
 }));
+
+
+test("full-protected ACP preserves existing allow-once approval without a new UI hook", withTempWorkspace(async ({base,projectDir})=>{
+  const allowedFile=join(projectDir,"hello.txt");
+  writeFileSync(allowedFile,"ok","utf8");
+  const {scriptPath,pidFile}=createFakeAgyFixture(base,{mode:"normal",allowedFile});
+  const res=await runAgyAcpTurn({launch:{command:process.execPath,args:[scriptPath],env:process.env},cwd:projectDir,authorizedRoots:[projectDir],prompt:"Read hello.txt",tier:"full-protected",firstEventTimeoutMs:2000,turnTimeoutMs:5000});
+  assert.equal(res.ok,true);assert.equal(res.admissionReason,undefined);
+  assert.equal(await waitPidDead(Number(readFileSync(pidFile,"utf8").trim())),true);
+}));

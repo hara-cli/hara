@@ -895,10 +895,13 @@ function runtimeStageObserve<T>(state: PermitState, observe: () => T): T | undef
 /** Only a real Host permit may attach native lifecycle metadata. No renderer identity is accepted. */
 export function workspaceReadScheduleStatus(permit: WorkspaceRunPermit): string | undefined {
   const state = stateOf(permit);
-  if (!state.scheduleStatusAnswer) return undefined;
+  const read = state.scheduleStatusAnswer;
+  if (!read) return undefined;
   state.assertLive();
-  if (!state.started || permit.binding.agent.runtimeId !== "agy") throw new Error("Workspace schedule status authority unavailable");
-  const answer = state.scheduleStatusAnswer();
+  // Direct native drivers consume the registry-validated permit without the Pi loop's started flag.
+  if (permit.binding.agent.runtimeId !== "agy") throw new Error("Workspace schedule status authority unavailable");
+  state.scheduleStatusAnswer = undefined;
+  const answer = read();
   state.assertLive();
   return answer;
 }
