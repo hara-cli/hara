@@ -438,18 +438,22 @@ test("G2 real private transport: single-use phases, revocation revision, metadat
   const actual=await nativeObservation("read",{...target,expected:observation.observed},observation);
   assert.equal(actual.bytes.toString(),fileBody);
   assert.deepEqual(await ok("return",{previewId,ticketId,observed:actual.observed,exactNativeNames:true}),{state:"display",previewId,revision:0});
-  const metrics=[],roundTrips=[];
+  const metrics=[],roundTrips=[],authorityCounts=[];
+  const authority=LocalWorkspaceHost.prototype.previewAuthority;
+  let authorityCalls=0;
+  LocalWorkspaceHost.prototype.previewAuthority=function(...args){authorityCalls++;return authority.apply(this,args);};
   const original=LocalWorkspaceHost.prototype.nativeFilePreview;
   LocalWorkspaceHost.prototype.nativeFilePreview=function(owner,action,...args){
-    const start=performance.now();try{return original.call(this,owner,action,...args);}
-    finally{if(action==="check")metrics.push(performance.now()-start);}
+    const start=performance.now(), before=authorityCalls;try{return original.call(this,owner,action,...args);}
+    finally{if(action==="check"){ metrics.push(performance.now()-start);authorityCounts.push(authorityCalls-before); }}
   };
   try{
     for(let i=0;i<24;i++){
       const start=performance.now();const checked=await ok("check",{previewId,...witness});
       roundTrips.push(performance.now()-start);assert.deepEqual(checked,{state:"current",previewId,revision:0});
     }
-  }finally{LocalWorkspaceHost.prototype.nativeFilePreview=original;}
+  }finally{LocalWorkspaceHost.prototype.nativeFilePreview=original;LocalWorkspaceHost.prototype.previewAuthority=authority;}
+  assert.deepEqual(authorityCounts,Array(24).fill(1),"each check reconstructs authority exactly once");
   const max=Math.max(...metrics);console.log("G2_CHECK_LATENCY "+JSON.stringify({count:metrics.length,hostMs:metrics.map(n=>+n.toFixed(3)),roundTripMs:roundTrips.map(n=>+n.toFixed(3)),syntheticAliases:12,maxHostMs:+max.toFixed(3)}));
   assert.equal(metrics.length,24);assert.ok(max<1000,"Core metadata authority check must fit spare 1s budget for a synthetic private APFS fixture");
   const event=await waiting;assert.deepEqual(event,{status:200,body:{kind:"heartbeat",revision:0}});

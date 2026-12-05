@@ -1010,6 +1010,13 @@ export class LocalWorkspaceHost {
     const locator=this.filePreviewTickets.locator(owner,id,stage[action]);
     // Never use the frozen scope as evidence of a current grant or selection.
     try {
+      // For check, the registry's synchronous approval callback already reconstructs
+      // the current authority and compares its scope, grant and proof to the saved
+      // entry. The locator scope here is only its identity, never cached permission.
+      if (action==="check") {
+        this.filePreviewTickets.check(id,locator.scope,observed,names);
+        return {state:"current",previewId:id};
+      }
       const {scope}=this.previewAuthority(owner,locator.scope,locator.source,locator.scope.viewEpoch);
       switch (action) {
         case "prepare": return this.filePreviewTickets.prepare(id,scope);
@@ -1017,7 +1024,6 @@ export class LocalWorkspaceHost {
         case "issue": return this.filePreviewTickets.issue(id,scope);
         case "open": this.filePreviewTickets.open(id,ticket,scope,observed,names); return {state:"opened",previewId:id};
         case "return": this.filePreviewTickets.confirm(id,ticket,scope,observed,names); return {state:"display",previewId:id};
-        case "check": this.filePreviewTickets.check(id,scope,observed,names); return {state:"current",previewId:id};
         case "close": this.filePreviewTickets.close(id,scope); return {state:"closed"};
         case "discard": this.filePreviewTickets.discard(id,owner); return {state:"discarded"};
       }
