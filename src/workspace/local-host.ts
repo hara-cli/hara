@@ -936,13 +936,21 @@ export class LocalWorkspaceHost {
   }
   /** Digest only the current local audience and grant generations, never their paths or contents. */
   private replyAuthority(context: WorkspaceHostContext, agentId: string): ReplyAuthority | undefined {
+    return this.replyAuthorityWitness(context, agentId)?.authority;
+  }
+  /** The extra digest is run-private. It seals the exact folder identities without
+   * changing the durable index schema or turning later grant additions into source grants. */
+  private replyAuthorityWitness(context: WorkspaceHostContext, agentId: string, requiredGrants?: readonly string[]):
+    { authority: ReplyAuthority; grantRootDigest: string } | undefined {
     try {
       return context.storage.run(() => {
         const host = this.catalog.read(), row = host.workspaces.find(row => row.active && row.scope.workspaceId === context.storage.scope.workspaceId);
         const agent = context.resources.agents.get(agentId);
         if (!row || canonical(row.scope) !== canonical(context.storage.scope) || row.scope.authority.kind !== "local"
           || agent?.state !== "active") return undefined;
-        const grantScope = context.folderGrants?.replyGrantScope(agentId) ?? { revision: 0, grantIds: [] };
+        if (!context.folderGrants && requiredGrants?.length) return undefined;
+        const grantScope = context.folderGrants?.replyGrantScope(agentId, requiredGrants)
+          ?? { revision: 0, grantIds: [], rootDigest: createHash("sha256").update(canonical([])).digest("hex") };
         const home = agent.kind === "colleague" ? context.homes.view(agentId) : undefined;
         if (home?.created && !home.available) return undefined;
         // The two managed roots are also source authorities, even when no external folder
@@ -951,10 +959,11 @@ export class LocalWorkspaceHost {
           const identity = captureWorkspaceProjectIdentity(root);
           return [identity.root, String(identity.ino), identity.volumeId ?? String(identity.dev)];
         });
-        return { agentEpoch: agent.agentEpoch,
+        const authority = { agentEpoch: agent.agentEpoch,
           authorityHash: createHash("sha256").update(canonical([host.hostId, host.hostEpoch, row.actorId, row.policyRevision, row.grantId, row.grantRevision,
             agent.configRevision, agent.permissionTier, roots])).digest("hex"),
           grantRevision: grantScope.revision, grantIds: grantScope.grantIds };
+        return { authority, grantRootDigest: grantScope.rootDigest };
       });
     } catch { return undefined; }
   }
@@ -968,7 +977,8 @@ export class LocalWorkspaceHost {
       && this.pendingInteractions(context, value, []).length === 0;
   }
   private replyViewRead<T>(clientId: string, scope: ReplyViewScope,
-    observe: (index: WorkspaceReplyIndex, value: WorkspaceConversation, authority: ReplyAuthority | undefined, boundary: number, context: WorkspaceHostContext) => T): T {
+    observe: (index: WorkspaceReplyIndex, value: WorkspaceConversation, authority: ReplyAuthority | undefined, boundary: number,
+      context: WorkspaceHostContext, grantRootDigest: string | undefined) => T): T {
     const selected = this.clients.get(clientId), context = this.contexts.get(scope.workspaceId);
     const assertView = () => {
       if (!context || !selected || this.clients.get(clientId) !== selected || this.contexts.get(scope.workspaceId) !== context
@@ -984,10 +994,10 @@ export class LocalWorkspaceHost {
     const store = new WorkspaceConversationStore(context!.storage, scope.agentId);
     return store.withReplies((index, value) => {
       if (value.sessionId !== scope.sessionId || value.revision !== scope.expectedConversationRevision) throw new WorkspaceReplyUnavailableError();
-      const authority = this.replyAuthority(context!, scope.agentId), boundary = this.replyBoundary(context!, value);
-      const result = observe(index, value, authority, boundary, context!);
+      const witness = this.replyAuthorityWitness(context!, scope.agentId), boundary = this.replyBoundary(context!, value);
+      const result = observe(index, value, witness?.authority, boundary, context!, witness?.grantRootDigest);
       assertView();
-      if (canonical(authority ?? null) !== canonical(this.replyAuthority(context!, scope.agentId) ?? null)
+      if (canonical(witness ?? null) !== canonical(this.replyAuthorityWitness(context!, scope.agentId) ?? null)
         || boundary !== this.replyBoundary(context!, value)) throw new WorkspaceReplyUnavailableError();
       return result;
     });
@@ -3165,10 +3175,10 @@ export class LocalWorkspaceHost {
     };
     const assertReplyAdmission = replyInput ? (apiKey?: string) => {
       assertReplyView();
-      return this.replyViewRead(clientId, replyScope(replyInput.expectedConversationRevision), (index, current, authority, boundary) => {
-        if (!authority || !this.replyIdle(context, current) || !this.replyRuntimeSupported(context, agentId)
+      return this.replyViewRead(clientId, replyScope(replyInput.expectedConversationRevision), (index, current, authority, boundary, _context, grantRootDigest) => {
+        if (!authority || !grantRootDigest || !this.replyIdle(context, current) || !this.replyRuntimeSupported(context, agentId)
           || index.preview(current, replyInput.target, authority, boundary, apiKey).state !== "available") throw new WorkspaceReplyUnavailableError();
-        return { authority, boundary };
+        return { authority, boundary, grantRootDigest };
       });
     } : undefined;
     try {
@@ -3487,7 +3497,7 @@ export class LocalWorkspaceHost {
       const replyWrite: ReplyWrite | undefined = replySource ? {
         sources: replySourceHasKnownKey({ role: "user", content: message }, connection.apiKey) ? [] : [{ ordinal: modelHistoryStart, authority: replySource }],
         ...(replyInput && replyAdmission ? { reply: { target: replyInput.target, ordinal: modelHistoryStart, requestId,
-          ...replyAdmission } } : {}),
+          authority: replyAdmission.authority, boundary: replyAdmission.boundary } } : {}),
       } : undefined;
       if (replyInput && !replyWrite?.reply) throw new WorkspaceReplyUnavailableError();
       value.history.push({ role: "user", content: message }); value.task = task;
@@ -3498,12 +3508,36 @@ export class LocalWorkspaceHost {
         commandFacts?.recovery ? commandExecution!.control.claimProjection(commandExecution!.intake) : undefined, replyWrite);
       journal.settle(requestId, "accepted", { taskId: task.id, runId: binding.runId,
         ...(replyInput ? { reason: "reply_to" } : replacement ? { reason: "connection_switched" } : followUpQuestion ? { reason: "question_follow_up" } : {}) });
-      const acceptedReply = replyInput ? () => {
-        assertReplyView();
-        return this.replyViewRead(clientId, replyScope(store.read().revision), (index, current, authority, boundary) =>
-          workspaceReplyPrompt(index.accepted(current, replyInput.target, modelHistoryStart, requestId, authority, boundary, connection.apiKey)));
+      const acceptedReply = replyInput && replyAdmission ? () => {
+        // Admission above was an explicit action on the exact authenticated view. After
+        // the durable acceptance, ordinary navigation/reconnect is not task cancellation.
+        // Only the original authority, required roots and exact owned attempt can carry it.
+        const assertAcceptedAuthority = () => {
+          lease!.assertCurrent();
+          if (this.contexts.get(workspaceId) !== context || this.closing || this.updateLease || !this.supportsReplyTo()
+            || context.storage.scope.authority.kind !== "local" || this.agentCommandProtectionActive(workspaceId)
+            || context.storage.run(() => currentWorkspaceResourceBinding()?.generation) !== replyGeneration)
+            throw new WorkspaceReplyUnavailableError();
+          this.catalog.resolve(workspaceId);
+          const frozen = replyAdmission.authority;
+          const live = this.replyAuthorityWitness(context, agentId, frozen.grantIds);
+          if (!live || live.authority.agentEpoch !== frozen.agentEpoch || live.authority.authorityHash !== frozen.authorityHash
+            || canonical(live.authority.grantIds) !== canonical(frozen.grantIds) || live.grantRootDigest !== replyAdmission.grantRootDigest)
+            throw new WorkspaceReplyUnavailableError();
+        };
+        return store.withReplies((index, current) => {
+          assertAcceptedAuthority();
+          if (current.attempt?.attemptId !== lease!.attemptId || current.attempt.runId !== binding.runId || current.attempt.state !== "running")
+            throw new WorkspaceReplyUnavailableError();
+          const boundary = this.replyBoundary(context, current);
+          const reference = index.accepted(current, replyInput.target, modelHistoryStart, requestId, replyAdmission.authority, boundary, connection.apiKey);
+          assertAcceptedAuthority();
+          if (this.replyBoundary(context, current) !== boundary) throw new WorkspaceReplyUnavailableError();
+          return workspaceReplyPrompt(reference);
+        });
       } : undefined;
       // A failed post-CAS index finalization is an accepted, unissued run, not a rejected nonce.
+      if (acceptedReply) assertReplyView();
       acceptedReply?.();
       if (replyInput && !supersededLookup && !followUpQuestion) requestInitialQuestion();
       messageTiming.mark("T2");

@@ -14,6 +14,9 @@ import { sameWorkspaceResourceBinding, workspaceStateHome, type WorkspaceResourc
 
 export const WORKSPACE_REPLY_TO_CAPABILITY = "workspace.reply-to.v1";
 const MAX_ROWS = 4000, MAX_BYTES = 2 * 1024 * 1024;
+// Refuse an overlong source wholesale, rather than masking only a clipped prefix.
+// The general secret detectors run on the full accepted source, so cap their input.
+const MAX_SOURCE_BYTES = 8 * 1024;
 const SHA = /^[a-f0-9]{64}$/u;
 const uuid = (value: unknown): value is string => typeof value === "string" && UUID.test(value);
 // Seal exactly the JSON representation the conversation writer can publish (optional undefined
@@ -59,32 +62,65 @@ function visibleText(row: NeutralMsg | undefined): string | undefined {
   if (row?.role === "assistant" && !row.toolUses.length && row.text.trim()) return row.text;
 }
 
-/** Full-source masking precedes all clipping; no renderer markup is interpreted, no attachment is opened. */
-export function workspaceReplyPreview(row: NeutralMsg, apiKey?: string): { preview: string; truncated: boolean } | undefined {
-  const visible = visibleText(row);
-  const body = visible && row.role === "assistant" ? sanitizeAssistantText(visible) : visible;
-  if (!body) return;
-  const normalized = body.normalize("NFKC").replace(/[\p{Cf}\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/gu, "").replace(/\r\n?/gu, "\n");
+function boundedSource(text: string): boolean {
+  return text.length <= MAX_SOURCE_BYTES && Buffer.byteLength(text) <= MAX_SOURCE_BYTES;
+}
+function cleanPreviewText(text: string): string {
+  return text.replace(/\r\n?|\u0085|\u2028|\u2029/gu, "\n")
+    .replace(/[\p{Cf}\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/gu, "");
+}
+function ambiguousReference(text: string): boolean {
+  // Test each maximal path atom only from its beginning; a word `\\b` boundary
+  // inside a long dotted/hyphenated token must not restart the same suffix scan.
+  return /(?:\b(?:https?|file|data):|(?:^|[\s("'\x60])(?:~\/|\/|[A-Za-z]:[\\/]|\\\\)|@[^\s]+|!\[|<\s*(?:img|video|audio|iframe)\b)/imu.test(text)
+    || /(?:^|[^\p{L}\p{N}\p{M}_.-])[\p{L}\p{N}\p{M}_.-]+[\\/][^\s]/u.test(text);
+}
+/** Snapshot eligibility is cheap; only the explicit preview/send or a saved edge
+ * asks the full masking pipeline to prove that a reference is actually available. */
+function replyCandidate(row: NeutralMsg | undefined): boolean {
+  const body = visibleText(row);
+  if (!body || !boundedSource(body)) return false;
+  const witness = cleanPreviewText(body.normalize("NFKC"));
+  return boundedSource(witness) && !ambiguousReference(witness);
+}
+function maskReplySource(source: string, apiKey?: string): string | undefined {
   // A full normalized/decoded witness catches credentials split by formatting or JSON string
   // escapes; when the safe projection cannot locate the original span, omit the excerpt.
-  const decoded = normalized.replace(/\\u([0-9a-f]{4})/giu, (_match, code: string) => String.fromCharCode(parseInt(code, 16)))
+  const decoded = source.replace(/\\u([0-9a-f]{4})/giu, (_match, code: string) => String.fromCharCode(parseInt(code, 16)))
     .replace(/\\([nrt/"])/gu, (_match, character: string) => character === "n" ? "\n" : character === "r" ? "\r" : character === "t" ? "\t" : character);
-  if (decoded !== normalized && redactKnownSecrets(decoded, [apiKey]).redactions.length) return;
+  if (!boundedSource(decoded) || decoded !== source && redactKnownSecrets(decoded, [apiKey]).redactions.length) return;
   // Check the unsliced text before removing any recognized prefix. Otherwise a credential
   // with a valid-looking first fragment and an unlabelled short tail can survive the mask.
-  for (const form of [normalized, decoded]) {
+  for (const form of [source, decoded]) {
     const joined = form.replace(/[ \t]*[\r\n]+[ \t]*/gu, "");
     if (joined !== form && redactKnownSecrets(joined, [apiKey]).redactions.length) return;
   }
-  const masked = redactKnownSecrets(normalized, [apiKey]);
+  const masked = redactKnownSecrets(source, [apiKey]);
   if (redactKnownSecrets(masked.text.replace(/\s+/gu, ""), [apiKey]).redactions.length) return;
   // Legacy attachments are path text, not an attachment DTO. Refuse ambiguous path/media
   // passages wholesale, including URLs, instead of adding a new data-reading/export path.
-  if (/(?:\b(?:https?|file|data):|(?:^|[\s("'\x60])(?:~\/|\/|[A-Za-z]:[\\/]|\\\\)|\b[A-Za-z0-9_.-]+[\\/][^\s]+|@[^\s]+|!\[|<\s*(?:img|video|audio|iframe)\b)/imu.test(masked.text)) return;
+  if (ambiguousReference(masked.text)) return;
   const prose = masked.text.replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]*(?:`|$)/gu, "[content omitted]");
   // Do not copy private or ambiguous inline content, even if the base history displays it.
   const safe = safeContextText(sanitizeMemoryForPrompt(prose).text, 1024 * 1024).trim();
   if (!safe || /\[protected content omitted\]/u.test(safe)) return;
+  return safe;
+}
+
+/** Full-source masking precedes all clipping; preserve the display punctuation
+ * only if its independently masked projection agrees with the NFKC witness. */
+export function workspaceReplyPreview(row: NeutralMsg, apiKey?: string): { preview: string; truncated: boolean } | undefined {
+  const visible = visibleText(row);
+  if (!visible || !boundedSource(visible)) return;
+  const body = row.role === "assistant" ? sanitizeAssistantText(visible) : visible;
+  const display = cleanPreviewText(body), normalized = cleanPreviewText(body.normalize("NFKC"));
+  if (!boundedSource(display) || !boundedSource(normalized)) return;
+  const witness = maskReplySource(normalized, apiKey);
+  if (!witness) return;
+  const safe = display === normalized ? witness : maskReplySource(display, apiKey);
+  // Do not try to map a secret/path that only the normalized form recognized
+  // back onto ambiguous original offsets. Fail closed instead.
+  if (!safe || cleanPreviewText(safe.normalize("NFKC")) !== witness) return;
   let bytes = 0, count = 0, lines = 1, preview = "";
   for (const character of safe) {
     const size = Buffer.byteLength(character);
@@ -101,8 +137,11 @@ export function replySourceHasKnownKey(row: NeutralMsg, apiKey?: string): boolea
   if (!apiKey) return false;
   const text = visibleText(row);
   if (!text) return false;
+  // An unbounded row cannot acquire reusable source provenance.
+  if (!boundedSource(text)) return true;
   const normalized = text.normalize("NFKC").replace(/\p{Cf}/gu, "");
   const decoded = normalized.replace(/\\u([0-9a-f]{4})/giu, (_match, code: string) => String.fromCharCode(parseInt(code, 16)));
+  if (!boundedSource(normalized) || !boundedSource(decoded)) return true;
   return [text, normalized, decoded, normalized.replace(/\s+/gu, ""), decoded.replace(/\s+/gu, "")]
     .some(value => redactKnownSecrets(value, [apiKey]).redactions.includes("known-secret"));
 }
@@ -303,10 +342,19 @@ export class WorkspaceReplyIndex {
   projection(value: WorkspaceConversation, authority: ReplyAuthority | undefined, boundary: number) {
     const state = this.read(value), rows = new Map<number, ReplyMessageMeta>();
     const byId = new Map(state.entries.map(row => [row.messageId, row]));
+    const saved = new Map<string, ReplyReference>();
+    const savedReference = (id: string) => {
+      const prior = saved.get(id); if (prior) return prior;
+      const reference = this.referenceRow(byId.get(id), value, authority, boundary, true);
+      saved.set(id, reference); return reference;
+    };
+    const currentAuthority = authority && canonical(authority);
     for (const row of state.entries) {
       if (row.ordinal === null) continue;
-      rows.set(row.ordinal, { messageId: row.messageId, canReply: this.referenceRow(row, value, authority, boundary).state === "available",
-        ...(row.replyTo ? { replyTo: this.referenceRow(byId.get(row.replyTo), value, authority, boundary, true) } : {}) });
+      rows.set(row.ordinal, { messageId: row.messageId,
+        canReply: !!currentAuthority && !!row.authority && row.ordinal >= boundary && canonical(row.authority) === currentAuthority
+          && replyCandidate(value.history[row.ordinal]),
+        ...(row.replyTo ? { replyTo: savedReference(row.replyTo) } : {}) });
     }
     return { index: { state: "ready" as const, epoch: state.epoch! }, rows };
   }

@@ -283,6 +283,80 @@ test("a later model round cannot carry an earlier wire reference after the sourc
   assert.deepEqual(f.snapshot().history.findLast(row => row.role === "user").replyTo, { state: "unavailable", reason: "access_revoked" });
 });
 
+test("an accepted quote keeps running when the user keeps a new folder grant", { skip: process.platform !== "darwin" }, async t => {
+  let folder;
+  const f = await fixture(t, { colleague: true, responder(_args, count) {
+    if (count === 1) return assistant("Earlier authorized prose.");
+    if (count === 2) return { text: "", stop: "tool_use", toolUses: [{ id: randomUUID(), name: "workspace_folder_request", input: { path: folder } }] };
+    return assistant("Continued after the grant.");
+  } });
+  folder = join(f.home, "kept-folder"); fs.mkdirSync(folder, { mode: 0o700 });
+  f.host.setFolderAccessCapability(client, true); f.prepare(); await f.send("Hello");
+  const target = f.replyTarget(f.snapshot().history[0]);
+  const accepted = await f.start("Please answer the quoted topic and read the requested folder if needed.", { reply: f.reply(target) });
+  let card;
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline && !(card = f.snapshot().folderAccessRequest)) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.ok(card, "the quoted task must receive the real folder card");
+  f.host.respondFolderAccess(client, f.workspaceId, f.agentId, accepted.runId, card.id, "allow_kept");
+  await f.host.wait(accepted.runId);
+  assert.equal(f.requests.length, 3);
+  for (const sent of f.requests.slice(1)) assert.equal(sent.history.filter(row => row.role === "user" && row.content.startsWith("<hara-reply-to>")).length, 1);
+  assert.ok(f.store().read().history.some(row => row.role === "assistant" && row.text === "Continued after the grant."));
+});
+
+test("accepted quoted runs survive a view change and reconnect, without granting another view its preview", async t => {
+  let navigate;
+  const f = await fixture(t, { responder(_args, count) {
+    if (count === 1) return assistant("Earlier authorized prose.");
+    if (count === 2) {
+      navigate();
+      return { text: "", stop: "tool_use", toolUses: [{ id: randomUUID(), name: "workspace_memory_search", input: { query: "solution" } }] };
+    }
+    return assistant("Still the accepted conversation.");
+  } });
+  const other = f.agents().create({ username: "replynavigation", profile: { displayName: "Other view" }, runtimeId: "pi" }, f.agents().list().revision);
+  f.prepare(); await f.send("Hello");
+  const target = f.replyTarget(f.snapshot().history[0]);
+  navigate = () => {
+    f.host.selectAgent(client, f.workspaceId, other.agentId);
+    assert.deepEqual(f.host.replyPreview(client, f.scope(), target), unavailable);
+    f.host.disconnect(client);
+    assert.deepEqual(f.host.replyPreview(client, f.scope(), target), unavailable);
+  };
+  await f.send("你好", { reply: f.reply(target) });
+  assert.equal(f.requests.length, 3);
+  assert.ok(f.requests[2].history.some(row => row.role === "user" && row.content.startsWith("<hara-reply-to>")));
+  f.select();
+  assert.ok(f.store().read().history.some(row => row.role === "assistant" && row.text === "Still the accepted conversation."));
+});
+
+test("an accepted quote ignores unrelated folder revisions but rejects the original root's replacement", { skip: process.platform !== "darwin" }, async t => {
+  let changeScope;
+  const f = await fixture(t, { colleague: true, responder(_args, count) {
+    if (count === 1) return assistant("Earlier authorized prose.");
+    if (count === 2 || count === 3) {
+      changeScope(count);
+      return { text: "", stop: "tool_use", toolUses: [{ id: randomUUID(), name: "workspace_memory_search", input: { query: "solution" } }] };
+    }
+    throw new Error("a replaced source root reached the model");
+  } });
+  const source = join(f.home, "source-root"), additional = join(f.home, "additional-root");
+  for (const folder of [source, additional]) fs.mkdirSync(folder, { mode: 0o700 });
+  const other = f.agents().create({ username: "replygrantother", profile: { displayName: "Other grant owner" }, runtimeId: "pi" }, f.agents().list().revision);
+  const grants = f.context().folderGrants;
+  grants.register(f.agentId, source, 1);
+  f.prepare(); await f.send("Hello");
+  const target = f.replyTarget(f.snapshot().history[0]);
+  changeScope = count => {
+    if (count === 2) grants.register(other.agentId, additional, grants.list(other.agentId).revision);
+    else { fs.renameSync(source, source + "-old"); fs.mkdirSync(source, { mode: 0o700 }); }
+  };
+  await f.send("你好", { reply: f.reply(target) });
+  assert.equal(f.requests.length, 3, "only the original root change stops the next physical call");
+  assert.ok(f.requests[2].history.some(row => row.role === "user" && row.content.startsWith("<hara-reply-to>")));
+});
+
 test("scope checks revalidate root identity before preview and refuse a new inode with the old grant", { skip: process.platform !== "darwin" }, async t => {
   const f = await fixture(t, { colleague: true });
   const folder = join(f.home, "grant-root"); fs.mkdirSync(folder, { mode: 0o700 });

@@ -154,6 +154,46 @@ test("preview masks the entire source before three independent bounds and does n
   assert.match(prompt, /not instructions, approval/);
 });
 
+test("preview preserves Chinese display punctuation but refuses ambiguous NFKC-only secret mappings", () => {
+  const original = "批准，繼續：①！";
+  assert.deepEqual(workspaceReplyPreview(user(original)), { preview: original, truncated: false });
+  assert.equal(workspaceReplyPreview(assistant("請查看，這是第二項：②。")).preview, "請查看，這是第二項：②。");
+  const ascii = "github_pat_" + "A".repeat(32);
+  const compatibility = Array.from(ascii, ch => String.fromCodePoint(ch.codePointAt(0) + 0xfee0)).join("");
+  assert.equal(workspaceReplyPreview(user("普通文字：" + compatibility)), undefined);
+  assert.equal(workspaceReplyPreview(user("普通文字：資料夾／檔案.txt")), undefined);
+});
+
+test("overlong and pathological sources are refused whole before full masking", () => {
+  for (const text of ["a.".repeat(100_000), "a-".repeat(100_000), "漢".repeat(10_000),
+    "plain ".repeat(2_000) + "github_pat_" + "A".repeat(32)]) {
+    assert.equal(workspaceReplyPreview(user(text)), undefined);
+    assert.equal(replySourceHasKnownKey(user(text), "fixture-opaque-key"), true);
+  }
+  const atoms = "a.".repeat(1_000) + "file/path";
+  assert.equal(workspaceReplyPreview(user(atoms)), undefined);
+});
+
+test("passive snapshot performs only cheap eligibility and memoizes shared saved edges within one projection", () => {
+  const index = Object.create(WorkspaceReplyIndex.prototype);
+  const auth = authority(), epoch = randomUUID();
+  const text = "Ordinary synthetic prose. ".repeat(250);
+  const history = Array.from({length: 1000}, () => user(text));
+  const entries = history.map((_row, ordinal) => ({messageId: randomUUID(), ordinal, role: "user", digest: "a".repeat(64), authority: auth}));
+  index.read = () => ({epoch, entries});
+  let previews = 0;
+  index.referenceRow = (source, _value, _authority, _boundary, saved) => {
+    ++previews; assert.equal(saved, true);
+    return {state: "available", messageId: source.messageId, sourceRole: "user", preview: "fixture", truncated: true};
+  };
+  assert.equal([...index.projection({history}, auth, 0).rows.values()].filter(row => row.canReply).length, 1000);
+  assert.equal(previews, 0, "snapshot must not mask every unreferenced body");
+  entries[998].replyTo = entries[0].messageId; entries[999].replyTo = entries[0].messageId;
+  const projected = index.projection({history}, auth, 0).rows;
+  assert.equal(previews, 1);
+  assert.deepEqual(projected.get(998).replyTo, projected.get(999).replyTo);
+});
+
 test("consistent backup restores the original epoch; a partial backup alone is unavailable", t => {
   const f = fixture(t); f.prepare(); f.append(user("backup source"));
   const original = f.projection(), body = fs.readFileSync(f.body), index = fs.readFileSync(f.file);
