@@ -69,6 +69,7 @@ import { openLocalWorkspaceDevRoot } from "./local-dev-root.js";
 import { localWorkspaceFileTools, withWorkspaceToolReceipts } from "./local-tools.js";
 import { WorkspaceFolderGrants } from "./folder-grants.js";
 import { workspaceFileLinkMessageRef, workspaceSavedFileLinkCandidates, type WorkspaceFileLinkMessageRef, type WorkspaceFileLinkSource, type WorkspaceWorkCardLinkRef } from "./file-link-source.js";
+import { WorkspaceFilePreviewTickets, type PreviewScope, type PreviewSource, type PreviewTarget } from "./file-preview-tickets.js";
 import { isWorkspaceOpenedFileLink, WorkspaceFileLinkTickets, type WorkspaceFileLinkBasis, type WorkspaceFileLinkView } from "./file-link-tickets.js";
 import { WorkspaceFolderAccess, type FolderAccessDecision } from "./folder-access.js";
 import { createWorkspaceSyntheticProvider, SYNTHETIC_CONNECTION } from "./synthetic-provider.js";
@@ -264,6 +265,7 @@ export class LocalWorkspaceHost {
   private readonly mcpOwnerReview: WorkspaceMcpOwnerReview;
   private readonly clients = new Map<string, { workspaceId: string | null; agentId: string | null; channelId?: string; epoch: number }>();
   private readonly fileLinkTickets = new WorkspaceFileLinkTickets();
+  private readonly filePreviewTickets = new WorkspaceFilePreviewTickets();
   private readonly chatWorkClients = new Map<string, boolean>();
   private readonly chatWorkLinkViews = new Map<string, Map<string, { view: WorkspaceFileLinkView; indexes: Set<number> }>>();
   private readonly channels = new Map<string, WorkspaceLocalChannels>();
@@ -639,6 +641,7 @@ export class LocalWorkspaceHost {
         if (canonical([current.scope, current.actorId, current.policyRevision, current.grantId, current.grantRevision]) !== expected) throw new Error("Workspace authority changed; reopen explicitly");
       } catch (error) {
         this.fileLinkTickets.invalidate(scope => scope.workspaceId === workspaceId);
+        this.filePreviewTickets.invalidate(scope => scope.workspaceId === workspaceId);
         throw error;
       }
     };
@@ -671,7 +674,10 @@ export class LocalWorkspaceHost {
     const folders = new WorkspaceLegacyResources(storage);
     if (this.options.mode === "workspace" && process.platform === "darwin" && storage.scope.authority.kind === "local") {
       context.folderGrants = new WorkspaceFolderGrants(storage, this.root, this.options.discoveryHome ?? this.options.hostHome,
-        () => this.fileLinkTickets.invalidate(scope => scope.workspaceId === workspaceId));
+        () => {
+          this.fileLinkTickets.invalidate(scope => scope.workspaceId === workspaceId);
+          this.filePreviewTickets.invalidate(scope => scope.workspaceId === workspaceId);
+        });
     }
     context.legacyBusiness = this.options.legacyBusinessFactory?.({ storage, features: context.features, resources: folders })
       ?? new WorkspaceLegacyBusiness(storage, context.features, folders, { commands: { authorize: () => undefined,
@@ -896,12 +902,46 @@ export class LocalWorkspaceHost {
       }, expires);
   }
 
+  /** Future native-only A-slice adapter. Unreachable from production RPC while preview rollout is closed.
+   * Both saved-source variants deliberately pass through the existing grant policy, not the media registry.
+   * The actual native binding and exact-name witness are checked by the native transport/broker before entry. */
+  private registerFilePreviewReference(scope: PreviewScope, source: PreviewSource, target: PreviewTarget) {
+    scope = Object.freeze({ ...scope });
+    source = Object.freeze({ ...source });
+    target = Object.freeze({ ...target, components: Object.freeze([...target.components]), witness: Object.freeze({ ...target.witness }) });
+    const savedSource: WorkspaceFileLinkSource = source.kind === "saved-message"
+      ? { historyIndex: source.historyIndex, digest: source.digest }
+      : { attemptId: source.attemptId, kind: "tool", index: source.index, digest: source.digest };
+    const start = source.kind === "saved-message" ? source.start : 0;
+    const checkGrant = () => {
+      this.selectedFileLinkView(scope.clientId, scope, scope.viewEpoch);
+      return this.fileLinkTarget(scope, savedSource, start, target.witness.actualPath);
+    };
+    const admitted = checkGrant();
+    const grantMatches = (current: ReturnType<typeof checkGrant>) =>
+      current.agentEpoch === scope.agentEpoch && current.grant.grantId === scope.grantId
+      && current.grant.grantRevision === scope.grantRevision && current.grant.root === target.root
+      && canonical(current.grant.components) === canonical(target.components)
+      && current.grant.volumeId === target.witness.volumeId && current.grant.rootDevice === target.witness.rootDevice
+      && current.grant.rootInode === target.witness.rootInode
+      && (!current.proof || current.proof.leafDevice === target.witness.leafDevice && current.proof.leafInode === target.witness.leafInode
+        && current.proof.modifiedNs === target.witness.modifiedNs && current.proof.changedNs === target.witness.changedNs);
+    if (!grantMatches(admitted)) throw new Error("Workspace file preview unavailable");
+    return this.filePreviewTickets.reference(scope, source, target, (_phase, bound, _source, savedTarget) => {
+      const current = this.fileLinkTarget(bound, savedSource, start, savedTarget.witness.actualPath);
+      if (!grantMatches(current) || canonical(current.grant) !== canonical(admitted.grant))
+        throw new Error("Workspace file preview unavailable");
+      return true;
+    });
+  }
+
   issueFileLink(view: WorkspaceFileLinkView, linkId: string) { return this.fileLinkTickets.issue(linkId, view); }
   openFileLink(view: WorkspaceFileLinkView, ticketId: string) { return this.fileLinkTickets.open(ticketId, view); }
   confirmFileLink(view: WorkspaceFileLinkView, ticketId: string, observed: unknown) { this.fileLinkTickets.confirm(ticketId, view, observed); }
   invalidateFileLinkView(clientId: string): void {
     this.chatWorkLinkViews.delete(clientId);
     this.fileLinkTickets.invalidate(scope => scope.clientId === clientId);
+    this.filePreviewTickets.invalidate(scope => scope.clientId === clientId);
   }
 
   supportsChatWork(): boolean {
@@ -3839,6 +3879,7 @@ export class LocalWorkspaceHost {
     this.extensionProposals.clear();
     this.closing = true;
     this.fileLinkTickets.invalidate();
+    this.filePreviewTickets.invalidate();
     await this.credentialStorage.vault.close();
     for (const context of this.contexts.values()) context.routing?.close();
     for (const pending of [...this.pending.values()]) pending.finish({ approved: false, state: "aborted" });

@@ -153,3 +153,37 @@ test("an overlapping grant or alternate Unicode spelling does not pick a differe
   assert.notEqual(alternate, literal);
   assert.throws(() => host.prepareFileLink(view, save(`${alternate}:4`), 0), unavailable);
 });
+
+test("preview A private adapter uses saved source and grant policy; change or revoke closes it", mac, t => {
+  const { host, view, agent, leaf, folder, save, witness, registration } = hostFixture(t);
+  const message = save(`${leaf}:4`);
+  const grant = host.prepareFileLink(view, message, 0), observed = witness(grant);
+  const scope = { ...view, nativeBindingId: "synthetic-native", instanceId: "synthetic-instance",
+    agentEpoch: grant.agentEpoch, grantId: grant.grantId, grantRevision: grant.grantRevision, messageDigest: message.digest };
+  const source = { kind: "saved-message", ...message, start: 0 };
+  const target = { root: grant.root, components: grant.components, witness: observed, format: "md", exactNativeNames: true };
+  const ref = host.registerFilePreviewReference(scope, source, target);
+  assert.equal(ref.format, "md"); assert.equal(ref.name, "example.md"); assert.equal(Object.hasOwn(ref, "path"), false);
+  assert.deepEqual(host.fileLinkMessageRef(view, 0), message);
+  const { previewId, ticketId } = host.filePreviewTickets.issue(ref.referenceId, scope);
+  host.filePreviewTickets.open(previewId, ticketId, scope, observed, true);
+  host.filePreviewTickets.confirm(previewId, ticketId, scope, observed, true);
+  assert.equal(host.filePreviewTickets.check(previewId, scope, observed, true), true);
+  const protectedPath = join(folder, "credentials", "sample.md");
+  const deniedSource = save(`${protectedPath}:1`);
+  const before = process.env.HARA_ALLOW_SENSITIVE_FILES;
+  try {
+    process.env.HARA_ALLOW_SENSITIVE_FILES = "1";
+    assert.throws(() => host.registerFilePreviewReference({ ...scope, messageDigest: deniedSource.digest },
+      { kind: "saved-message", ...deniedSource, start: 0 },
+      { ...target, components: ["credentials", "sample.md"], witness: { ...observed, actualPath: protectedPath } }));
+  } finally {
+    if (before === undefined) delete process.env.HARA_ALLOW_SENSITIVE_FILES; else process.env.HARA_ALLOW_SENSITIVE_FILES = before;
+  }
+  assert.throws(() => host.filePreviewTickets.check(previewId, scope, observed, true));
+  const restored = save(`${leaf}:4`);
+  const ref2 = host.registerFilePreviewReference({ ...scope, messageDigest: restored.digest }, { kind: "saved-message", ...restored, start: 0 }, target);
+  host.folderGrants(view.clientId, view.workspaceId, agent.agentId, agent.agentEpoch,
+    { kind: "remove", grantId: grant.grantId, expectedRevision: registration.revision });
+  assert.throws(() => host.filePreviewTickets.issue(ref2.referenceId, scope));
+});
