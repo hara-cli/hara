@@ -134,4 +134,13 @@ test("saved schedule status is bounded read-only and does not treat stale defini
   assert.equal(isScheduleStatusQuestion("Do not /schedule-status"),false);
   assert.match(renderScheduleStatus(null,"en"),/could not verify/);
   assert.match(renderScheduleStatus(summary,"en"),/not live OS scheduler health/);
+  for(const message of ["排程有沒有在跑","cron 正常嗎","check my scheduled tasks","請檢查定時任務是否正常","Check scheduled task status."]) assert.equal(isScheduleStatusQuestion(message),true,message);
+  assert.equal(isScheduleStatusQuestion("Check scheduled task status. Delete it."),false);
+  for(const locale of ["en","zh-Hans","zh-Hant"]) {
+    const stamp="2026-12-05T15:29:19.685Z";
+    const displayed=new Intl.DateTimeFormat(locale,{dateStyle:"medium",timeStyle:"short"}).format(new Date(stamp));
+    const text=renderScheduleStatus({...summary,checkedAt:stamp},locale);
+    assert.ok(text.includes(displayed));assert.ok(!text.includes(stamp));
+  }
+
 });

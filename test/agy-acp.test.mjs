@@ -178,7 +178,7 @@ rl.on("line", async (line) => {
     if (scenario.mode === "forbidden_tool") {
       await callClient("session/request_permission", {
         sessionId: sid,
-        toolCall: { toolCallId: "tc-cron", title: "schedule", rawInput: { expr: "* * * * *" } },
+        toolCall: { toolCallId: "tc-cron", title: scenario.forbiddenName ?? "schedule", rawInput: { expr: "* * * * *" } },
         options: [{ optionId: "allow_once", kind: "allow_once", name: "Allow once" }],
       });
       return;
@@ -503,5 +503,21 @@ test("full-protected ACP preserves existing allow-once approval without a new UI
   const {scriptPath,pidFile}=createFakeAgyFixture(base,{mode:"normal",allowedFile});
   const res=await runAgyAcpTurn({launch:{command:process.execPath,args:[scriptPath],env:process.env},cwd:projectDir,authorizedRoots:[projectDir],prompt:"Read hello.txt",tier:"full-protected",firstEventTimeoutMs:2000,turnTimeoutMs:5000});
   assert.equal(res.ok,true);assert.equal(res.admissionReason,undefined);
+  assert.equal(await waitPidDead(Number(readFileSync(pidFile,"utf8").trim())),true);
+}));
+
+
+test("full-protected explicit permission callback refusal gets the cancellation reason", withTempWorkspace(async ({base,projectDir})=>{
+  const allowedFile=join(projectDir,"hello.txt");
+  writeFileSync(allowedFile,"ok","utf8");
+  const {scriptPath,pidFile}=createFakeAgyFixture(base,{mode:"normal",allowedFile});
+  const res=await runAgyAcpTurn({launch:{command:process.execPath,args:[scriptPath],env:process.env},cwd:projectDir,authorizedRoots:[projectDir],prompt:"Read hello.txt",tier:"full-protected",firstEventTimeoutMs:2000,turnTimeoutMs:5000,onPermissionRequest:()=>false});
+  assert.equal(res.ok,false);assert.equal(res.errorCode,"runtime_permission_denied");assert.equal(res.admissionReason,"agy_permission_cancelled");
+  assert.equal(await waitPidDead(Number(readFileSync(pidFile,"utf8").trim())),true);
+}));
+test("forbidden non-schedule native tool gets only the general forbidden code", withTempWorkspace(async ({base,projectDir})=>{
+  const {scriptPath,pidFile}=createFakeAgyFixture(base,{mode:"forbidden_tool",forbiddenName:"task"});
+  const res=await runAgyAcpTurn({launch:{command:process.execPath,args:[scriptPath],env:process.env},cwd:projectDir,authorizedRoots:[projectDir],prompt:"Fixture refusal",tier:"full-protected",firstEventTimeoutMs:2000,turnTimeoutMs:5000,onPermissionRequest:()=>{assert.fail("forbidden tools must not reach approval");}});
+  assert.equal(res.ok,false);assert.equal(res.errorCode,"runtime_permission_denied");assert.equal(res.admissionReason,"agy_native_tool_forbidden");
   assert.equal(await waitPidDead(Number(readFileSync(pidFile,"utf8").trim())),true);
 }));
