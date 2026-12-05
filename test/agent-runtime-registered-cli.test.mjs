@@ -91,7 +91,10 @@ for (const [runtimeId, managed, failure, hasGit = false] of [["codex", false, nu
       const match = /hara_runtime_failure_v1=(\{[^{}]+\})/.exec(result.error);
       assert.ok(match, "a fixed-field diagnostic survives the common governor");
       const diagnostic = JSON.parse(match[1]);
-      const expected = failure === "runtime_auth_required" || failure.startsWith("runtime_auth_event") ? "runtime_auth_rejected"
+      // Claude is a structured stream-json adapter (discardStderr=true, captureErrorFirstLine=false):
+      // stderr-only non-zero exits stay closed as runtime_failed with no errorFirstLine leaked.
+      const expected = runtimeId === "claude" ? "runtime_failed"
+        : failure === "runtime_auth_required" || failure.startsWith("runtime_auth_event") ? "runtime_auth_rejected"
         : failure === "command_failed" ? "runtime_failed" : failure;
       assert.equal(diagnostic.kind, expected);
       assert.equal(diagnostic.runtime, runtimeId);
@@ -101,12 +104,17 @@ for (const [runtimeId, managed, failure, hasGit = false] of [["codex", false, nu
       assert.ok(diagnostic.elapsedMs >= 0 && diagnostic.elapsedMs <= 600000);
       assert.equal(diagnostic.consecutiveFailures, 1);
       assert.ok(diagnostic.retryAtMs > Date.now() - 1000);
-      assert.deepEqual(Object.keys(diagnostic).sort(), ["runtime", "kind", "version", "loginSource", "homeMatchesAccount", "elapsedMs", "retryAtMs", "consecutiveFailures", "errorFirstLine",
+      assert.deepEqual(Object.keys(diagnostic).sort(), ["runtime", "kind", "version", "loginSource", "homeMatchesAccount", "elapsedMs", "retryAtMs", "consecutiveFailures",
+        ...(runtimeId === "claude" ? [] : ["errorFirstLine"]),
         ...(runtimeId === "codex" ? ["rpcMethod", "rpcTimeoutMs"] : [])].sort());
       if (runtimeId === "codex") { assert.equal(diagnostic.rpcMethod,"thread/start"); assert.equal(diagnostic.rpcTimeoutMs,10000); }
-      assert.equal(typeof diagnostic.errorFirstLine, "string");
-      assert.ok(diagnostic.errorFirstLine.length > 0 && [...diagnostic.errorFirstLine].length <= 320);
-      assert.doesNotMatch(diagnostic.errorFirstLine, /[\r\n]/);
+      if (runtimeId === "claude") {
+        assert.equal(Object.hasOwn(diagnostic, "errorFirstLine"), false, "Claude discards stderr and emits no errorFirstLine");
+      } else {
+        assert.equal(typeof diagnostic.errorFirstLine, "string");
+        assert.ok(diagnostic.errorFirstLine.length > 0 && [...diagnostic.errorFirstLine].length <= 320);
+        assert.doesNotMatch(diagnostic.errorFirstLine, /[\r\n]/);
+      }
       const checkpoint = finishTaskExecution(task, result).checkpoint;
       const persisted = JSON.parse(/hara_runtime_failure_v1=(\{[^{}]+\})/.exec(checkpoint.blockReason)[1]);
       assert.deepEqual(persisted, diagnostic, "the persisted task block reason keeps the complete safe payload");

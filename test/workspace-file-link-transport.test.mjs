@@ -11,6 +11,8 @@ import { registerHooks } from "node:module";
 import { promisify } from "node:util";
 import { scriptedWorkspaceProvider } from "./fixtures/scripted-workspace-provider.mjs";
 import { WebSocket } from "ws";
+import { VERSION as piSdkVersion } from "@earendil-works/pi-coding-agent";
+import { HOST_PI_SDK_VERSION } from "../dist/agent-runtime/pi-session.js";
 // Test-only injection into this isolated module graph. The shipped server has no override.
 const g2FixtureEnabled=process.env.HARA_TEST_FILE_PREVIEW_G2_ENABLED==="1";
 const g2Parent=process.env.HARA_TEST_FILE_PREVIEW_G2_PARENT==="1";
@@ -40,6 +42,11 @@ const runNative = promisify(execFile);
 let compileDir, probe;
 
 before(() => {
+  assert.equal(
+    piSdkVersion,
+    HOST_PI_SDK_VERSION,
+    `Pi SDK dependency version mismatch (依賴版本不符): installed @earendil-works/pi-coding-agent=${piSdkVersion}, required=${HOST_PI_SDK_VERSION}`,
+  );
   if (process.platform !== "darwin") return;
   compileDir = fs.mkdtempSync(join(tmpdir(), "hara-file-link-fd-fixture-"));
   probe = join(compileDir, "probe");
@@ -187,11 +194,13 @@ async function fixture(t, mountedParent, options={}) {
   for (let remaining = 100; remaining > 0; remaining--) {
     snapshot = (await read(agent.agentId)).conversation;
     index = snapshot.history.findIndex(row => row.role === "assistant" && row.text === replyText);
-    if (index >= 0 && !["running", "draining"].includes(snapshot.state)) break;
+    if (!["running", "draining"].includes(snapshot.state)) break;
     await new Promise(resolve => setTimeout(resolve, 25));
   }
-  assert.ok(index >= 0, "fixture produced a saved assistant reply");
-  assert.ok(!["running", "draining"].includes(snapshot.state), "fixture settled the saved reply");
+  const stageError = snapshot.runtimeStages?.at(-1)?.errorKind ?? null;
+  const terminalSummary = `state=${snapshot.state}, taskState=${snapshot.taskState ?? "null"}, errorKind=${stageError}, blockReason=${snapshot.blockReason ?? "null"}, modelCalls=${modelCalls}`;
+  assert.ok(index >= 0, `fixture produced a saved assistant reply (${terminalSummary})`);
+  assert.ok(!["running", "draining"].includes(snapshot.state), `fixture settled the saved reply (${terminalSummary})`);
   assert.equal(modelCalls, options.work?2:1);
   const source = snapshot.history[index].fileLinkSource;
   assert.deepEqual(source, { historyIndex: index, digest: createHash("sha256").update(JSON.stringify(replyText)).digest("hex") });
