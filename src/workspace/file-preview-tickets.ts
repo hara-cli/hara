@@ -1,6 +1,6 @@
 import { join, resolve } from "node:path";
 import { exact, isPreviewId, newPreviewId, plain, previewFormat, PREVIEW_LEASE_MS, PREVIEW_LIMITS,
-  PREVIEW_OPERATION_MS, PREVIEW_POLL_MS, PREVIEW_TICKET_MS, type PreviewFormat, type PreviewId, type PreviewRef } from "./file-preview-contract.js";
+  PREVIEW_OPERATION_MS, PREVIEW_POLL_MS, PREVIEW_REFERENCE_MS, PREVIEW_TICKET_MS, type PreviewFormat, type PreviewId, type PreviewRef } from "./file-preview-contract.js";
 import type { WorkspaceFileLinkView, WorkspaceOpenedFileLink } from "./file-link-tickets.js";
 
 /** Host-only grant adapter inputs: saved source metadata lives outside NeutralMsg.text.
@@ -28,6 +28,8 @@ type Check = (phase: "reference" | "issue" | "open" | "return" | "check", scope:
 type Entry = { scope: Readonly<PreviewScope>; source: PreviewSource; target: Readonly<PreviewTarget>; check: Check; until: number };
 type Lease = Entry & { stage: "issued" | "opened" | "display"; ticket: PreviewId<"prt">; ticketUntil: number; checkedAt?: number };
 
+const MAX_PER_CLIENT = 96;
+const MAX_ENTRIES = 1024;
 const unavailable = (): never => { throw new Error("Workspace file preview unavailable"); };
 const keys = ["actualPath", "volumeId", "rootDevice", "rootInode", "leafDevice", "leafInode", "directoryChainSha256",
   "size", "modifiedNs", "changedNs"] as const;
@@ -81,12 +83,21 @@ export class WorkspaceFilePreviewTickets {
     try { valid = row.check(phase, row.scope, row.source, row.target) === true; } catch { /* no raw error */ }
     if (!valid || this.now() >= row.until || !sameScope(row.scope, current)) return unavailable();
   }
+  private available(clientId: string): boolean {
+    const total = this.refs.size + this.leases.size;
+    if (total >= MAX_ENTRIES) return false;
+    let count = 0;
+    for (const entries of [this.refs, this.leases]) {
+      for (const row of entries.values()) if (row.scope.clientId === clientId && ++count >= MAX_PER_CLIENT) return false;
+    }
+    return true;
+  }
   reference(scope: PreviewScope, source: PreviewSource, target: PreviewTarget, check: Check): PreviewRef {
     this.expire();
-    if (source.digest !== scope.messageDigest || !hex64.test(source.digest) || this.refs.size + this.leases.size >= 96) return unavailable();
+    if (source.digest !== scope.messageDigest || !hex64.test(source.digest) || !this.available(scope.clientId)) return unavailable();
     const saved = safeTarget(target);
     const row: Entry = { scope: Object.freeze({ ...scope }), source: Object.freeze({ ...source }), target: saved,
-      check, until: this.now() + PREVIEW_LEASE_MS };
+      check, until: this.now() + PREVIEW_REFERENCE_MS };
     const id = newPreviewId("prf", saved.format);
     this.refs.set(id, row);
     try {
@@ -106,8 +117,11 @@ export class WorkspaceFilePreviewTickets {
       if (this.refs.get(reference) !== row) return unavailable();
       const id = newPreviewId("prv", row.target.format), ticket = newPreviewId("prt", row.target.format);
       const now = this.now();
-      this.leases.set(id, { ...row, ticket, stage: "issued",
-        ticketUntil: Math.min(row.until, now + PREVIEW_TICKET_MS, now + PREVIEW_OPERATION_MS) });
+      if (now >= row.until) return unavailable();
+      // The original reference must be live at issue and is consumed here.
+      // Its age does not shorten the separate bounded native operation.
+      const ticketUntil = Math.min(now + PREVIEW_TICKET_MS, now + PREVIEW_OPERATION_MS);
+      this.leases.set(id, { ...row, until: ticketUntil, ticket, stage: "issued", ticketUntil });
       return { previewId: id, ticketId: ticket };
     } finally { this.refs.delete(reference); }
   }
@@ -119,9 +133,15 @@ export class WorkspaceFilePreviewTickets {
     if (!row || row.stage !== stage || row.ticket !== ticket || !isPreviewId(ticket, "prt", row.target.format)) return unavailable();
     try {
       this.approved(row, stage === "issued" ? "open" : "return", current, observed, names);
-      if (this.leases.get(id) !== row || this.now() >= row.ticketUntil) return unavailable();
+      const now = this.now();
+      if (this.leases.get(id) !== row || now >= row.ticketUntil) return unavailable();
       row.stage = stage === "issued" ? "opened" : "display";
-      if (row.stage === "display") row.checkedAt = this.now();
+      // Start the non-renewable visible lease only after the native result
+      // has passed final authority/identity confirmation, at window open.
+      if (row.stage === "display") {
+        row.checkedAt = now;
+        row.until = now + PREVIEW_LEASE_MS;
+      }
     } catch (error) { this.leases.delete(id); throw error; }
   }
   open(id: unknown, ticket: unknown, current: PreviewScope, observed: unknown, names: boolean) {

@@ -8,6 +8,7 @@ export const PREVIEW_LIMITS = Object.freeze({ md: 1_000_000, csv: 5_000_000 });
 export const PREVIEW_RESULT_BYTES = Object.freeze({ md: 8 * 1024 * 1024, csv: 1024 * 1024 });
 export const PREVIEW_OPERATION_MS = 3_000;
 export const PREVIEW_POLL_MS = 2_000;
+export const PREVIEW_REFERENCE_MS = 300_000;
 export const PREVIEW_LEASE_MS = 300_000;
 export const PREVIEW_TICKET_MS = 30_000;
 
@@ -54,7 +55,13 @@ export const ADVERTISED_PREVIEW_FORMATS: readonly PreviewFormat[] = Object.freez
 export function negotiatedPreviewFormats(capabilities: unknown, formats: unknown, nativeBinding: boolean,
   reviewed: readonly PreviewFormat[] = ADVERTISED_PREVIEW_FORMATS): readonly PreviewFormat[] {
   if (!nativeBinding || !Array.isArray(capabilities) || !capabilities.includes(FILE_PREVIEW_CAPABILITY)
-    || !Array.isArray(formats) || formats.some(format => !previewFormat(format))) return [];
+    || !Array.isArray(formats) || formats.length > 32) return [];
+  // A newer Desk may advertise formats unknown to this Core. Ignore bounded
+  // unfamiliar names, but reject malformed advertisements and never widen
+  // the intersection with the independently reviewed local formats.
+  for (const format of formats) {
+    if (typeof format !== "string" || !format.length || format.length > 64 || /[\p{Cc}\p{Cf}]/u.test(format)) return [];
+  }
   return PREVIEW_FORMATS.filter(format => reviewed.includes(format) && formats.includes(format));
 }
 export function projectPreviewRef<T extends object>(card: T, ref: PreviewRef, negotiated: readonly PreviewFormat[]): T | (T & { preview: PreviewRef }) {
@@ -112,6 +119,11 @@ export function decodePreviewOutput(bytes: Uint8Array, format: PreviewFormat): P
 
 /** Display-only transformation. Raw text remains data for the explicit copy action, never markup. */
 export function visiblePreviewText(text: string): string {
-  return text.replace(/[\u061C\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/gu,
-    c => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  // Cf includes supplementary tag characters. Preserve the prior explicit
+  // treatment of reserved U+2065, and escape whole code points rather than
+  // leaking a partial UTF-16 surrogate. No normalization of the raw text.
+  return text.replace(/[\p{Cf}\u2065]/gu, c => {
+    const code = c.codePointAt(0)!;
+    return code <= 0xffff ? `\\u${code.toString(16).padStart(4, "0")}` : `\\u{${code.toString(16)}}`;
+  });
 }

@@ -45,7 +45,7 @@ test("new Core has no advertised formats; old snapshot stays identical and simul
  assert.strictEqual(projectPreviewRef(card,ref,[]),card);
  assert.deepEqual(negotiatedPreviewFormats([],["csv"],true,["csv"]),[]);
  assert.deepEqual(negotiatedPreviewFormats([FILE_PREVIEW_CAPABILITY],["csv"],false,["csv"]),[]);
- assert.deepEqual(negotiatedPreviewFormats([FILE_PREVIEW_CAPABILITY],["csv","pdf"],true,["csv"]),[]);
+ assert.deepEqual(negotiatedPreviewFormats([FILE_PREVIEW_CAPABILITY],["csv","pdf"],true,["csv"]),["csv"]);
  const negotiated=negotiatedPreviewFormats([FILE_PREVIEW_CAPABILITY],["csv","md"],true,["csv"]);
  assert.deepEqual(negotiated,["csv"]); assert.deepEqual(projectPreviewRef(card,ref,negotiated),{...card,preview:ref});
 });
@@ -114,4 +114,111 @@ test("typed worker output validates dimensions and full canonical JSON, rejects 
   assert.equal(decodePreviewOutput(v,"md"),undefined);
  assert.equal(decodePreviewOutput(Buffer.from([0xff]),"md"),undefined);
  assert.equal(visiblePreviewText("A\u202eB\u200bC"),"A\\u202eB\\u200bC");
+});
+
+// R1: isolate each guard from later authority callbacks: valid witness, scope,
+// source or deadline everywhere except the one value under test.
+for (const phase of ["open", "return", "check"]) {
+ test(`R1 exact native names required at ${phase}`, () => {
+  const r=new WorkspaceFilePreviewTickets(), ref=register(r);
+  const {previewId,ticketId}=r.issue(ref.referenceId,scope);
+  if (phase !== "open") r.open(previewId,ticketId,scope,target.witness,true);
+  if (phase === "check") r.confirm(previewId,ticketId,scope,target.witness,true);
+  const call = phase === "open" ? () => r.open(previewId,ticketId,scope,target.witness,false)
+    : phase === "return" ? () => r.confirm(previewId,ticketId,scope,target.witness,false)
+    : () => r.check(previewId,scope,target.witness,false);
+  assert.throws(call,denied);
+  assert.throws(()=>r.check(previewId,scope,target.witness,true),denied);
+ });
+}
+test("R1 reference digest must bind the current message for each saved source type", () => {
+ const r=new WorkspaceFilePreviewTickets();
+ for(const wrong of [{...source,digest:"b".repeat(64)},
+  {kind:"work-card",attemptId:"synthetic-attempt",index:1,digest:"b".repeat(64)}]) {
+  let checked=0;
+  assert.throws(()=>r.reference(scope,wrong,target,()=>{checked++;return true;}),denied);
+  assert.equal(checked,0);
+ }
+ assert.ok(register(r).referenceId);
+});
+
+test("R2 visible text escapes every Unicode Cf code point including supplementary tags", () => {
+ const expected=c=>c<=0xffff?`\\u${c.toString(16).padStart(4,"0")}`:`\\u{${c.toString(16)}}`;
+ const cf=[];
+ for(let cp=0;cp<=0x10ffff;cp++) {
+  const c=String.fromCodePoint(cp);
+  if (/\p{Cf}/u.test(c)) {
+   cf.push(cp);
+   assert.equal(visiblePreviewText(c),expected(cp),`U+${cp.toString(16)}`);
+  }
+ }
+ assert.ok(cf.length>=149);
+ for(const cp of [0x00ad,0x0600,0x180e,0x206a,0x206f,0xfff9,0xfffb,0xe0001,0xe0020,0xe007f])
+  assert.equal(visiblePreviewText(String.fromCodePoint(cp)),expected(cp));
+ assert.equal(visiblePreviewText("\u2065"),"\\u2065");
+ assert.equal(visiblePreviewText("plain 中文 📄 e\u0301\n"),"plain 中文 📄 e\u0301\n");
+ const tagged=String.fromCodePoint(0xe0020,0xe007f);
+ assert.equal(visiblePreviewText("A"+tagged+"B"),"A\\u{e0020}\\u{e007f}B");
+});
+
+test("R3 bounded future formats are ignored without discarding reviewed known formats", () => {
+ const caps=[FILE_PREVIEW_CAPABILITY];
+ assert.deepEqual(negotiatedPreviewFormats(caps,["pdf","csv","xlsx","md","future","csv"],true,["md","csv"]),["md","csv"]);
+ assert.deepEqual(negotiatedPreviewFormats(caps,["pdf","csv","xlsx","md"],true,["md"]),["md"]);
+ assert.deepEqual(negotiatedPreviewFormats(caps,["pdf","xlsx"],true,["md","csv"]),[]);
+ assert.deepEqual(negotiatedPreviewFormats(caps,["csv","future"],true),[]);
+ for(const bad of [["csv",null],["csv",1],["md",""],["md","x".repeat(65)],["csv","x\u202e"],["md",...Array(32).fill("future")],["csv",,...[]]]) {
+  assert.deepEqual(negotiatedPreviewFormats(caps,bad,true,["md","csv"]),[]);
+ }
+ assert.deepEqual(negotiatedPreviewFormats(caps,["md",...Array(31).fill("future")],true,["md"]),["md"]);
+});
+
+test("R4 each client has its own shared ref and lease quota; issued reference does not consume two slots", () => {
+ let now=0;
+ const r=new WorkspaceFilePreviewTickets(()=>now);
+ const first=Array.from({length:96},()=>register(r));
+ assert.throws(()=>register(r),denied);
+ const other={...scope,clientId:"socket-2",nativeBindingId:"binding-2"};
+ assert.ok(r.reference(other,source,target,approve).referenceId);
+ const {previewId,ticketId}=r.issue(first[0].referenceId,scope);
+ assert.throws(()=>register(r),denied);
+ r.open(previewId,ticketId,scope,target.witness,true);
+ r.confirm(previewId,ticketId,scope,target.witness,true);
+ assert.throws(()=>register(r),denied);
+ r.close(previewId,scope);
+ assert.ok(register(r).referenceId);
+ assert.throws(()=>register(r),denied);
+ now=300000;
+ assert.ok(register(r).referenceId);
+});
+
+test("R4 registry retains a finite global cap across distinct clients, then frees invalidated rows", () => {
+ const r=new WorkspaceFilePreviewTickets();
+ for(let i=0;i<1024;i++) {
+  const different={...scope,clientId:`client-${i}`};
+  r.reference(different,source,target,approve);
+ }
+ assert.throws(()=>register(r),denied);
+ r.invalidate(row=>row.clientId==="client-1");
+ assert.ok(register(r).referenceId);
+ assert.throws(()=>r.reference({...scope,clientId:"last"},source,target,approve),denied);
+});
+
+test("R4 display lifetime starts at final successful open confirmation, not card reference creation", () => {
+ let now=0;
+ const r=new WorkspaceFilePreviewTickets(()=>now);
+ const stale=register(r), late=register(r);
+ now=299999;
+ const {previewId,ticketId}=r.issue(late.referenceId,scope);
+ now=300000;
+ assert.throws(()=>r.issue(stale.referenceId,scope),denied);
+ r.open(previewId,ticketId,scope,target.witness,true);
+ now=300001;
+ r.confirm(previewId,ticketId,scope,target.witness,true);
+ for(let i=1;i<300;i++) {
+  now=300001+i*1000;
+  assert.equal(r.check(previewId,scope,target.witness,true),true);
+ }
+ now=600000;assert.equal(r.check(previewId,scope,target.witness,true),true);
+ now=600001;assert.throws(()=>r.check(previewId,scope,target.witness,true),denied);
 });

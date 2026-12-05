@@ -7,13 +7,15 @@ provenance are not part of A. Do not enable any format on the basis of these tes
 
 - Core typed host-private authority lives in file-preview-contract.ts /
   file-preview-tickets.ts. IDs are separate per reference/lease/operation
-  and format; no media/line-link ID is convertible. The private host adapter
+  and format; no media/line-link ID is convertible. Each client has 96 combined
+  references/leases, with an aggregate cap of 1024. The private host adapter
   reuses the saved-message or completed work-card grant policy and rejects
   sensitive paths independently of the global model-sensitive override.
   Nothing is appended to model transcript or persisted as preview content.
 - Native deployment must bind the existing P2 authenticated native connection
   and obtain genuine user confirmation, not a renderer claim. Both ends
-  negotiate the reviewed format intersection. Old snapshots are unchanged.
+  negotiate the reviewed format intersection; unknown bounded format names
+  do not erase known reviewed formats. Old snapshots are unchanged.
   The native broker must compare the ATTR_CMN_NAME fd spelling of every
   directory and leaf byte-for-byte (the C primitive is in name-witness.c),
   together with no-follow, actual volume, exact chain, size and timestamps,
@@ -23,7 +25,10 @@ provenance are not part of A. Do not enable any format on the basis of these tes
   complete broker.
 - The authoritative visible lease check is native polling, at strictly under
   2-second intervals (including latency). Missed/failed checks clear the modal
-  and thumbnail; WS events can only close early. No auto thumbnail, background
+  and thumbnail; WS events can only close early. A 5-minute reference is consumed
+  at issue, native operation has its own 3-second bound, and the 5-minute
+  non-renewable visible lease starts at final successful open confirmation.
+  No auto thumbnail, background
   read, or reference-on-selection from preview DOM. Preview is local ephemeral
   state; no transcript/export/storage/logging. Explicit copy is separate.
 - The Rust parser uses no_std and fixed caller-owned buffers; C sets CPU/FD
@@ -37,7 +42,8 @@ provenance are not part of A. Do not enable any format on the basis of these tes
   binaries to a private ephemeral directory, never document contents.
   No raw worker response goes to the DTO consumer: strict schema, UTF-8,
   size and canonical serialization checks first. The real Desk port must
-  validate/re-encode itself and neutralize bidi/zero-width display controls.
+  validate/re-encode itself and visibly escape all Unicode Cf format controls
+  (including supplementary tag characters) before display.
   Final signed packaging, immutable product binary identity, AppKit/native
   consent, P2 gate and actual UI integration are NOT established here.
 
