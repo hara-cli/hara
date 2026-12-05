@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { claudeProjectFixtureHome } from "./helpers/claude-project-fixture-home.mjs";
 import { dirname, join } from "node:path";
 import { WebSocket } from "ws";
 import { startLocalWorkspaceServe } from "../dist/serve/local-workspace.js";
@@ -16,8 +17,9 @@ import { runtimeToolTargetLabel } from "../dist/workspace/runtime-tool-label.js"
 
 const mac = { skip: process.platform !== "darwin" };
 const dir = path => { mkdirSync(path, { mode: 0o700 }); return path; };
-function fixture(t) {
-  const home = realpathSync.native(mkdtempSync(join(tmpdir(), "hara-folder-grants-")));
+function fixture(t, { claudeProject = false } = {}) {
+  const home = claudeProject ? claudeProjectFixtureHome("hara-folder-grants-")
+    : realpathSync.native(mkdtempSync(join(tmpdir(), "hara-folder-grants-")));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const root = dir(join(home, "state"));
   const folder = dir(join(home, "selected")), inside = dir(join(folder, "notes"));
@@ -91,7 +93,7 @@ test("workspace_read can use a kept folder grant while writes, traversal and lin
 });
 
 test("project memory probes only fixed admitted entry points and never crosses into engine storage", mac, t => {
-  const { root, folder, home, peer } = fixture(t);
+  const { root, folder, home, peer } = fixture(t, { claudeProject: true });
   const scope = new LocalWorkspaceCatalog(root).create("Memory", 1).scope;
   const store = openStore(root, scope, home);
   const [project] = store.register("reader", folder, 1).grants;
@@ -118,6 +120,11 @@ test("project memory probes only fixed admitted entry points and never crosses i
   assert.throws(() => store.read("reader", project.id, external, () => {}), /unavailable/);
   assert.throws(() => store.prepare(join(home, ".claude")), /unavailable/);
   assert.throws(() => store.prepare(join(external, "..")), /unavailable/);
+  // A genuinely invalid project index must continue to fail; only the
+  // fixture's root is changed, not the product's slug admission rule.
+  const invalidSlug = join(home, ".claude", "projects", "-invalid.slug", "memory");
+  mkdirSync(invalidSlug, { recursive: true, mode: 0o700 });
+  assert.throws(() => store.prepare(invalidSlug), /unavailable/);
   const engine = store.register("reader", external, 2).grants.at(-1);
   assert.deepEqual(store.projectMemory("reader", engine.id, () => {}).entries.map(row => row.path), ["MEMORY.md"]);
   assert.equal(store.read("reader", engine.id, "MEMORY.md", () => {}).text, "Claude project fixture");
