@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { accessSync, constants, lstatSync, readdirSync, realpathSync } from "node:fs";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { homedir } from "node:os";
@@ -6,7 +6,7 @@ import { readVerifiedRegularFileSnapshotSync } from "../fs-read.js";
 import { isPersistentFileId, serializePersistentFileId, type PersistentFileId } from "../fs-identity.js";
 import { isProjectVolumeId, mountedProjectVolumeId, projectVolumeId, startupProjectVolumeId } from "../security/project-volume.js";
 import { lexicalSensitiveFileReason } from "../security/sensitive-files.js";
-import { exact, plain, positive, text, UUID, WorkspaceJsonState } from "./local-state.js";
+import { canonical, exact, plain, positive, text, UUID, WorkspaceJsonState } from "./local-state.js";
 import type { WorkspaceResourceStorage } from "./resource-context.js";
 import { WorkspaceFolderReadAccessDenied } from "./folder-reference.js";
 import { workspaceFileLinkPathComponents } from "./file-link-source.js";
@@ -168,6 +168,23 @@ export class WorkspaceFolderGrants {
   workGrantScope(agentId: string) {
     const { revision, grants } = this.state.read();
     return { revision, grantIds: grants.filter(grant => grant.agentId === agentId).map(grant => grant.id) };
+  }
+
+  /** A quoted reply may carry material from any root the source run could read. Checking
+   * only the grant IDs would miss a replaced or unavailable root. This is metadata-only. */
+  replyGrantScope(agentId: string, requiredIds?: readonly string[]) {
+    return this.state.withReadLock(() => {
+      const { revision, grants } = this.state.read();
+      // An accepted quote is bound to the grants it could have used at admission.
+      // New or unrelated grants must not widen that proof (or interrupt the run).
+      const required = requiredIds === undefined ? undefined : new Set(requiredIds);
+      const owned = grants.filter(grant => grant.agentId === agentId && (!required || required.has(grant.id)))
+        .sort((a, b) => a.id.localeCompare(b.id));
+      if (required && (required.size !== requiredIds!.length || owned.length !== required.size)) throw folderUnavailable();
+      for (const grant of owned) this.assertRoot(grant);
+      return { revision, grantIds: owned.map(grant => grant.id),
+        rootDigest: createHash("sha256").update(canonical(owned)).digest("hex") };
+    });
   }
 
   view(grant: WorkspaceFolderGrant) {

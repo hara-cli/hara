@@ -10,6 +10,7 @@ import { channelSessionId } from "./channel-session.js";
 import { WorkspaceChatWorkStore, type SavedConversationWork } from "./chat-work-store.js";
 import { workspaceFileLinkMessageRef } from "./file-link-source.js";
 import { WorkspaceClaudeOutcomeStore, type WorkspaceClaudeFailure } from "./claude-outcome-store.js";
+import { WorkspaceReplyIndex, WorkspaceReplyUnavailableError, type ReplyWrite } from "./reply-to.js";
 
 export type WorkspaceAttemptState = "running" | "draining" | "completed" | "cancelled" | "interrupted" | "blocked";
 export interface WorkspaceAttempt {
@@ -77,6 +78,7 @@ export class WorkspaceRecoveryPendingError extends Error {
 /** New scoped history is intentionally not opened through legacy SessionHub/profile resume. */
 export class WorkspaceConversationStore {
   private readonly state: WorkspaceJsonState<WorkspaceConversation>;
+  private readonly replies?: WorkspaceReplyIndex;
   readonly sessionId: string;
   constructor(private readonly storage: WorkspaceResourceStorage, readonly agentId: string, channelId?: string) {
     if (!isWorkspaceAgentId(agentId)) throw new Error("invalid scoped conversation Agent");
@@ -123,8 +125,17 @@ export class WorkspaceConversationStore {
     }, () => ({ schemaVersion: 2, resourceBinding: binding(), revision: 0, sessionId: this.sessionId, agentId,
       history: [], task: null, attempt: null, usage: { modelCalls: 0, toolCalls: 0, inputTokens: 0, outputTokens: 0 },
       runUsage: { modelCalls: 0, toolCalls: 0, inputTokens: 0, outputTokens: 0 }, pastTasks: [], requests: [] }));
+    if (!channelId) this.replies = new WorkspaceReplyIndex(storage, agentId, this.sessionId);
   }
   read(): WorkspaceConversation { return this.state.read(); }
+  /** No await, no new lock order: the conversation lock always encloses the optional index. */
+  withReplies<T>(observe: (index: WorkspaceReplyIndex, value: WorkspaceConversation) => T): T {
+    if (!this.replies) throw new WorkspaceReplyUnavailableError();
+    return this.state.withReadLock(() => observe(this.replies!, this.read()));
+  }
+  clearReplies(): void {
+    if (this.replies) this.state.withReadLock(() => this.replies!.clear());
+  }
   retainClaudeOutcome(binding: WorkspaceRunBinding, attemptId: string, evidence: WorkspaceClaudeFailure): void {
     if (binding.sessionId !== this.agentId.slice(3) || binding.sessionId !== this.sessionId) return;
     this.state.withReadLock(() => {
@@ -168,17 +179,18 @@ export class WorkspaceConversationStore {
   }
   /** Skip only an already durable, content-equivalent projection after a fresh verified read.
    * A changed request/checkpoint still takes the original writer lock, CAS and fsync path. */
-  saveIfChanged(expectedRevision: number, value: WorkspaceConversation): WorkspaceConversation {
+  saveIfChanged(expectedRevision: number, value: WorkspaceConversation, replyWrite?: ReplyWrite): WorkspaceConversation {
     if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) throw new Error("invalid expected Workspace revision");
     const current = this.state.read();
     if (current.revision !== expectedRevision) throw new Error("Workspace state changed; refresh before writing");
     const safe = this.prepare(value);
     if (current.revision > 0 && canonical({ ...safe, revision: current.revision }) === canonical(current)) return current;
-    return this.save(expectedRevision, value);
+    return this.save(expectedRevision, value, undefined, replyWrite);
   }
-  save(expectedRevision: number, value: WorkspaceConversation, claimProjection?: AgentLifecycleClaimProjection): WorkspaceConversation {
+  save(expectedRevision: number, value: WorkspaceConversation, claimProjection?: AgentLifecycleClaimProjection, replyWrite?: ReplyWrite): WorkspaceConversation {
     const safe = this.prepare(value);
-    return this.state.update(expectedRevision, previous => {
+    let replyStaged = false, replyCleared = false;
+    const committed = this.state.update(expectedRevision, previous => {
       const claim = claimProjection === undefined ? undefined : agentLifecycleClaimProjectionFacts(claimProjection);
       if (claim && (claim.agentId !== value.agentId || claim.sessionId !== value.sessionId || claim.taskId !== value.task?.id
         || claim.runId !== value.task?.workspaceRunBinding?.runId || claim.requestId !== value.requests.at(-1)?.requestId
@@ -210,7 +222,29 @@ export class WorkspaceConversationStore {
         try { new WorkspaceClaudeOutcomeStore(this.storage, this.agentId).clear(); }
         catch { /* A stale optional receipt remains unreadable under the next attempt identity. */ }
       }
+      if (this.replies) {
+        replyCleared = previous.history.length > 0 && safe.history.length === 0;
+        try { replyStaged = this.replies.stage(previous, { ...safe, revision: expectedRevision + 1 }, replyWrite); }
+        catch {
+          // A plain message/checkpoint must still be saved. A stale anchor cannot be read back
+          // as a valid index. Only an explicitly quoted send requires a durable pre-CAS intent.
+          if (replyWrite?.reply) throw new WorkspaceReplyUnavailableError();
+        }
+      } else if (replyWrite?.reply) throw new WorkspaceReplyUnavailableError();
       return safe;
     });
+    if (this.replies && (replyStaged || replyCleared)) {
+      try {
+        this.withReplies((index, current) => {
+          if (current.revision !== committed.revision) return; // a newer writer owns recovery
+          if (replyCleared && !current.history.length) index.clear();
+          else index.recover(current);
+        });
+      } catch {
+        // The conversation is already committed. Never report a failed send here; an explicit
+        // quoted caller confirms the accepted index before dispatch. Readers fail closed.
+      }
+    }
+    return committed;
   }
 }
