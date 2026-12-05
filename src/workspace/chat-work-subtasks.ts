@@ -118,9 +118,9 @@ export function sanitizeSubtaskText(
   const stripped = stripVTControlCharacters(raw);
   if (RAW_ESC.test(stripped)) return WORKSPACE_CHAT_WORK_HIDDEN;
 
-  // Full-text scan (raw + NFKC) before taking first line or truncating
-  const nfkc = stripped.normalize("NFKC");
-  for (const candidate of [stripped, nfkc]) {
+  // Full-text scan (raw, NFKC, format-stripped, and format-stripped NFKC) before taking first line or truncating (B1 / H1)
+  const deformat = stripped.replace(/\p{Cf}/gu, "");
+  for (const candidate of [stripped, stripped.normalize("NFKC"), deformat, deformat.normalize("NFKC")]) {
     if (STRICT_PATH_OR_LOCATOR.test(candidate)) return WORKSPACE_CHAT_WORK_HIDDEN;
     if (CREDENTIAL_ARGUMENT_PATTERN.test(candidate)) return WORKSPACE_CHAT_WORK_HIDDEN;
     if (TOKEN_PREFIX.test(candidate)) return WORKSPACE_CHAT_WORK_HIDDEN;
@@ -472,4 +472,6 @@ export class WorkspaceChatWorkSubtaskStore {
     }
     this.state.update(state.revision, current => ({ ...current, cards: cards.slice(start) }));
   }
+
+  clear(): void { this.state.remove(); }
 }

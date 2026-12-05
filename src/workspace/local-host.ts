@@ -2943,7 +2943,8 @@ export class LocalWorkspaceHost {
           const activeTool = live.active.filter(row => row.kind === "tool_call").at(-1)?.toolName;
           return { steps: live.steps, ...(activeTool ? { lastToolName: normalizeSubtaskToolName(activeTool) } : {}) };
         };
-        pendingSubtask?.bindChild(receipt.runId, readLiveChild, !job.channelId);
+        // H3: Slice 1 never advertises cancellable:true until Slice 2 cancelSubtask + re-delegation latch ship.
+        pendingSubtask?.bindChild(receipt.runId, readLiveChild, false);
         await child.promise;
         // M5: freeze terminal state in-closure immediately after child.promise settles, before host.jobs drops it.
         const classified = classifySubtaskOutcome({

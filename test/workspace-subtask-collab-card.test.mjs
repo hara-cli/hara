@@ -51,6 +51,9 @@ import {
 } from "../dist/workspace/execution.js";
 import { createTaskExecution } from "../dist/session/task.js";
 import { workspaceFileLinkMessageRef } from "../dist/workspace/file-link-source.js";
+import { LocalWorkspaceHost } from "../dist/workspace/local-host.js";
+import { WorkspaceConversationStore } from "../dist/workspace/conversations.js";
+import { SYNTHETIC_CONNECTION, createWorkspaceSyntheticProvider } from "../dist/workspace/synthetic-provider.js";
 import { startLocalWorkspaceServe } from "../dist/serve/local-workspace.js";
 import { MemoryCredentialVault } from "../dist/workspace/credential-vault.js";
 import { createJsonRpcRequester } from "./helpers/observable-wait.mjs";
@@ -85,6 +88,10 @@ test("B1 / M2 / N-a: sanitizeSubtaskTaskLabel & sanitizeSubtaskName mask paths, 
     "safe first line\nsk-1234567890abcdef",
     "a".repeat(65) + " sk-1234567890abcdef", // secret after char 60!
     "fullwidth \uFF53\uFF4B\uFF0D1234567890abcdef", // NFKC ｓｋ－
+    "zero-width s\u200bk-1234567890abcdef", // H1 ZWSP bypass
+    "soft-hyphen s\u00adk-1234567890abcdef", // H1 soft hyphen bypass
+    "zwsp path src\u200b/auth/login.ts",
+    "soft-hyphen email user\u00ad@example.com",
     `contains ${knownKey} on second\nline`,
     "token=supersecretvalue123",
   ]) {
@@ -371,4 +378,93 @@ test("M4 ALS isolation, M6 independent sidecar persistence, M9 canary isolation,
   });
   assert.equal(modernInit.capabilities.includes(WORKSPACE_LIVE_SUBTASKS_CAPABILITY), true);
   assert.equal(modernInit.capabilities.includes(WORKSPACE_CHAT_WORK_SUBTASKS_CAPABILITY), true);
+});
+
+test("H2 / H3 / H4 end-to-end Host delegation: live-trace subtasks (cancellable:false), modern vs legacy stripping, stage isolation, and clear() removes sidecar", async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "hara-subtask-e2e-")));
+  const liveFrames = [];
+  const host = new LocalWorkspaceHost(root, {
+    mode: "workspace",
+    credentialVault: new MemoryCredentialVault(),
+    providerFactory: (conn, binding, ctx) => createWorkspaceSyntheticProvider(conn, binding, ctx),
+    onLiveTrace: (cid, trace) => {
+      liveFrames.push({ cid, subtasks: trace.subtasks, phase: trace.phase });
+      return true;
+    },
+  });
+  t.after(async () => {
+    await host.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const modern = "client-modern";
+  const legacy = "client-legacy";
+  const ws = host.createWorkspace("Subtask E2E", host.list().revision);
+  const workspaceId = ws.workspaceId;
+  const resourceGeneration = ws.resourceGeneration;
+  const ctx = host.context(workspaceId);
+  const agents = ctx.resources.agents;
+  const main = agents.list().agents.find(a => a.kind === "main");
+  const mainId = main.agentId;
+  agents.setPermissionTier(mainId, "controlled", main.configRevision, main.agentEpoch);
+  const colleague = agents.create({ username: "helper", profile: { displayName: "Design Helper" }, runtimeId: "pi" }, agents.list().revision);
+  agents.setPermissionTier(colleague.agentId, "controlled", colleague.configRevision, colleague.agentEpoch);
+  await host.configureConnection(workspaceId, SYNTHETIC_CONNECTION, 0);
+
+  // Configure modern client (with subtask capabilities) and legacy client (without)
+  host.select(modern, workspaceId, host.list().revision, true);
+  host.selectAgent(modern, workspaceId, mainId);
+  host.setLiveTraceCapability(modern, true);
+  host.setLiveSubtasksCapability(modern, true);
+  host.setChatWorkCapability(modern, true, false, true);
+
+  host.select(legacy, workspaceId, host.list().revision, true);
+  host.selectAgent(legacy, workspaceId, mainId);
+  host.setLiveTraceCapability(legacy, true);
+  host.setChatWorkCapability(legacy, true, false, false);
+
+  const accepted = await host.start(
+    modern, workspaceId, mainId,
+    "请委派同事整理这份方案摘要",
+    randomUUID(), false, undefined, undefined,
+    { source: "ui", channel: "rpc", clientId: modern },
+  );
+  await host.wait(accepted.runId);
+
+  const convStore = new WorkspaceConversationStore(ctx.storage, mainId);
+  const conv = convStore.read();
+  const scope = {
+    workspaceId, resourceGeneration, agentId: mainId, sessionId: conv.sessionId,
+    runId: accepted.runId, attemptId: conv.attempt.attemptId, historyIndex: conv.history.length - 1,
+  };
+
+  // H3: any live-trace subtask frame emitted during Slice 1 must have cancellable === false (never true)
+  const modernLiveWithSubtasks = liveFrames.filter(f => f.cid === modern && f.subtasks?.length);
+  for (const frame of modernLiveWithSubtasks) {
+    for (const item of frame.subtasks) {
+      assert.notEqual(item.cancellable, true, "Slice 1 must not advertise cancellable:true");
+    }
+  }
+
+  // H4: Modern client receives subtasks card; legacy client reading the SAME attempt gets stripped (no subtasks)
+  const modernCard = host.conversationWork(modern, scope, false);
+  assert.ok(modernCard?.subtasks?.length >= 1, "modern client receives subtasks card");
+  assert.equal(modernCard.subtasks[0].agentId, colleague.agentId);
+  assert.equal(modernCard.subtasks[0].name, "Design Helper");
+  assert.equal(modernCard.subtasks[0].status, "completed");
+  assert.equal(modernCard.subtasks[0].resultCode, "verified");
+  assert.equal(modernCard.subtasks[0].cancellable, undefined);
+
+  const legacyCard = host.conversationWork(legacy, scope, false);
+  assert.equal(legacyCard?.subtasks, undefined, "legacy client must not receive subtasks");
+
+  // M9: runtimeStages export must NOT contain the subtask taskLabel
+  const stagesJson = JSON.stringify(host.snapshot(workspaceId, mainId).conversation.runtimeStages);
+  assert.equal(stagesJson.includes(modernCard.subtasks[0].taskLabel), false);
+
+  // H2: clearing conversation removes the subtask sidecar so re-reading returns null
+  convStore.save(conv.revision, { ...conv, history: [] });
+  assert.equal(host.conversationWork(modern, scope, false), null);
+  const sidecarAfterClear = new WorkspaceChatWorkSubtaskStore(ctx.storage, mainId, conv.sessionId).read(scope.attemptId, conv.history);
+  assert.equal(sidecarAfterClear, undefined, "sidecar removed on conversation clear");
 });

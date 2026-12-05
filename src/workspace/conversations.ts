@@ -215,8 +215,10 @@ export class WorkspaceConversationStore {
           || canonical(value.pastTasks.at(-1)?.task) !== canonical(previous.task)
           || canonical(value.pastTasks.at(-1)?.usage) !== canonical(previous.runUsage)) throw new Error("previous Workspace task must be archived atomically");
       } else if (canonical(value.pastTasks) !== canonical(previous.pastTasks)) throw new Error("retained Workspace task history cannot be rewritten");
-      if (this.sessionId === this.agentId.slice(3) && previous.history.length && !safe.history.length)
+      if (this.sessionId === this.agentId.slice(3) && previous.history.length && !safe.history.length) {
         new WorkspaceChatWorkStore(this.storage, this.agentId, this.sessionId).clear();
+        new WorkspaceChatWorkSubtaskStore(this.storage, this.agentId, this.sessionId).clear();
+      }
       if (this.sessionId === this.agentId.slice(3) && previous.task?.workspaceRunBinding?.agent.runtimeId === "claude"
         && (previous.attempt?.attemptId !== safe.attempt?.attemptId || (previous.history.length && !safe.history.length))) {
         try { new WorkspaceClaudeOutcomeStore(this.storage, this.agentId).clear(); }
