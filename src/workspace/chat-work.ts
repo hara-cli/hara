@@ -12,10 +12,19 @@ import { workspaceProjectIdentityCurrent, type WorkspaceProjectIdentity } from "
 import { MAX_RUNTIME_STAGE_EVENTS, type RuntimeStageRecorder } from "./runtime-stage-events.js";
 import { CodexWorkCommandObserver, presentWorkCommand, WORKSPACE_CHAT_WORK_HIDDEN, workCommandRequest,
   type SavedWorkCommand, type SavedWorkCommands } from "./chat-work-commands.js";
+import {
+  WORKSPACE_CHAT_WORK_WEB_SEARCH_CAPABILITY,
+  WORKSPACE_LIVE_WEB_SEARCH_CAPABILITY,
+  WorkWebSearchCollector,
+  isWorkWebSearchList,
+  type WorkWebSearchStep,
+  type WorkWebSource,
+} from "./chat-work-web-search.js";
 
 export const WORKSPACE_CHAT_WORK_CAPABILITY = "workspace.chat-work.v1";
 export const WORKSPACE_CHAT_WORK_COMMANDS_CAPABILITY = "workspace.chat-work.commands.v1";
-export { WORKSPACE_CHAT_WORK_HIDDEN };
+export { WORKSPACE_CHAT_WORK_HIDDEN, WORKSPACE_CHAT_WORK_WEB_SEARCH_CAPABILITY, WORKSPACE_LIVE_WEB_SEARCH_CAPABILITY };
+export type { WorkWebSearchStep, WorkWebSource };
 export const MAX_WORK_CARD_BYTES = 512 * 1024;
 const MAX_CHANGE_BYTES = 256 * 1024;
 const MAX_WRITE_SNAPSHOT = 128 * 1024;
@@ -48,6 +57,7 @@ export interface ConversationWorkV1 {
   tools: WorkToolDetail[];
   changeSet?: WorkChangeSet;
   commands?: WorkCommandRun[];
+  webSearches?: WorkWebSearchStep[];
 }
 
 export interface WorkFileLinkProof {
@@ -63,6 +73,7 @@ export interface CapturedWork {
   tools: SavedWorkToolDetail[];
   changeSet?: WorkChangeSet;
   commandWork?: SavedWorkCommands;
+  webSearches?: WorkWebSearchStep[];
 }
 
 export const workSeq = (value: unknown): value is number => workInt(value, 1_000_000) && value > 0;
@@ -121,7 +132,7 @@ function command(value: unknown): value is WorkCommandRun {
     && (value.dir === "." || workRelativePath(value.dir)) && value.end === "exit" && workInt(value.exit, 0x7fff_ffff);
 }
 export function isConversationWorkV1(value: unknown): value is ConversationWorkV1 {
-  if (!plain(value) || !fields(value, ["version", "attemptId", "tools"], ["changeSet", "commands"]) || value.version !== 1
+  if (!plain(value) || !fields(value, ["version", "attemptId", "tools"], ["changeSet", "commands", "webSearches"]) || value.version !== 1
     || !workUuid(value.attemptId) || !Array.isArray(value.tools) || value.tools.length > MAX_RUNTIME_STAGE_EVENTS
     || (value.changeSet !== undefined && !isWorkChangeSet(value.changeSet))) return false;
   let previous = 0;
@@ -133,6 +144,7 @@ export function isConversationWorkV1(value: unknown): value is ConversationWorkV
   }
   if (Object.hasOwn(value, "commands") && (!Array.isArray(value.commands) || !value.commands.length || value.commands.length > 3
     || !value.commands.every(command) || value.commands.some((row, i, all) => i > 0 && all[i - 1]!.startSeq >= row.startSeq))) return false;
+  if (Object.hasOwn(value, "webSearches") && !isWorkWebSearchList(value.webSearches)) return false;
   return bytes(value) <= MAX_WORK_CARD_BYTES;
 }
 
@@ -172,6 +184,7 @@ type Write = { ref: WorkRef; path: string; before: RegularFileSnapshot | null; a
 interface Capture {
   owner: WorkspaceChatWorkCollector;
   tool: string;
+  startSeq?: number;
   file?: WorkFileLinkProof;
   query?: string;
 }
@@ -225,6 +238,7 @@ export class WorkspaceChatWorkCollector {
   private incompleteWrites = false;
   private closed = false;
   private commandWork?: SavedWorkCommands;
+  private readonly webSearchCollector: WorkWebSearchCollector;
   private readonly requestedCommand?: string;
   private readonly commandsEnabled: boolean;
 
@@ -232,6 +246,19 @@ export class WorkspaceChatWorkCollector {
     commandIntent?: { readonly message?: string }) {
     this.commandsEnabled = commandIntent !== undefined;
     this.requestedCommand = workCommandRequest(commandIntent?.message);
+    this.webSearchCollector = new WorkWebSearchCollector([apiKey]);
+  }
+
+  recordWebSearchStart(seq: number, rawQuery: unknown): void {
+    if (!this.closed) this.webSearchCollector.recordStart(seq, rawQuery);
+  }
+
+  recordWebSearchSources(seq: number, rawSources: ReadonlyArray<{ url?: unknown; title?: unknown }>): void {
+    if (!this.closed) this.webSearchCollector.recordSources(seq, rawSources);
+  }
+
+  liveWebSearches(): readonly WorkWebSearchStep[] | undefined {
+    return this.closed ? undefined : this.webSearchCollector.snapshot();
   }
 
   codexCommands(stages: RuntimeStageRecorder, secrets: readonly string[]): CodexWorkCommandObserver {
@@ -245,8 +272,8 @@ export class WorkspaceChatWorkCollector {
     }
   }
 
-  span(tool: string) {
-    const capture: Capture = { owner: this, tool };
+  span(tool: string, startSeq?: number) {
+    const capture: Capture = { owner: this, tool, ...(startSeq ? { startSeq } : {}) };
     return {
       run: <T>(execute: () => Promise<T>) => captures.run(capture, execute),
       end: (seq: number | undefined) => {
@@ -293,6 +320,8 @@ export class WorkspaceChatWorkCollector {
     this.closed = true;
     try {
       const work: CapturedWork = { tools: this.details.splice(0) };
+      const webSearches = this.webSearchCollector.finish();
+      if (webSearches?.length) work.webSearches = webSearches;
       if (!workspaceProjectIdentityCurrent(this.project)) return work;
       if (this.commandWork) work.commandWork = this.commandWork;
       if (this.incompleteWrites || !this.writes.size) return work;
@@ -327,7 +356,17 @@ export class WorkspaceChatWorkCollector {
     this.details.length = 0;
     this.retainedBytes = 0;
     this.commandWork = undefined;
+    this.webSearchCollector.discard();
   }
+}
+
+export function observeWorkWebSearch(query: unknown, sources?: ReadonlyArray<{ url?: unknown; title?: unknown }>): void {
+  const current = captures.getStore();
+  if (current?.tool !== "web_search" || !current.startSeq) return;
+  try {
+    current.owner.recordWebSearchStart(current.startSeq, query);
+    if (sources?.length) current.owner.recordWebSearchSources(current.startSeq, sources);
+  } catch { /* Optional display evidence. */ }
 }
 
 export function observeWorkQuery(value: string): void {

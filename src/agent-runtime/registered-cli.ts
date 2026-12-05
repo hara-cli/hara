@@ -22,7 +22,7 @@ import type { WorkspaceRuntimeInstaller } from "../workspace/runtime-install.js"
 import type { WorkspaceRuntimeModels } from "../workspace/runtime-models.js";
 import { ENGINE_DEFAULT_EFFORT, launchableSavedEffort } from "../workspace/default-effort.js";
 import { assertWorkspaceRunAdmission, attachWorkspaceRuntimeModel, recordWorkspaceClaudeFailure, recordWorkspaceRuntimeUsage, workspaceClaudeAuthViewGuard,
-  workspaceRunHasManagedProject, workspaceRunRuntimeStages } from "../workspace/execution.js";
+  workspaceRunChatWork, workspaceRunHasManagedProject, workspaceRunRuntimeStages } from "../workspace/execution.js";
 import type { WorkspaceClaudeFailure } from "../workspace/claude-outcome-store.js";
 import { redactToolSubprocessOutput } from "../security/subprocess-env.js";
 import { createRegisteredCliMcpTurn, createWorkspaceMcpEndpoint, WORKSPACE_MCP_TOKEN_ENV, type WorkspaceMcpAttemptInput } from "./registered-cli-mcp.js";
@@ -220,7 +220,8 @@ export function registeredCliDriver(id: "codex" | "claude", installer: Workspace
         if (readAdmission) beginWorkspaceNativePolicy(permit, policy);
         const observer = createRuntimeStageProcessObserver(stages, id, signal,
           id === "claude" && process.platform === "darwin" && resolved.version === "2.1.336" && assertClaudeView
-            ? { projectRoot: policy.workRoot, env, assertCurrent: assertClaudeView } : undefined);
+            ? { projectRoot: policy.workRoot, env, assertCurrent: assertClaudeView } : undefined,
+          workspaceRunChatWork(permit));
         let seedRecord: string | undefined, seedSucceeded = false;
         try {
           if (hostSeed) seedRecord = hostSeed.ledger.begin(hostSeed.source, { runtimeId: "claude", method: "host-seed",

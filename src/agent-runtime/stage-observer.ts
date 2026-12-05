@@ -1,4 +1,5 @@
 import type { RuntimeStageErrorKind, RuntimeStageRecorder } from "../workspace/runtime-stage-events.js";
+import type { WorkspaceChatWorkCollector } from "../workspace/chat-work.js";
 import { RUNTIME_FAILURE_KINDS, runtimeFailureKind } from "./failure-envelope.js";
 import { createNativeToolStages } from "./native-tool-stages.js";
 import { createClaudeLiveTraceObserver, type ClaudeLiveTraceOptions } from "./claude-live-trace.js";
@@ -22,14 +23,14 @@ const observe = <T>(fn: () => T): T | undefined => { try { return fn(); } catch 
  * buffer. A lifecycle frame is never a token, and content is never retained in the report. */
 export function createRuntimeStageProcessObserver(recorder: RuntimeStageRecorder | undefined,
   runtime: "codex" | "claude" | "opencode" | "gemini" | "kimi" | "copilot" | "cursor" | "grok" | "agy", signal: AbortSignal,
-  claudeOptions?: ClaudeLiveTraceOptions) {
+  claudeOptions?: ClaudeLiveTraceOptions, chatWork?: WorkspaceChatWorkCollector) {
   let closed = false, spawned = false, ready = false, sawOutput = false, sawToken = false;
   let line = "", dropping = false;
-  const tools = createNativeToolStages(recorder, runtime);
+  const tools = createNativeToolStages(recorder, runtime, chatWork);
   const endSpawn = observe(() => recorder?.beginEvent("spawn"));
   const endCold = runtime === "codex" ? observe(() => recorder?.beginEvent("cold_start", { source: "native_event" })) : undefined;
   const claude = runtime === "claude" && recorder && claudeOptions
-    ? observe(() => createClaudeLiveTraceObserver(recorder, signal, claudeOptions)) : undefined;
+    ? observe(() => createClaudeLiveTraceObserver(recorder, signal, { ...claudeOptions, ...(chatWork ? { chatWork } : {}) })) : undefined;
   const mark = (kind: "first_token" | "first_output", source: "host" | "native_event") => {
     if (closed || signal.aborted || (kind === "first_token" ? sawToken : sawOutput)) return;
     if (kind === "first_token") sawToken = true; else sawOutput = true;

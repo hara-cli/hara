@@ -2,7 +2,7 @@ import type { RunOpts, RunOutcome } from "../agent/loop.js";
 import type { NeutralMsg } from "../providers/types.js";
 import type { TaskRuntimeBinding } from "./bindings.js";
 import type { GovernedAgentRuntimeDriver } from "./registry.js";
-import { assertWorkspaceRunAdmission, workspaceRunRuntimeStages } from "../workspace/execution.js";
+import { assertWorkspaceRunAdmission, workspaceRunChatWork, workspaceRunRuntimeStages } from "../workspace/execution.js";
 import type { WorkspaceRuntimeInstaller } from "../workspace/runtime-install.js";
 import type { WorkspaceRuntimeModels } from "../workspace/runtime-models.js";
 import { classifyRuntimeFailure, runtimeFailureMessage } from "./failure-diagnostics.js";
@@ -97,7 +97,7 @@ export function agyCliDriver(installer: WorkspaceRuntimeInstaller, models?: Work
       }
 
       const signal = options.signal ?? new AbortController().signal;
-      const observer = createRuntimeStageProcessObserver(workspaceRunRuntimeStages(permit), "agy", signal);
+      const observer = createRuntimeStageProcessObserver(workspaceRunRuntimeStages(permit), "agy", signal, undefined, workspaceRunChatWork(permit));
       const started = Date.now();
       let policy: ReturnType<typeof newWorkspaceNativePolicy> | undefined;
 

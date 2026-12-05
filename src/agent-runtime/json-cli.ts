@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runExternalCommandCapture } from "../external-sessions/process.js";
 import { runGovernedAgent, type RunOpts } from "../agent/loop.js";
-import { assertWorkspaceRunAdmission, attachWorkspaceRuntimeModel, publishWorkspaceNativeRisks, workspaceRunRuntimeStages } from "../workspace/execution.js";
+import { assertWorkspaceRunAdmission, attachWorkspaceRuntimeModel, publishWorkspaceNativeRisks, workspaceRunChatWork, workspaceRunRuntimeStages } from "../workspace/execution.js";
 import type { WorkspaceRuntimeInstaller } from "../workspace/runtime-install.js";
 import type { WorkspaceRuntimeModels } from "../workspace/runtime-models.js";
 import { launchableSavedEffort } from "../workspace/default-effort.js";
@@ -96,7 +96,7 @@ export function jsonCliDriver(id: JsonCliRuntimeId, installer: WorkspaceRuntimeI
           const record = installer.captureSuccessfulUse(id, resolved.command), stages = workspaceRunRuntimeStages(permit);
           stages?.setRuntime({ id, version: installer.list().options.find(row => row.runtimeId === id)?.version ?? null, loginSource: resolved.loginSource,
             model: selection?.modelId ?? null, effort: null });
-          observer = createRuntimeStageProcessObserver(stages, id, native.signal);
+          observer = createRuntimeStageProcessObserver(stages, id, native.signal, undefined, workspaceRunChatWork(permit));
           const nativeEvents = createJsonCliNativeObserver(id, event => { policy!.policy.observeNativeEvent(event); publishWorkspaceNativeRisks(permit); });
           const wrapped = policy.policy.wrap({ command: resolved.command, args, env }); assertCurrent();
           const result = id === "kimi" ? await runKimiCodeAcp({ launch: wrapped, cwd: permit.binding.project.root, endpoint, prompt, tier: policy.tier,

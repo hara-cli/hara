@@ -1,5 +1,6 @@
 import type { RuntimeStageRecorder } from "../workspace/runtime-stage-events.js";
 import { runtimeToolTargetLabel } from "../workspace/runtime-tool-label.js";
+import type { WorkspaceChatWorkCollector } from "../workspace/chat-work.js";
 
 type EndTool = ReturnType<RuntimeStageRecorder["beginEvent"]>;
 const MAX_OBSERVED_TOOLS = 256;
@@ -27,34 +28,84 @@ const agyNames = new Map([
   ["write_file", "write_file"], ["write_to_file", "write_file"], ["edit_file", "edit_file"], ["replace_file_content", "edit_file"],
   ["list_dir", "ls"], ["find_by_name", "workspace_search"], ["grep_search", "workspace_search"], ["grep", "workspace_search"],
   ["run_command", "shell"], ["shell", "shell"], ["bash", "bash"],
+  ["search_web", "web_search"], ["web_search", "web_search"], ["google_web_search", "web_search"],
 ]);
+const geminiNames = new Map([
+  ["read_file", "read_file"], ["write_file", "write_file"], ["replace", "edit_file"],
+  ["list_directory", "ls"], ["glob", "workspace_search"], ["grep_search", "workspace_search"],
+  ["run_shell_command", "shell"], ["google_web_search", "web_search"],
+]);
+
+function extractStructuredSources(value: unknown): { url?: unknown; title?: unknown }[] {
+  const rec = record(value);
+  if (!rec) return [];
+  const out: { url?: unknown; title?: unknown }[] = [];
+  const pushList = (list: unknown) => {
+    if (!Array.isArray(list)) return;
+    for (const item of list.slice(0, 32)) {
+      const row = record(item);
+      if (!row) continue;
+      if (typeof row.url === "string") out.push({ url: row.url, title: row.title });
+      else if (typeof row.uri === "string") out.push({ url: row.uri, title: row.title });
+      const web = record(row.web);
+      if (web && typeof web.uri === "string") out.push({ url: web.uri, title: web.title });
+    }
+  };
+  pushList(rec.sources);
+  pushList(rec.results);
+  const grounding = record(rec.groundingMetadata);
+  if (grounding) pushList(grounding.groundingChunks);
+  return out;
+}
 const haraTool = (name: string) => /^(?:mcp__)?hara(?:_|[./:])/i.test(name);
 const targetLabel = (name: string | undefined, path: unknown) =>
   name && typeof path === "string" && !path.includes("\uFFFD") ? runtimeToolTargetLabel(name, { path }) : undefined;
 
 /** Display metadata only. The adapter's tool policy and completion checks remain authoritative. */
-export function createNativeToolStages(recorder: RuntimeStageRecorder | undefined, runtime: string) {
-  if (!recorder || !["opencode", "copilot", "cursor", "grok", "agy"].includes(runtime)) return;
+export function createNativeToolStages(recorder: RuntimeStageRecorder | undefined, runtime: string, chatWork?: WorkspaceChatWorkCollector) {
+  if (!recorder || !["opencode", "copilot", "cursor", "grok", "agy", "gemini"].includes(runtime)) return;
   let sessionId: string | undefined;
-  const calls = new Map<string, { end: EndTool | null; variant?: string }>();
+  const calls = new Map<string, { end: EndTool | null; variant?: string; webSearchSeq?: number }>();
   const pendingGrok = new Map<string, { name: string; label?: string }>();
-  const start = (id: unknown, name: string | undefined, path: unknown, variant?: string) => {
+  const start = (id: unknown, name: string | undefined, path: unknown, variant?: string, webQuery?: unknown) => {
     if (!wireId(id) || calls.has(id) || calls.size >= MAX_OBSERVED_TOOLS) return;
     const label = targetLabel(name, path);
     const end = recorder.beginEvent("tool_call", { source: "native_event",
       ...(name ? { toolName: name } : {}), ...(label ? { targetLabel: label } : {}) });
-    calls.set(id, { end, variant });
+    let webSearchSeq: number | undefined;
+    if (name === "web_search" && webQuery !== undefined) {
+      webSearchSeq = recorder.lastEventSeq();
+      if (webSearchSeq) chatWork?.recordWebSearchStart(webSearchSeq, webQuery);
+    }
+    calls.set(id, { end, variant, webSearchSeq });
   };
-  const settle = (id: unknown, success: boolean | null, variant?: string) => {
+  const settle = (id: unknown, success: boolean | null, variant?: string, structuredSources?: { url?: unknown; title?: unknown }[]) => {
     if (!wireId(id)) return;
     const call = calls.get(id);
     if (!call?.end || variant !== call.variant) return;
+    if (call.webSearchSeq && structuredSources?.length) {
+      chatWork?.recordWebSearchSources(call.webSearchSeq, structuredSources);
+    }
     const end = call.end;
     call.end = null;
     end(success === null ? null : success ? "completed" : "error", success === false ? "runtime_failed" : null);
   };
   return {
     frame(value: Record<string, unknown>) {
+      if (runtime === "gemini") {
+        if (value.type === "tool_use") {
+          const rawName = typeof value.tool_name === "string" ? value.tool_name : typeof value.name === "string" ? value.name : undefined;
+          const name = rawName ? geminiNames.get(rawName) : undefined;
+          if (!name) return;
+          const params = record(value.parameters);
+          const path = params?.file_path ?? params?.path ?? params?.absolute_path;
+          start(value.tool_id, name, path, undefined, name === "web_search" ? params?.query : undefined);
+        } else if (value.type === "tool_result") {
+          const sources = extractStructuredSources(value.output ?? value.result ?? value);
+          settle(value.tool_id, value.status === "error" ? false : true, undefined, sources);
+        }
+        return;
+      }
       if (runtime === "agy") {
         // The ACP adapter delivers only notifications for its active, verified session.
         const id = value.toolCallId, status = value.status;
@@ -68,9 +119,13 @@ export function createNativeToolStages(recorder: RuntimeStageRecorder | undefine
           const path = Array.isArray(value.locations) && value.locations.length === 1
             ? record(value.locations[0])?.path
             : input?.path ?? input?.filePath ?? input?.AbsolutePath ?? input?.TargetFile;
-          start(id, name, path);
+          const webQuery = name === "web_search" ? (input?.query ?? input?.Query) : undefined;
+          start(id, name, path, undefined, webQuery);
         } else if (value.sessionUpdate !== "tool_call_update") return;
-        if (status === "completed" || status === "failed") settle(id, status === "completed");
+        if (status === "completed" || status === "failed") {
+          const sources = extractStructuredSources(value.rawOutput ?? value.output ?? value);
+          settle(id, status === "completed", undefined, sources);
+        }
         return;
       }
       if (runtime === "grok") {

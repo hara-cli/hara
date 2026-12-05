@@ -3,6 +3,7 @@
 // loopback/link-local targets are refused, the verified DNS address is pinned to the actual socket on
 // every redirect hop (DNS-rebinding safe), and the body is read under a hard byte ceiling.
 import { registerTool } from "./registry.js";
+import { observeWorkWebSearch } from "../workspace/chat-work.js";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { request as httpRequest, type IncomingMessage } from "node:http";
@@ -636,6 +637,7 @@ registerTool({
     if (ctx.signal?.aborted) throw interrupted("web search");
     const q = String(input.query ?? "").trim();
     if (!q) return "(empty query)";
+    observeWorkWebSearch(q);
     const limit = Math.min(Math.max(1, Number(input.limit) || 6), 10);
     const fmt = (rs: SearchResult[]): string =>
       rs.map((r, n) => `${n + 1}. ${r.title}\n   ${r.url}${r.snippet ? `\n   ${r.snippet}` : ""}`).join("\n\n");
@@ -672,7 +674,10 @@ registerTool({
       },
     });
     const primary = await firstSuccessfulSearch(primaryAttempts, failures, ctx.signal);
-    if (primary) return wrapUntrusted(fmt(primary), `web_search: ${q}`);
+    if (primary) {
+      observeWorkWebSearch(q, primary);
+      return wrapUntrusted(fmt(primary), `web_search: ${q}`);
+    }
 
     // Secondary sources are ordered fallbacks. Google is included where reachable, but is never the sole
     // path because mainland networks commonly receive a challenge or JavaScript shell.
@@ -719,7 +724,10 @@ registerTool({
       failures,
       ctx.signal,
     );
-    if (secondary) return wrapUntrusted(fmt(secondary), `web_search: ${q}`);
+    if (secondary) {
+      observeWorkWebSearch(q, secondary);
+      return wrapUntrusted(fmt(secondary), `web_search: ${q}`);
+    }
     return `Search failed across available providers (${failures.join("; ")}). Check connectivity/proxy, configure HARA_SEARCH_API_KEY, or web_fetch a known URL.`;
   },
 });

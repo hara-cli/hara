@@ -712,7 +712,8 @@ export function executeWorkspaceTool<T>(permit: WorkspaceRunPermit, name: string
     const endStage = runtimeStageObserve(state, () => state.runtimeStages?.beginEvent("tool_call", {
       call: state.usage.toolCalls, toolName: name, ...(targetLabel ? { targetLabel } : {}), ...(tool?.kind === "exec" ? { command: true } : {}),
     }));
-    const work = state.chatWork?.span(name);
+    const startSeq = runtimeStageObserve(state, () => state.runtimeStages?.lastEventSeq());
+    const work = state.chatWork?.span(name, startSeq);
     let outcome: "completed" | "error" | "cancelled" = "error", errorKind: WorkspaceExecutionError = "thrown";
     let failureError: unknown;
     try {

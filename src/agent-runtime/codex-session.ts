@@ -73,6 +73,7 @@ interface ActiveTurn {
   previewOutput?: TurnArgs["onAssistantPreview"]; previewEnv: NodeJS.ProcessEnv;
   publicReasoning?: { output: NonNullable<TurnArgs["onPublicReasoningSummary"]>; secrets: readonly string[] };
   commands?: CodexWorkCommandObserver;
+  webSearches?: Map<string, { startSeq: number; end: (outcome?: "completed" | "error" | "cancelled" | null, error?: any) => number | undefined }>;
   seedRecord?: string;
   standingHash: string | null; compacted: boolean; partDigests: Map<string, string>;
 }
@@ -388,6 +389,39 @@ export class GovernedCodexSession {
             try { commands.finish(false); } catch { /* Optional observer cleanup. */ }
           }
         }
+        if ((method === "item/started" || method === "item/completed")
+          && (previewItem.type === "webSearch" || previewItem.type === "web_search") && nativeId(previewItem.id)) {
+          try {
+            if (method === "item/started") {
+              active.webSearches ??= new Map();
+              if (!active.webSearches.has(previewItem.id) && active.webSearches.size < 16) {
+                const action = object(previewItem.action);
+                const query = typeof previewItem.query === "string" ? previewItem.query
+                  : typeof action.query === "string" ? action.query : undefined;
+                const span = workspaceRunRuntimeStages(this.permit)?.beginNativeWebSearch();
+                if (span) {
+                  active.webSearches.set(previewItem.id, span);
+                  if (query !== undefined) workspaceRunChatWork(this.permit)?.recordWebSearchStart(span.startSeq, query);
+                }
+              }
+            } else {
+              const span = active.webSearches?.get(previewItem.id);
+              if (span) {
+                active.webSearches!.delete(previewItem.id);
+                // Only accept explicit structured search result lists; never treat open_page action URL as a citation source.
+                const rawList = Array.isArray(previewItem.sources) ? previewItem.sources
+                  : Array.isArray(previewItem.results) ? previewItem.results : [];
+                if (rawList.length) {
+                  const sources = rawList.slice(0, 32)
+                    .filter((row): row is Record<string, unknown> => !!row && typeof row === "object" && !Array.isArray(row))
+                    .map(row => ({ url: row.url ?? row.uri, title: row.title }));
+                  workspaceRunChatWork(this.permit)?.recordWebSearchSources(span.startSeq, sources);
+                }
+                span.end("completed");
+              }
+            }
+          } catch { /* Optional web-search display observation never changes turn state. */ }
+        }
         if (method === "item/completed" && object(params.item).type === "agentMessage") {
           const item = object(params.item);
           if (typeof item.text === "string") {
@@ -418,6 +452,10 @@ export class GovernedCodexSession {
           if (turn.status === "completed" && !active.compacted) this.systemDigests = new Map(active.partDigests);
           const commands = active.commands;
           active.commands = undefined;
+          if (active.webSearches) {
+            for (const span of active.webSearches.values()) try { span.end(null); } catch { /* Optional cleanup. */ }
+            active.webSearches.clear();
+          }
           try {
             const rows = commands?.finish(turn.status === "completed" && !!active.commandThreadId && params.threadId === active.commandThreadId);
             if (rows?.length) workspaceRunChatWork(this.permit)?.retainCommands(rows);

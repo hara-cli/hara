@@ -29,6 +29,7 @@ function parseCard(value: unknown): value is SavedConversationWork {
   if (!plain(value) || !exact(value, ["attemptId", "runId", "agentEpoch", "reply", "tools",
     ...(Object.hasOwn(value, "contentGrantIds") ? ["contentGrantIds"] : []),
     ...(Object.hasOwn(value, "commandWork") ? ["commandWork"] : []),
+    ...(Object.hasOwn(value, "webSearches") ? ["webSearches"] : []),
     ...(Object.hasOwn(value, "changeSet") ? ["changeSet"] : [])])
     || !workUuid(value.runId) || !positive(value.agentEpoch) || !plain(value.reply) || !exact(value.reply, ["historyIndex", "digest"])
     || typeof value.reply.historyIndex !== "number" || !Number.isSafeInteger(value.reply.historyIndex)
@@ -54,10 +55,11 @@ function parseCard(value: unknown): value is SavedConversationWork {
     }
   }
   return isConversationWorkV1({ version: 1, attemptId: value.attemptId, tools, ...(commands.length ? { commands } : {}),
+    ...(value.webSearches !== undefined ? { webSearches: value.webSearches } : {}),
     ...(value.changeSet !== undefined ? { changeSet: value.changeSet } : {}) });
 }
 
-const hasDetails = (card: SavedConversationWork) => card.tools.length > 0 || !!card.changeSet || !!card.commandWork;
+const hasDetails = (card: SavedConversationWork) => card.tools.length > 0 || !!card.changeSet || !!card.commandWork || !!card.webSearches?.length;
 
 export function chatWorkChangeSetForGrants(card: SavedConversationWork, grants: ReadonlySet<string>) {
   if (card.contentGrantIds?.every(id => grants.has(id))) return card.changeSet;
