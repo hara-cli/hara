@@ -11,11 +11,14 @@ CLANG = ["/usr/bin/clang", "-std=c11", "-D_DARWIN_C_SOURCE", "-mmacosx-version-m
          "-Wall", "-Wextra", "-Werror"]
 FRAMEWORKS = ["-framework", "Security", "-framework", "CoreFoundation"]
 
-def compile_to(output, args):
+def compile_to(output, args, entitlements=None):
     sp.run(CLANG + list(map(str, args)) + ["-o", str(output)], cwd=SOURCE, check=True,
            stdout=sp.DEVNULL, stderr=sp.PIPE)
     os.chmod(output, 0o555)
-    sp.run(["/usr/bin/codesign", "--force", "--sign", "-", "--options", "runtime", str(output)],
+    signing = ["/usr/bin/codesign", "--force", "--sign", "-", "--options", "runtime"]
+    if entitlements is not None:
+        signing += ["--entitlements", str(entitlements)]
+    sp.run(signing + [str(output)],
            check=True, stdout=sp.DEVNULL, stderr=sp.PIPE)
     assert output.stat().st_mode & 0o7777 == 0o555
     sp.run(["/usr/bin/codesign", "--verify", "--strict", str(output)], check=True,
@@ -42,8 +45,12 @@ def main():
         worker = root / "worker"
         other = root / "other"
         source = root / "fixture.c"
+        entitled = root / "entitled-worker"
+        plist = root / "fixture.plist"
         source.write_text('#include <stdio.h>\nint main(void){puts("synthetic fixture");return 0;}\n')
         compile_to(worker, [source])
+        plist.write_text('<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>')
+        compile_to(entitled, [source], plist)
         source.write_text('#include <stdio.h>\nint main(void){puts("other synthetic fixture");return 0;}\n')
         compile_to(other, [source])
         compile_to(gate, ["test-g3-audit-gate.c", *FRAMEWORKS, "-lbsm"])
@@ -60,7 +67,7 @@ def main():
             return sp.check_output([gate, "hash", file], text=True).strip()
         worker_hash = cdhash(worker)
         def run(label, exe=supervisor, expected=None, worker_pin=worker_hash, formal_mode=False,
-                change_worker=False, wrong_pid=False, writable=False):
+                change_worker=False, wrong_pid=False, writable=False, worker_path=worker, reject_before_ready=False):
             sock = root / "r"
             verifier = sp.Popen([gate, "listen", sock, expected or cdhash(exe)],
                                 stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.DEVNULL, env={})
@@ -69,12 +76,12 @@ def main():
                 assert read_byte(verifier.stdout) == b"L"
                 if writable:
                     os.chmod(worker, 0o755)
-                args = [exe, worker, "md", sock] + ([] if formal_mode else [worker_pin])
+                args = [exe, worker_path, "md", sock] + ([] if formal_mode else [worker_pin])
                 child = sp.Popen(args, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.DEVNULL, env={})
                 verifier.stdin.write(f"{child.pid + int(wrong_pid)}\n".encode())
                 verifier.stdin.close()
                 ready = read_byte(child.stdout)
-                if formal_mode or writable or worker_pin != worker_hash:
+                if formal_mode or writable or reject_before_ready or worker_pin != cdhash(worker_path):
                     assert ready == b"" and child.wait(timeout=4) != 0
                     print(label)
                     return
@@ -114,8 +121,9 @@ def main():
         run("ok 5 - wrong worker CDHash, no readiness", worker_pin="0"*40)
         run("ok 6 - writable worker mode, no readiness", writable=True)
         run("ok 7 - distribution mode rejects ad-hoc self, no readiness", exe=formal, formal_mode=True)
-        run("ok 8 - incompatible worker after readiness rejected before parser output", change_worker=True)
-        print("1..8")
+        run("ok 8 - exact entitled worker CDHash rejected before readiness", worker_path=entitled, worker_pin=cdhash(entitled), reject_before_ready=True)
+        run("ok 9 - incompatible worker after readiness rejected before parser output", change_worker=True)
+        print("1..9")
 
 if __name__ == "__main__":
     print("TAP version 13", flush=True)
