@@ -7,9 +7,25 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, before } from "node:test";
 import { fileURLToPath } from "node:url";
+import { registerHooks } from "node:module";
 import { promisify } from "node:util";
+import { scriptedWorkspaceProvider } from "./fixtures/scripted-workspace-provider.mjs";
 import { WebSocket } from "ws";
-import { startLocalWorkspaceServe } from "../dist/serve/local-workspace.js";
+// Test-only injection into this isolated module graph. The shipped server has no override.
+const g2FixtureEnabled=process.env.HARA_TEST_FILE_PREVIEW_G2_ENABLED==="1";
+const g2Parent=process.env.HARA_TEST_FILE_PREVIEW_G2_PARENT==="1";
+const contractURL=new URL("../dist/workspace/file-preview-contract.js",import.meta.url).href;
+const hook=g2FixtureEnabled?registerHooks({load(url,context,nextLoad){
+  const loaded=nextLoad(url,context);
+  if(url!==contractURL)return loaded;
+  const source=Buffer.from(loaded.source).toString("utf8");
+  const needle="export const ADVERTISED_PREVIEW_FORMATS = Object.freeze([]);";
+  assert.equal(source.split(needle).length,2);
+  return {...loaded,source:source.replace(needle,'export const ADVERTISED_PREVIEW_FORMATS = Object.freeze(["md","csv"]);')};
+}}):undefined;
+const {startLocalWorkspaceServe}=await import("../dist/serve/local-workspace.js");
+const {LocalWorkspaceHost}=await import("../dist/workspace/local-host.js");
+hook?.deregister();
 import { MemoryCredentialVault } from "../dist/workspace/credential-vault.js";
 
 const capability = "workspace.file-links.v1";
@@ -79,7 +95,7 @@ async function socketFor(handle, sockets) {
   };
 }
 
-async function fixture(t, mountedParent) {
+async function fixture(t, mountedParent, options={}) {
   const directory = fs.realpathSync.native(fs.mkdtempSync(join(tmpdir(), "hara-file-link-integration-")));
   const root = join(directory, "core"), account = join(directory, "account");
   let grantParent = account;
@@ -94,9 +110,14 @@ async function fixture(t, mountedParent) {
   const leaf = join(notes, "readme.md"), missing = join(notes, "absent.md"), outside = join(account, "private.md");
   fs.writeFileSync(leaf, fileBody, { mode: 0o600 });
   fs.writeFileSync(outside, "synthetic ungranted file", { mode: 0o600 });
-  const replyText = `See \`${leaf}:2\` and \`${missing}:2\` or \`${outside}:2\`.`;
+  if(options.aliases){
+    const projects=join(account,".claude","projects");fs.mkdirSync(projects,{recursive:true,mode:0o700});
+    for(let i=0;i<options.aliases;i++){const target=join(account,"alias-target-"+i);fs.mkdirSync(target,{mode:0o700});fs.symlinkSync(target,join(projects,"alias-"+i));}
+  }
+  const csv=join(notes,"table.csv");if(options.csv)fs.writeFileSync(csv,"col,value\nfoo,1\n",{mode:0o600});
+  const replyText = `See \`${leaf}:2\` and \`${missing}:2\` or \`${outside}:2\`.`+(options.csv?` See \`${csv}:1\`.`:"");
   const sockets = new Set();
-  let frame, handle, modelCalls = 0;
+  let frame, handle, modelCalls = 0, workGrantId;
   t.after(async () => {
     for (const socket of sockets) socket.terminate();
     await handle?.close();
@@ -106,18 +127,20 @@ async function fixture(t, mountedParent) {
     root, version: "fixture", mode: "workspace", hostHome: account, discoveryHome: account, credentialVault: new MemoryCredentialVault(),
     fileLinksNativePipe: { write(bytes) { frame = JSON.parse(bytes.toString("ascii")); return true; }, close() {} },
     providerFactory(saved, binding) {
-      return { id: saved.provider, model: binding.model, async turn() {
+      const provider={ id: saved.provider, model: binding.model, async turn() {
         modelCalls++;
+        if(options.work && modelCalls===1)return {text:"",stop:"tool_use",toolUses:[{name:"workspace_read",input:{grantId:workGrantId,path:"notes/readme.md"},id:randomUUID()}],usage:{input:2,output:2}};
         return { text: replyText, stop: "end", toolUses: [], usage: { input: 2, output: 2 } };
       } };
+      return options.work?scriptedWorkspaceProvider(provider):provider;
     },
   });
   const { credential, instanceId } = frame;
   const nativeAuth = { Authorization: `HaraFileLink ${credential}`, "X-Hara-File-Link-Instance": instanceId };
-  const native = async (action, body, overrides = {}) => {
-    const response = await fetch(`http://127.0.0.1:${handle.port}/workspace-file-links/native-v1/${action}`, {
+  const native = async (action, body, overrides = {}, prefix="workspace-file-links", signal=AbortSignal.timeout(5_000)) => {
+    const response = await fetch(`http://127.0.0.1:${handle.port}/${prefix}/native-v1/${action}`, {
       method: "POST", body: JSON.stringify(body), headers: { "Content-Type": "application/json", ...nativeAuth, ...overrides },
-      signal: AbortSignal.timeout(5_000),
+      signal,
     });
     const text = await response.text();
     assert.equal(response.headers.get("cache-control"), "no-store");
@@ -132,14 +155,16 @@ async function fixture(t, mountedParent) {
   const bind = async () => (await nativeOK("bind", {})).bindingId;
   const makeClient = async () => socketFor(handle, sockets);
   const token = handle.token;
-  const connectNative = async () => {
+  const connectNative = async (preview=false) => {
     const bindingId = await bind(), socket = await makeClient();
-    const init = await socket.rpc("initialize", { token, clientCapabilities: [capability], fileLinkBindingId: bindingId });
+    const hello=preview?await native("hello",{bindingId,protocol:"workspace.file-preview.native.v1",supportedFormats:["pdf","md","csv"]},{},"workspace-file-preview"):undefined;
+    const init = await socket.rpc("initialize", { token, clientCapabilities: [capability,...(options.work?["workspace.chat-work.v1"]:[]),
+      ...(preview?["workspace.file-preview.v1"]:[])], fileLinkBindingId: bindingId,...(preview?{filePreviewFormats:["md","csv"]}:{}) });
     assert.ok(init.capabilities.includes(capability));
     assert.ok(!JSON.stringify(init).includes(credential));
-    return { ...socket, bindingId, init };
+    return { ...socket, bindingId, init, hello };
   };
-  const { rpc, close, bindingId, init } = await connectNative();
+  const { rpc, close, bindingId, init, hello } = await connectNative(options.preview===true);
   const created = await rpc("workspace.create", { label: "Fixture", expectedRevision: init.workspace.revision });
   const workspace = { workspaceId: created.workspaceId, expectedGeneration: created.resourceGeneration };
   const select = async request => request("workspace.select", { workspaceId: workspace.workspaceId, expectedRevision: (await request("workspace.list")).revision });
@@ -156,8 +181,8 @@ async function fixture(t, mountedParent) {
   await rpc("workspace.agent.select", selection);
   const grant = expectedRevision => rpc("workspace.folder-grants.register", { ...grantScope, expectedRevision, confirmed: true, path: folder });
   const revoke = value => rpc("workspace.folder-grants.remove", { ...grantScope, expectedRevision: value.revision, confirmed: true, grantId: value.grants[0].id });
-  const firstGrant = await grant(1);
-  await rpc("workspace.session.send", { ...selection, requestId: randomUUID(), message: "Report the fixed fixture paths." });
+  const firstGrant = await grant(1);workGrantId=firstGrant.grants[0].id;
+  const accepted=await rpc("workspace.session.send", { ...selection, requestId: randomUUID(), message: "Report the fixed fixture paths.", ...(options.work?{source:"ui"}:{}) });
   let snapshot, index;
   for (let remaining = 100; remaining > 0; remaining--) {
     snapshot = (await read(agent.agentId)).conversation;
@@ -167,7 +192,7 @@ async function fixture(t, mountedParent) {
   }
   assert.ok(index >= 0, "fixture produced a saved assistant reply");
   assert.ok(!["running", "draining"].includes(snapshot.state), "fixture settled the saved reply");
-  assert.equal(modelCalls, 1);
+  assert.equal(modelCalls, options.work?2:1);
   const source = snapshot.history[index].fileLinkSource;
   assert.deepEqual(source, { historyIndex: index, digest: createHash("sha256").update(JSON.stringify(replyText)).digest("hex") });
   const refRequest = { ...selection, sessionId: snapshot.sessionId, source };
@@ -183,7 +208,8 @@ async function fixture(t, mountedParent) {
   };
   const register = async prepared => (await ok("register", prepared.referenceId, { observed: prepared.observed })).linkId;
   const issue = async linkId => (await ok("issue", linkId)).ticketId;
-  return { rpc, close, token, connectNative, makeClient, native, selection, select, refRequest, refs, op, ok, prepare, register, issue,
+  return { rpc, close, token, connectNative, makeClient, native, selection, select, refRequest, refs, op, ok, prepare, register, issue, init, hello, handle,
+    snapshot, workScope:options.work?{...selection,sessionId:snapshot.sessionId,runId:accepted.runId,attemptId:snapshot.runtimeStages.find(row=>row.runId===accepted.runId && row.state!=="running").attemptId,historyIndex:index}:undefined,
     grant, revoke, firstGrant, directory, folder, leaf, missing, replyText, bindingId, get modelCalls() { return modelCalls; } };
 }
 
@@ -319,4 +345,163 @@ test("an authorized file on a different local APFS volume must retain that volum
   const { observed } = await nativeObservation("read", opened, ready);
   await f.revoke(f.firstGrant);
   assert.deepEqual(await f.op("confirm", ticket, { observed }), absent);
+});
+
+test("G2 compatibility golden: unavailable hello leaves P2 register/open and checked Work read unchanged",{...onMac,skip:process.platform!=="darwin"||g2FixtureEnabled},async t=>{
+  const f=await fixture(t,undefined,{work:true});
+  const old=await f.rpc(referencesMethod,f.refRequest),oldWork=await f.rpc("workspace.chat-work.read",f.workScope);
+  assert.deepEqual(Object.keys(old),["references"]);assert.ok(oldWork?.tools.some(tool=>tool.ref));
+  const modern=await f.connectNative(true);await f.select(modern.rpc);await modern.rpc("workspace.agent.select",f.selection);
+  if(g2Parent)assert.deepEqual(modern.hello,absent);
+  else assert.deepEqual(modern.hello,{status:200,body:{protocol:"workspace.file-preview.native.v1",formats:[],revision:0}});
+  assert.ok(modern.init.capabilities.includes(capability));
+  assert.ok(!modern.init.capabilities.includes("workspace.file-preview.v1"));assert.ok(!Object.hasOwn(modern.init,"filePreviewFormats"));
+  const next=await modern.rpc(referencesMethod,f.refRequest),nextWork=await modern.rpc("workspace.chat-work.read",f.workScope);
+  assert.deepEqual(Object.keys(next),["references"]);
+  // Random per-client P2 UUIDs differ; strip only those nonces. Everything else is byte-equal.
+  const normalized=record=>JSON.stringify({references:record.references.map(r=>({...r,referenceId:"<opaque>"}))});
+  assert.equal(normalized(next),normalized(old));
+  assert.equal(JSON.stringify(nextWork),JSON.stringify(oldWork));
+  const ref=next.references[0].referenceId;
+  const call=(action,id,observed)=>f.native(action,{bindingId:modern.bindingId,id,...(observed?{observed}:{})});
+  const planned=(await call("prepare",ref)).body;const observed=await nativeObservation("inspect",planned);
+  const registered=await call("register",ref,observed.observed);assert.equal(registered.status,200);
+  const issued=await call("issue",registered.body.linkId);assert.equal(issued.status,200);
+  const opened=await call("open",issued.body.ticketId);assert.equal(opened.status,200);
+  const data=await nativeObservation("read",opened.body,observed);
+  assert.equal((await call("confirm",issued.body.ticketId,data.observed)).status,200);
+  assert.ok(data.bytes.length>0);
+  // Deterministic protocol golden for independent comparison with the parent;
+  // attempt/grant IDs are the only normalized work-card fields.
+  const workGolden={...oldWork,attemptId:"<attempt>",tools:oldWork.tools.map(tool=>({...tool,...(tool.ref?{ref:{...tool.ref,root:"<grant>"}}:{})}))};
+  console.log("G2_COMPAT_GOLDEN "+JSON.stringify({references:JSON.parse(normalized(old)),work:workGolden}));
+});
+
+test("G2 real private transport: single-use phases, revocation revision, metadata latency and native-only payload",{...onMac,skip:process.platform!=="darwin"||!g2FixtureEnabled,timeout:90000},async t=>{
+  const f=await fixture(t,undefined,{preview:true,work:true,aliases:12,csv:true});
+  assert.deepEqual(f.hello,{status:200,body:{protocol:"workspace.file-preview.native.v1",formats:["md","csv"],revision:0}});
+  assert.deepEqual(f.init.filePreviewFormats,["md","csv"]);
+  assert.ok(f.init.capabilities.includes("workspace.file-preview.v1"));
+  const request=(action,body,signal)=>f.native(action,{bindingId:f.bindingId,...body},{},"workspace-file-preview",signal);
+  const ok=async(action,body,signal)=>{const result=await request(action,body,signal);assert.equal(result.status,200,action);return result.body;};
+  const saved=await f.rpc(referencesMethod,f.refRequest);
+  assert.ok(saved.previewCandidates.some(c=>c.format==="md"));
+  assert.deepEqual((await f.rpc(referencesMethod,f.refRequest)).previewCandidates,saved.previewCandidates);
+  const csvCandidate=saved.previewCandidates.find(c=>c.format==="csv");assert.ok(csvCandidate);
+  const csvPlan=await ok("prepare",{referenceId:csvCandidate.referenceId});
+  const csvObserved=await nativeObservation("inspect",csvPlan);
+  const csvWitness={observed:csvObserved.observed,exactNativeNames:true};
+  const csvRef=await ok("register",{referenceId:csvCandidate.referenceId,...csvWitness});
+  assert.equal(csvRef.name,"table.csv");const csvIssued=await ok("issue",{referenceId:csvRef.referenceId});
+  assert.deepEqual(await request("open",{...csvIssued,ticketId:csvIssued.ticketId.replace("_csv_","_md_"),...csvWitness}),absent);
+  await ok("open",{...csvIssued,...csvWitness});
+  await nativeObservation("read",{...csvPlan,expected:csvObserved.observed},csvObserved);
+  await ok("return",{...csvIssued,...csvWitness});await ok("check",{previewId:csvIssued.previewId,...csvWitness});
+  await ok("close",{previewId:csvIssued.previewId});assert.deepEqual(await request("check",{previewId:csvIssued.previewId,...csvWitness}),absent);
+  const {referenceId}=saved.previewCandidates[0];
+  assert.match(referenceId,/^prf1_md_[a-f0-9]{32}$/);
+  assert.deepEqual(await request("issue",{referenceId}),absent); // provisional cannot be issued
+  const target=await ok("prepare",{referenceId});
+  assert.deepEqual([target.rootLabel,...target.components,target.format],["approved","notes","readme.md","md"]);
+  assert.deepEqual(await request("prepare",{referenceId}),absent);
+  const observation=await nativeObservation("inspect",target);assert.equal(observation.bytes.length,0);
+  const witness={observed:observation.observed,exactNativeNames:true};
+  const ref=await ok("register",{referenceId,...witness});
+  assert.deepEqual(ref,{referenceId,format:"md",name:"readme.md",bytes:Buffer.byteLength(fileBody)});
+  assert.deepEqual(await request("register",{referenceId,...witness}),absent);
+  const legacy=await f.connectNative();await f.select(legacy.rpc);await legacy.rpc("workspace.agent.select",f.selection);
+  const legacyRefs=await legacy.rpc(referencesMethod,f.refRequest);assert.deepEqual(Object.keys(legacyRefs),["references"]);
+  assert.deepEqual(await f.native("issue",{bindingId:legacy.bindingId,referenceId},{},"workspace-file-preview"),absent);
+  const other=await f.connectNative(true);await f.select(other.rpc);await other.rpc("workspace.agent.select",f.selection);
+  assert.ok(other.init.capabilities.includes("workspace.file-preview.v1"));
+  assert.deepEqual(await f.native("issue",{bindingId:other.bindingId,referenceId},{},"workspace-file-preview"),absent);
+  const work=await f.rpc("workspace.chat-work.read",f.workScope);
+  assert.ok(work.tools.some(tool=>tool.previewCandidate?.format==="md"));
+  const workOld=await legacy.rpc("workspace.chat-work.read",f.workScope);
+  assert.equal(JSON.stringify(workOld),JSON.stringify({...work,tools:work.tools.map(({previewCandidate,...tool})=>tool)}));
+  const workCandidate=work.tools.find(tool=>tool.previewCandidate).previewCandidate;
+  const workPlan=await ok("prepare",{referenceId:workCandidate.referenceId});
+  assert.equal(workPlan.format,"md");
+  const workWitness=await nativeObservation("inspect",workPlan);
+  const workRef=await ok("register",{referenceId:workCandidate.referenceId,observed:workWitness.observed,exactNativeNames:true});
+  assert.equal(workRef.name,"readme.md");
+  await ok("discard",{referenceId:workRef.referenceId});
+  assert.deepEqual(await request("register",{referenceId:workRef.referenceId,...witness}),absent);
+  // Native-only event request during an active confirmation; no waiter was started by hello.
+  const waiting=request("events",{after:0});
+  await new Promise(r=>setTimeout(r,50));
+  assert.deepEqual(await request("events",{after:0}),absent);
+  const {previewId,ticketId}=await ok("issue",{referenceId});
+  assert.deepEqual(await request("issue",{referenceId}),absent);
+  assert.deepEqual(await request("return",{previewId,ticketId,...witness}),absent);
+  const opened=await ok("open",{previewId,ticketId,...witness});assert.deepEqual(opened,{state:"opened",previewId,revision:0});
+  const actual=await nativeObservation("read",{...target,expected:observation.observed},observation);
+  assert.equal(actual.bytes.toString(),fileBody);
+  assert.deepEqual(await ok("return",{previewId,ticketId,observed:actual.observed,exactNativeNames:true}),{state:"display",previewId,revision:0});
+  const metrics=[],roundTrips=[],authorityCounts=[];
+  const authority=LocalWorkspaceHost.prototype.previewAuthority;
+  let authorityCalls=0;
+  LocalWorkspaceHost.prototype.previewAuthority=function(...args){authorityCalls++;return authority.apply(this,args);};
+  const original=LocalWorkspaceHost.prototype.nativeFilePreview;
+  LocalWorkspaceHost.prototype.nativeFilePreview=function(owner,action,...args){
+    const start=performance.now(), before=authorityCalls;try{return original.call(this,owner,action,...args);}
+    finally{if(action==="check"){ metrics.push(performance.now()-start);authorityCounts.push(authorityCalls-before); }}
+  };
+  try{
+    for(let i=0;i<24;i++){
+      const start=performance.now();const checked=await ok("check",{previewId,...witness});
+      roundTrips.push(performance.now()-start);assert.deepEqual(checked,{state:"current",previewId,revision:0});
+    }
+  }finally{LocalWorkspaceHost.prototype.nativeFilePreview=original;LocalWorkspaceHost.prototype.previewAuthority=authority;}
+  assert.deepEqual(authorityCounts,Array(24).fill(1),"each check reconstructs authority exactly once");
+  const max=Math.max(...metrics);console.log("G2_CHECK_LATENCY "+JSON.stringify({count:metrics.length,hostMs:metrics.map(n=>+n.toFixed(3)),roundTripMs:roundTrips.map(n=>+n.toFixed(3)),syntheticAliases:12,maxHostMs:+max.toFixed(3)}));
+  assert.equal(metrics.length,24);assert.ok(max<1000,"Core metadata authority check must fit spare 1s budget for a synthetic private APFS fixture");
+  const event=await waiting;assert.deepEqual(event,{status:200,body:{kind:"heartbeat",revision:0}});
+  const clearing=request("events",{after:0});await new Promise(r=>setTimeout(r,30));
+  await f.revoke(f.firstGrant);
+  assert.deepEqual(await clearing,{status:200,body:{kind:"invalidated",revision:1}});
+  assert.deepEqual(await request("check",{previewId,...witness}),absent);
+  assert.deepEqual(await request("close",{previewId}),absent);
+  assert.deepEqual(await request("events",{after:0}),absent);
+  assert.deepEqual(await f.rpc(referencesMethod,f.refRequest),{references:await f.refs()});
+  // Failed re-authentication retires the old binding and wakes its waiter even with no lease.
+  const retiring=request("events",{after:1});await new Promise(r=>setTimeout(r,30));
+  await assert.rejects(f.rpc("initialize",{token:"0".repeat(64)}));
+  const retired=await retiring;assert.equal(retired.status,200);assert.equal(retired.body.kind,"invalidated");
+  assert.deepEqual(await request("events",{after:retired.body.revision}),absent);
+});
+
+test("G2 C1/C2 cursor is binding-local, abort frees waiter and retirement wakes immediately",{skip:!g2FixtureEnabled},async()=>{
+  const {WorkspaceFilePreviewTransport}=await import("../dist/workspace/file-preview-transport.js");
+  const {WorkspaceFileLinkTransport}=await import("../dist/workspace/file-link-transport.js");
+  const {newPreviewId}=await import("../dist/workspace/file-preview-contract.js");
+  let invalidated;
+  const host={setFilePreviewInvalidationListener(fn){invalidated=fn;},nativeFilePreview(_owner,_op,id){return {state:"current",previewId:id};}};
+  const links=new WorkspaceFileLinkTransport(host), instanceId=randomUUID();
+  const transport=new WorkspaceFilePreviewTransport(host,links,()=>instanceId,()=>true);
+  const signal=new AbortController().signal;
+  async function bind(clientId){
+    const {bindingId}=links.native("bind",{});
+    await transport.native("hello",{bindingId,protocol:"workspace.file-preview.native.v1",supportedFormats:["md"]},signal);
+    assert.equal(links.attach(bindingId,clientId),true);
+    assert.deepEqual(transport.attach(bindingId,clientId,1,["workspace.file-preview.v1"],["md"]),["md"]);
+    return {bindingId,owner:{clientId,nativeBindingId:bindingId,instanceId,credentialEpoch:1}};
+  }
+  const a=await bind("one"),b=await bind("two"),previewId=newPreviewId("prv","md");
+  const event=(bindingId,after,signalArg=signal)=>transport.native("events",{bindingId,after},signalArg);
+  const checked={bindingId:a.bindingId,previewId,observed:{},exactNativeNames:true};
+  const ack=await transport.native("check",checked,signal);assert.equal(ack.revision,0);
+  assert.equal(transport.responseCurrent("check",checked,ack),true);
+  const aborted=new AbortController(),w=event(a.bindingId,0,aborted.signal);
+  await assert.rejects(event(a.bindingId,0));aborted.abort();await assert.rejects(w);
+  const first=event(a.bindingId,0),second=event(b.bindingId,0);
+  invalidated([a.owner]);assert.deepEqual(await first,{kind:"invalidated",revision:1});
+  assert.equal(transport.responseCurrent("check",checked,ack),false);
+  assert.equal((await transport.native("check",checked,signal)).revision,1);
+  await assert.rejects(event(a.bindingId,0));
+  assert.deepEqual(await second,{kind:"heartbeat",revision:0});
+  const retired=event(a.bindingId,1),started=performance.now();
+  transport.disconnect("one");assert.deepEqual(await retired,{kind:"invalidated",revision:2});assert.ok(performance.now()-started<300);
+  await assert.rejects(event(a.bindingId,2));
+  const closing=event(b.bindingId,0);transport.close();assert.deepEqual(await closing,{kind:"invalidated",revision:1});
 });

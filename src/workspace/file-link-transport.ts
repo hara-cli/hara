@@ -50,6 +50,15 @@ export class WorkspaceFileLinkTransport {
     return true;
   }
 
+  /** Read-only rendezvous identity for the separately gated preview sub-protocol.
+   * Never attaches a client or returns native credentials. */
+  bindingIdentity(id:unknown): {clientId?:string}|undefined {
+    if (!uuid(id)) return;
+    const row=this.bindings.get(id);
+    if (!row || !row.clientId && performance.now()>=row.until) return;
+    return row.clientId ? {clientId:row.clientId} : {};
+  }
+
   disconnect(clientId: string): void {
     for (const [id, binding] of this.bindings) if (binding.clientId === clientId) this.bindings.delete(id);
   }
