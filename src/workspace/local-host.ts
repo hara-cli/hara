@@ -69,7 +69,8 @@ import { openLocalWorkspaceDevRoot } from "./local-dev-root.js";
 import { localWorkspaceFileTools, withWorkspaceToolReceipts } from "./local-tools.js";
 import { WorkspaceFolderGrants } from "./folder-grants.js";
 import { workspaceFileLinkMessageRef, workspaceSavedFileLinkCandidates, type WorkspaceFileLinkMessageRef, type WorkspaceFileLinkSource, type WorkspaceWorkCardLinkRef } from "./file-link-source.js";
-import { WorkspaceFilePreviewTickets, type PreviewScope, type PreviewSource, type PreviewTarget } from "./file-preview-tickets.js";
+import { WorkspaceFilePreviewTickets, samePreviewOwner, type PreviewOwner, type PreviewScope, type PreviewSource, type PreviewTarget, type PreviewTargetPlan } from "./file-preview-tickets.js";
+import { type PreviewFormat } from "./file-preview-contract.js";
 import { isWorkspaceOpenedFileLink, WorkspaceFileLinkTickets, type WorkspaceFileLinkBasis, type WorkspaceFileLinkView } from "./file-link-tickets.js";
 import { WorkspaceFolderAccess, type FolderAccessDecision } from "./folder-access.js";
 import { createWorkspaceSyntheticProvider, SYNTHETIC_CONNECTION } from "./synthetic-provider.js";
@@ -263,9 +264,10 @@ export class LocalWorkspaceHost {
   private readonly previewClients = new Map<string, symbol>();
   private readonly ownerReviewClients = new Set<string>();
   private readonly mcpOwnerReview: WorkspaceMcpOwnerReview;
-  private readonly clients = new Map<string, { workspaceId: string | null; agentId: string | null; channelId?: string; epoch: number }>();
+  private readonly clients = new Map<string, { workspaceId: string | null; agentId: string | null; channelId?: string; settingsOnly?: boolean; epoch: number }>();
   private readonly fileLinkTickets = new WorkspaceFileLinkTickets();
-  private readonly filePreviewTickets = new WorkspaceFilePreviewTickets();
+  private previewInvalidationListener?: (scopes:readonly Readonly<PreviewScope>[])=>void;
+  private readonly filePreviewTickets = new WorkspaceFilePreviewTickets(() => performance.now(), scopes => this.previewInvalidationListener?.(scopes));
   private readonly chatWorkClients = new Map<string, boolean>();
   private readonly chatWorkLinkViews = new Map<string, Map<string, { view: WorkspaceFileLinkView; indexes: Set<number> }>>();
   private readonly channels = new Map<string, WorkspaceLocalChannels>();
@@ -935,6 +937,98 @@ export class LocalWorkspaceHost {
     });
   }
 
+  /** Private transport receives only the binding identity and opaque handles. */
+  setFilePreviewInvalidationListener(listener:(scopes:readonly Readonly<PreviewScope>[])=>void):void {
+    this.previewInvalidationListener=listener;
+  }
+  invalidateFilePreviews(affected?: (scope:Readonly<PreviewScope>)=>boolean):void {
+    this.filePreviewTickets.invalidate(affected);
+  }
+  private previewAuthority(owner:PreviewOwner, expected:Omit<WorkspaceFileLinkView,"clientId"|"viewEpoch">, source:PreviewSource, epoch?:number) {
+    if (!Number.isSafeInteger(owner.credentialEpoch) || owner.credentialEpoch<1 || this.options.mode!=="workspace" || process.platform!=="darwin"
+      || this.clients.get(owner.clientId)?.settingsOnly || this.lifecycleChanges.has(JSON.stringify([expected.workspaceId,expected.agentId]))) throw new Error("Workspace file preview unavailable");
+    const view=this.selectedFileLinkView(owner.clientId,expected,epoch);
+    const savedSource:WorkspaceFileLinkSource=source.kind==="saved-message"
+      ? {historyIndex:source.historyIndex,digest:source.digest}
+      : {attemptId:source.attemptId,kind:"tool",index:source.index,digest:source.digest};
+    const {grant,agentEpoch,proof}=this.fileLinkTarget(view,savedSource,source.kind==="saved-message"?source.start:0);
+    const scope:PreviewScope={...view,...owner,agentEpoch,grantId:grant.grantId,grantRevision:grant.grantRevision,messageDigest:source.digest};
+    return {scope,grant,proof};
+  }
+  private reserveFilePreview(owner:PreviewOwner, view:WorkspaceFileLinkView, source:PreviewSource, formats:readonly PreviewFormat[]) {
+    const admitted=this.previewAuthority(owner,view,source,view.viewEpoch);
+    const {grant,scope}=admitted;
+    const leaf=grant.components.at(-1)?.toLowerCase();
+    const format=formats.find(f=>leaf?.endsWith("."+f));
+    if (!format) throw new Error("Workspace file preview unavailable");
+    const plan:PreviewTargetPlan={root:grant.root,rootLabel:grant.rootLabel,components:grant.components,format,
+      volumeId:grant.volumeId,rootDevice:grant.rootDevice,rootInode:grant.rootInode};
+    const checkCurrent=(bound:Readonly<PreviewScope>,saved:PreviewSource)=>{
+      const current=this.previewAuthority(owner,bound,saved,bound.viewEpoch);
+      if (canonical(current.scope)!==canonical(scope) || canonical(current.grant)!==canonical(grant)
+        || canonical(current.proof??null)!==canonical(admitted.proof??null)) throw new Error("Workspace file preview unavailable");
+      return current;
+    };
+    const id=this.filePreviewTickets.reserve(scope,source,plan,(bound,saved)=>{
+      checkCurrent(bound,saved);return true;
+    },(_phase,bound,saved,target)=>{
+      const current=checkCurrent(bound,saved);
+      if (target.witness.actualPath!==join(grant.root,...grant.components) || target.witness.volumeId!==grant.volumeId
+        || target.witness.rootDevice!==grant.rootDevice || target.witness.rootInode!==grant.rootInode
+        || current.proof && (current.proof.leafDevice!==target.witness.leafDevice || current.proof.leafInode!==target.witness.leafInode
+        || current.proof.modifiedNs!==target.witness.modifiedNs || current.proof.changedNs!==target.witness.changedNs))
+        throw new Error("Workspace file preview unavailable");
+      return true;
+    });
+    return {referenceId:id,format};
+  }
+  filePreviewCandidates(owner:PreviewOwner, expected:Omit<WorkspaceFileLinkView,"clientId"|"viewEpoch">, source:WorkspaceFileLinkMessageRef, formats:readonly PreviewFormat[]) {
+    if (!formats.length) return [];
+    const view=this.selectedFileLinkView(owner.clientId,expected);
+    const {conversation}=this.fileLinkConversation(view);
+    return workspaceSavedFileLinkCandidates(conversation.history,source).flatMap(candidate=>{
+      try { return [{...this.reserveFilePreview(owner,view,{kind:"saved-message",historyIndex:source.historyIndex,start:candidate.start,digest:source.digest},formats),
+        start:candidate.start,end:candidate.end}]; }
+      catch { return []; }
+    });
+  }
+  /** The previous checked-work read, not a renderer-supplied path, pins the saved proof. */
+  filePreviewWorkCandidate(owner:PreviewOwner,attemptId:string,index:number,formats:readonly PreviewFormat[]) {
+    if (!formats.length) return undefined;
+    try {
+      const selection=this.chatWorkLinkViews.get(owner.clientId)?.get(attemptId);
+      if (!selection?.indexes.has(index)) return undefined;
+      const {view}=selection, {conversation}=this.fileLinkConversation(view);
+      const card=new WorkspaceChatWorkStore(this.context(view.workspaceId).storage,view.agentId,view.sessionId).read(attemptId,conversation.history);
+      if (!card) return undefined;
+      return this.reserveFilePreview(owner,view,{kind:"work-card",attemptId,index,digest:card.reply.digest},formats);
+    } catch { return undefined; }
+  }
+  nativeFilePreview(owner:PreviewOwner, action:"prepare"|"register"|"issue"|"open"|"return"|"check"|"close"|"discard",
+    id:unknown, ticket?:unknown, observed?:unknown, names=false) {
+    const stage={prepare:"provisional",register:"prepared",issue:"registered",open:"issued",return:"opened",check:"display",close:"lease",discard:"reference"} as const;
+    const locator=this.filePreviewTickets.locator(owner,id,stage[action]);
+    // Never use the frozen scope as evidence of a current grant or selection.
+    try {
+      const {scope}=this.previewAuthority(owner,locator.scope,locator.source,locator.scope.viewEpoch);
+      switch (action) {
+        case "prepare": return this.filePreviewTickets.prepare(id,scope);
+        case "register": return this.filePreviewTickets.register(id,scope,observed,names);
+        case "issue": return this.filePreviewTickets.issue(id,scope);
+        case "open": this.filePreviewTickets.open(id,ticket,scope,observed,names); return {state:"opened",previewId:id};
+        case "return": this.filePreviewTickets.confirm(id,ticket,scope,observed,names); return {state:"display",previewId:id};
+        case "check": this.filePreviewTickets.check(id,scope,observed,names); return {state:"current",previewId:id};
+        case "close": this.filePreviewTickets.close(id,scope); return {state:"closed"};
+        case "discard": this.filePreviewTickets.discard(id,owner); return {state:"discarded"};
+      }
+    } catch {
+      // The locator has proved ownership. Revoke this binding's preview authority
+      // rather than allowing a failed/ambiguous stage to be retried.
+      this.filePreviewTickets.invalidate(scope=>samePreviewOwner(scope,owner));
+      throw new Error("Workspace file preview unavailable");
+    }
+  }
+
   issueFileLink(view: WorkspaceFileLinkView, linkId: string) { return this.fileLinkTickets.issue(linkId, view); }
   openFileLink(view: WorkspaceFileLinkView, ticketId: string) { return this.fileLinkTickets.open(ticketId, view); }
   confirmFileLink(view: WorkspaceFileLinkView, ticketId: string, observed: unknown) { this.fileLinkTickets.confirm(ticketId, view, observed); }
@@ -1056,7 +1150,7 @@ export class LocalWorkspaceHost {
     const previous = this.clients.get(clientId);
     this.invalidateFileLinkView(clientId);
     this.clearLiveTraceContent(clientId, "reasoningSummary", "livePlan");
-    this.clients.set(clientId, { workspaceId, agentId: this.context(workspaceId).resources.agents.list().mainAgentId, epoch: (previous?.epoch ?? 0) + 1 });
+    this.clients.set(clientId, { workspaceId, agentId: this.context(workspaceId).resources.agents.list().mainAgentId, epoch: (previous?.epoch ?? 0) + 1, ...(settingsOnly ? {settingsOnly:true} : {}) });
     this.dismissApprovals(clientId); // selection never cancels/retargets a background run
   }
   selectAgent(clientId: string, workspaceId: string, agentId: string): void {
@@ -1064,7 +1158,7 @@ export class LocalWorkspaceHost {
     if (!selection || selection.workspaceId !== workspaceId || !this.context(workspaceId).resources.agents.get(agentId)) throw new Error("Agent selection belongs to another Workspace view");
     this.invalidateFileLinkView(clientId);
     this.clearLiveTraceContent(clientId, "reasoningSummary", "livePlan");
-    this.clients.set(clientId, { workspaceId, agentId, epoch: selection.epoch + 1 }); this.dismissApprovals(clientId);
+    this.clients.set(clientId, { workspaceId, agentId, epoch: selection.epoch + 1, ...(selection.settingsOnly ? {settingsOnly:true} : {}) }); this.dismissApprovals(clientId);
   }
   setLiveTraceCapability(clientId: string, enabled: boolean) {
     if (enabled) this.liveTraceClients.add(clientId);
@@ -1213,7 +1307,7 @@ export class LocalWorkspaceHost {
   activity() { return { running: [...this.contexts.values()].reduce((sum, context) => sum + (context.routing?.pendingClassificationTurns() ?? 0), 0) + [...this.jobs.values()].filter(job => !job.closed).length + [...this.channels.values()].reduce((sum, rooms) => sum + rooms.running(), 0) }; }
   prepareUpdate(clientId: string) {
     if (this.activity().running || this.updateLease) throw new Error("Colleagues are working; restart postponed");
-    this.updateLease = { clientId, id: randomUUID() }; return { id: this.updateLease.id };
+    this.updateLease = { clientId, id: randomUUID() }; this.invalidateFilePreviews(); return { id: this.updateLease.id };
   }
   releaseUpdate(clientId: string, id: string) { if (this.updateLease?.clientId !== clientId || this.updateLease.id !== id) throw new Error("Update lease changed"); this.updateLease = null; }
   private dismissApprovals(clientId: string): void {
@@ -1811,6 +1905,7 @@ export class LocalWorkspaceHost {
       throw new Error("Colleague is running or draining; change permissions after the attempt ends");
     }
     const agent = this.context(workspaceId).resources.agents.setPermissionTier(agentId, tier, configRevision, agentEpoch);
+    this.invalidateFilePreviews(scope=>scope.workspaceId===workspaceId && scope.agentId===agentId);
     this.changed(workspaceId, agentId); return agent;
   }
   private assertAgentLifecycleWritable(workspaceId: string, agentId: string) {
@@ -1851,6 +1946,7 @@ export class LocalWorkspaceHost {
     const generation = context.storage.run(() => currentWorkspaceResourceBinding()!.generation);
     let pausedBefore: ReturnType<typeof context.features.schedules> = [];
     this.lifecycleChanges.add(key);
+    this.invalidateFilePreviews(scope=>scope.workspaceId===workspaceId && scope.agentId===agentId);
     try {
       pausedBefore = archived ? context.features.pauseAgentSchedulesWithReceipt(agentId) : [];
       for (const job of jobs) if (!job.closed) this.cancel(workspaceId, agentId, job.id);
@@ -1887,6 +1983,7 @@ export class LocalWorkspaceHost {
   setAgentRuntime(workspaceId: string, agentId: string, runtimeId: AgentRuntimeId, configRevision: number, agentEpoch: number): WorkspaceAgentView {
     this.assertAgentConfigurationWritable(workspaceId, agentId);
     const agent = this.context(workspaceId).resources.agents.setRuntime(agentId, runtimeId, configRevision, agentEpoch);
+    this.invalidateFilePreviews(scope=>scope.workspaceId===workspaceId && scope.agentId===agentId);
     this.context(workspaceId).runtimeModels.warm(runtimeId);
     this.changed(workspaceId, agentId);
     return agent;
@@ -1896,6 +1993,7 @@ export class LocalWorkspaceHost {
     const agents = this.context(workspaceId).resources.agents;
     const current = agents.currentPersona(agentId);
     const agent = agents.updatePersona(agentId, { ...current, profile: { ...current.profile, ...input.profile } }, configRevision, agentEpoch);
+    this.invalidateFilePreviews(scope=>scope.workspaceId===workspaceId && scope.agentId===agentId);
     this.changed(workspaceId, agentId);
     return agent;
   }
@@ -3802,6 +3900,7 @@ export class LocalWorkspaceHost {
           || this.pendingInteractions(context, conversation, []).length) throw new Error("Recover or stop the pending task before resetting its native session");
         assertCurrent(); lease.assertCurrent();
         const result = sessions.reset(expectedNativeRevision, requestId, runtimeId, conversation.history.length, this.catalog.resolve(workspaceId).actorId);
+        this.invalidateFilePreviews(scope=>scope.workspaceId===workspaceId && scope.agentId===agentId);
         if (runtimeId === "claude") {
           try { new WorkspaceClaudeOutcomeStore(context.storage, agentId).clear(); } catch { /* Optional native failure evidence. */ }
         }
@@ -3825,6 +3924,7 @@ export class LocalWorkspaceHost {
         contextTokens: null, modelContextWindow: null, phase: "idle", contextGeneration: null, standingPromptHash: null,
         lastAttempt: { input: 0, output: 0, cachedInput: 0 },
         resets: [...current.resets, { requestId, actorId, at: new Date().toISOString(), oldThreadId: current.threadId, revision: current.revision + 1 }] }));
+      this.invalidateFilePreviews(scope=>scope.workspaceId===workspaceId && scope.agentId===agentId);
       this.changed(workspaceId, agentId); return { requestId, revision: value.revision, duplicate: false };
     } finally { lease.release(); }
   }

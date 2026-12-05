@@ -39,6 +39,8 @@ import type { WorkspaceAgentPersonaInput } from "../workspace/agents.js";
 import { MediaImportSessions, parseMediaImportChunk } from "../workspace/media-import.js";
 import { offerWorkspaceFileLinkNative, WORKSPACE_FILE_LINK_NATIVE_PREFIX, WORKSPACE_FILE_LINK_NATIVE_STATUS, type WorkspaceFileLinkNativePipe } from "../workspace/file-link-native.js";
 import { readWorkspaceFileLinkNativeBody, WORKSPACE_FILE_LINKS_CAPABILITY, workspaceFileLinkReferenceRequest, WorkspaceFileLinkTransport } from "../workspace/file-link-transport.js";
+import { FILE_PREVIEW_CAPABILITY } from "../workspace/file-preview-contract.js";
+import { readWorkspaceFilePreviewNativeBody, WORKSPACE_FILE_PREVIEW_NATIVE_PREFIX, WorkspaceFilePreviewTransport } from "../workspace/file-preview-transport.js";
 import { CONVERSATION_DIAGNOSTICS_CAPABILITY, type ConversationDiagnosticScope } from "../workspace/conversation-diagnostics.js";
 import { WORKSPACE_CHAT_WORK_CAPABILITY, WORKSPACE_CHAT_WORK_COMMANDS_CAPABILITY, workSeq, workUuid } from "../workspace/chat-work.js";
 import { WORKSPACE_CLAUDE_OUTCOME_CAPABILITY } from "../workspace/claude-outcome-store.js";
@@ -107,9 +109,32 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
   await host.initialize();
   const mediaImports = new MediaImportSessions(input.mediaImportIdleMs);
   const fileLinks = new WorkspaceFileLinkTransport(host);
+  const filePreviews = new WorkspaceFilePreviewTransport(host,fileLinks,
+    ()=>nativeFileLinks?.isCurrent()===true?nativeFileLinks.status.instanceId:undefined,
+    owner=>[...clients].some(([socket,state])=>state.id===owner.clientId && state.initialized && state.fileLinks
+      && state.credentialEpoch===owner.credentialEpoch && socket.readyState===WebSocket.OPEN));
   const server = createServer((request, response) => {
     response.setHeader("Cache-Control", "no-store"); response.setHeader("X-Content-Type-Options", "nosniff");
     response.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+    if (request.url?.startsWith(WORKSPACE_FILE_PREVIEW_NATIVE_PREFIX)) {
+      const native=nativeFileLinks;
+      const reject=()=>{if(!response.destroyed){response.writeHead(404);response.end();}};
+      if(closing || !native || request.method!=="POST" || !native.accepts(request,true))return reject();
+      const action=request.url.slice(WORKSPACE_FILE_PREVIEW_NATIVE_PREFIX.length);
+      const pending=new AbortController(), aborted=()=>pending.abort();
+      response.once("close",aborted);
+      void (async()=>{
+        try {
+          const body=await readWorkspaceFilePreviewNativeBody(request);
+          if(closing || response.destroyed || pending.signal.aborted || !native.accepts(request,true))return reject();
+          const result=await filePreviews.native(action,body,pending.signal);
+          if(closing || response.destroyed || pending.signal.aborted || !native.accepts(request,true) || !filePreviews.responseCurrent(action,body,result))return reject();
+          response.writeHead(200,{"Content-Type":"application/json"});response.end(JSON.stringify(result));
+        } catch {reject();}
+        finally {response.removeListener("close",aborted);}
+      })();
+      return;
+    }
     if (request.url?.startsWith(WORKSPACE_FILE_LINK_NATIVE_PREFIX)) {
       const native = nativeFileLinks;
       const reject = () => { if (!response.destroyed) { response.writeHead(404); response.end(); } };
@@ -176,8 +201,9 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
       client.reasoningSummary = false;
       client.claudeOutcome = false;
       client.runtimeAdmissionReasons = false;
-      fileLinks.disconnect(client.id);
       host.invalidateFileLinkView(client.id);
+      filePreviews.disconnect(client.id);
+      fileLinks.disconnect(client.id);
       host.setChatWorkCapability(client.id, false);
       host.setFolderAccessCapability(client.id, false);
       host.setLiveTraceCapability(client.id, false);
@@ -214,6 +240,7 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
         && params.clientCapabilities.includes(CONVERSATION_DIAGNOSTICS_CAPABILITY);
       client.fileLinks = Array.isArray(params.clientCapabilities) && params.clientCapabilities.includes(WORKSPACE_FILE_LINKS_CAPABILITY)
         && nativeFileLinks?.isCurrent() === true && fileLinks.attach(params.fileLinkBindingId, client.id);
+      const previewFormats=client.fileLinks?filePreviews.attach(params.fileLinkBindingId,client.id,client.credentialEpoch,params.clientCapabilities,params.filePreviewFormats):[];
       client.chatWork = supportsLiveContent && host.supportsChatWork() && Array.isArray(params.clientCapabilities)
         && params.clientCapabilities.includes(WORKSPACE_CHAT_WORK_CAPABILITY);
       const chatWorkCommands = client.chatWork && Array.isArray(params.clientCapabilities)
@@ -227,11 +254,12 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
       if (supportsDiagnostics) initialized.capabilities.push(CONVERSATION_DIAGNOSTICS_CAPABILITY);
       if (supportsLiveContent) initialized.capabilities.push(WORKSPACE_PUBLIC_REASONING_CAPABILITY, WORKSPACE_LIVE_PLAN_CAPABILITY);
       if (client.fileLinks) initialized.capabilities.push(WORKSPACE_FILE_LINKS_CAPABILITY);
+      if (previewFormats.length) initialized.capabilities.push(FILE_PREVIEW_CAPABILITY);
       if (client.chatWork) initialized.capabilities.push(WORKSPACE_CHAT_WORK_CAPABILITY);
       if (chatWorkCommands) initialized.capabilities.push(WORKSPACE_CHAT_WORK_COMMANDS_CAPABILITY);
       if (client.claudeOutcome) initialized.capabilities.push(WORKSPACE_CLAUDE_OUTCOME_CAPABILITY);
       if (client.runtimeAdmissionReasons) initialized.capabilities.push(WORKSPACE_RUNTIME_ADMISSION_REASONS_CAPABILITY);
-      return initialized;
+      return previewFormats.length?{...initialized,filePreviewFormats:previewFormats}:initialized;
     }
     if (!client.initialized) throw new Error("unauthorized");
     if (input.agentBoundaries?.commandControl || host.hasProtectedAgentCommands()) {
@@ -247,8 +275,17 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
     if (method === "workspace.file-links.references") {
       const requested = client.fileLinks && nativeFileLinks?.isCurrent() && workspaceFileLinkReferenceRequest(params);
       if (requested) {
-        try { return { references: host.fileLinkReferences(client.id, requested.scope, requested.source) }; }
-        catch { /* The caller does not receive Host or filesystem details. */ }
+        try {
+          const references=host.fileLinkReferences(client.id,requested.scope,requested.source);
+          const preview=filePreviews.owner(client.id,client.credentialEpoch);
+          if(preview) {
+            try {
+              const previewCandidates=host.filePreviewCandidates(preview.owner,requested.scope,requested.source,preview.formats);
+              if(previewCandidates.length)return {references,previewCandidates};
+            } catch { /* Preview admission cannot change the old P2 response. */ }
+          }
+          return {references};
+        } catch { /* The caller does not receive Host or filesystem details. */ }
       }
       return { references: [] };
     }
@@ -257,7 +294,18 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
       if (!client.chatWork || Object.hasOwn(params, "channelId") || typeof historyIndex !== "number"
         || !Number.isSafeInteger(historyIndex) || historyIndex < 0 || historyIndex >= 4000) return null;
       const scope = conversationDiagnosticScope(identity);
-      return scope ? host.conversationWork(client.id, { ...scope, historyIndex }, Boolean(client.fileLinks && nativeFileLinks?.isCurrent())) : null;
+      const work=scope?host.conversationWork(client.id,{...scope,historyIndex},Boolean(client.fileLinks && nativeFileLinks?.isCurrent())):null;
+      const preview=filePreviews.owner(client.id,client.credentialEpoch);
+      if(work && preview) {
+        // The original Work DTO is validated before this opt-in metadata projection.
+        // Old clients never receive a new key; the Desk preview adapter demultiplexes.
+        const tools=work.tools.map(tool=>{
+          const previewCandidate=tool.ref?host.filePreviewWorkCandidate(preview.owner,work.attemptId,tool.endSeq,preview.formats):undefined;
+          return previewCandidate?{...tool,previewCandidate}:tool;
+        });
+        return {...work,tools};
+      }
+      return work;
     }
     if (method === "workspace.chat-work.reference") {
       if (!client.chatWork || !client.fileLinks || nativeFileLinks?.isCurrent() !== true ||
@@ -803,7 +851,7 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
   wss.on("connection", ws => {
     const client: Client = { id: randomUUID(), initialized: false, credentialEpoch: 0 }; clients.set(ws, client);
     ws.on("error", () => {});
-    ws.on("close", () => { client.initialized = false; client.credentialEpoch++; fileLinks.disconnect(client.id); mediaImports.discard(client.id); boundaryTransports?.disconnect(client.boundaryTransport); host.disconnect(client.id); clients.delete(ws); });
+    ws.on("close", () => { client.initialized = false; client.credentialEpoch++; host.invalidateFileLinkView(client.id); filePreviews.disconnect(client.id); fileLinks.disconnect(client.id); mediaImports.discard(client.id); boundaryTransports?.disconnect(client.boundaryTransport); host.disconnect(client.id); clients.delete(ws); });
     ws.on("message", raw => {
       const receivedAt = performance.now();
       void (async () => {
@@ -827,6 +875,7 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
   host.startScheduler();
   return { port, token, async close() {
     if (closing) return; closing = true; mediaImports.close(); boundaryTransports?.close();
+    host.invalidateFilePreviews(); filePreviews.close();
     nativeFileLinks?.close();
     await host.close();
     for (const client of clients.keys()) client.terminate();
