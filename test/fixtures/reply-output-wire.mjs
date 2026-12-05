@@ -13,10 +13,15 @@ export function fixtureDirectories(root) {
   return { root, home, hostHome, tmp };
 }
 
-export async function createReplyWireFixture(dirs, provider, baseURL, sourceText, marker) {
+export function openReplyWireHost(dirs, options = {}) {
+  return new LocalWorkspaceHost(dirs.hostHome, { mode: "workspace", hostHome: dirs.hostHome,
+    discoveryHome: dirs.home, legacySourceHome: dirs.hostHome, credentialVault: new MemoryCredentialVault(),
+    ...(options.onPreview ? { onAssistantPreview: options.onPreview } : {}) });
+}
+
+export async function createReplyWireFixture(dirs, provider, baseURL, sourceText, marker, options = {}) {
   const clientId = "literal-reply-output-fixture", origin = { source: "ui", channel: "rpc", clientId };
-  const host = new LocalWorkspaceHost(dirs.hostHome, { mode: "workspace", hostHome: dirs.hostHome,
-    discoveryHome: dirs.home, legacySourceHome: dirs.hostHome, credentialVault: new MemoryCredentialVault() });
+  const host = openReplyWireHost(dirs, options);
   try {
     const created = host.createWorkspace("Quoted output fixture", host.list().revision);
     const workspaceId = created.workspaceId, agentId = created.selectedAgentId, context = host.context(workspaceId);
@@ -48,7 +53,7 @@ export async function createReplyWireFixture(dirs, provider, baseURL, sourceText
     assert.equal(preview.state, "available");
     assert.equal(preview.preview, sourceText);
     return { host, snapshot, scope, clientId, workspaceId, agentId, target,
-      startQuote: () => start("Please answer this new question.", { target, expectedConversationRevision: snapshot().revision }),
+      startQuote: () => start(options.quoteText ?? "Please answer this new question.", { target, expectedConversationRevision: snapshot().revision }),
       wait: runId => host.wait(runId), close: () => host.close() };
   } catch (error) { await host.close(); throw error; }
 }

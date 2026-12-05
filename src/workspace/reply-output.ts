@@ -15,17 +15,23 @@ const decodedEscapes = (text: string) => text.replace(/\\u([0-9a-f]{4})/gi, (_, 
 function containsQuoteToolCopy(reference: string, interim: string, calls: ToolUse[]): boolean {
   const needle = compact(workspaceReplyPromptText(reference)), scalars = [...needle];
   if (!needle) return true;
+  // A short acknowledgement is often part of an unrelated path, tool name or
+  // sentence. Require a complete string value for short references, rather
+  // than attributing coincidental substrings or JSON field names to the quote.
+  const shortReference = scalars.length < ECHO_SCALARS;
   const fragments = new Set([needle]);
   for (let offset = 0; offset + ECHO_SCALARS <= scalars.length; offset++) fragments.add(scalars.slice(offset, offset + ECHO_SCALARS).join(""));
-  const echo = (value: string): boolean => {
+  const echo = (value: string, isValue: boolean): boolean => {
     const normalized = compact(value);
-    return normalized.includes("hara-reply-to") || [...fragments].some(fragment => normalized.includes(fragment));
+    return normalized.includes("hara-reply-to") || (shortReference
+      ? isValue && normalized === needle
+      : [...fragments].some(fragment => normalized.includes(fragment)));
   };
   const utf8 = new TextDecoder("utf-8", { fatal: true });
-  const encodedEcho = (value: string): boolean => {
-    if (echo(value) || echo(decodedEscapes(value))) return true;
+  const encodedEcho = (value: string, isValue: boolean): boolean => {
+    if (echo(value, isValue) || echo(decodedEscapes(value), isValue)) return true;
     if (/%[0-9a-f]{2}/iu.test(value)) {
-      try { if (echo(decodeURIComponent(value))) return true; } catch { /* Broken URI encoding cannot establish a decoded copy. */ }
+      try { if (echo(decodeURIComponent(value), isValue)) return true; } catch { /* Broken URI encoding cannot establish a decoded copy. */ }
     }
     // A recognizable compressed/opaque payload cannot be certified safe in this narrow path.
     if (/\b(?:data:[^,\s]{0,128};base64,|base64:|gzip:|deflate:)/iu.test(value)) return true;
@@ -35,11 +41,11 @@ function containsQuoteToolCopy(reference: string, interim: string, calls: ToolUs
       const bytes = Buffer.from(token, "base64");
       if (bytes.toString("base64").replace(/=+$/u, "") !== token.replace(/=+$/u, "")) continue;
       if (bytes[0] === 0x1f && bytes[1] === 0x8b || bytes[0] === 0x50 && bytes[1] === 0x4b) return true;
-      try { if (echo(utf8.decode(bytes))) return true; } catch { /* Ordinary IDs/paths need not decode to UTF-8. */ }
+      try { if (echo(utf8.decode(bytes), isValue)) return true; } catch { /* Ordinary IDs/paths need not decode to UTF-8. */ }
     }
     for (const match of value.matchAll(/[0-9a-f]{24,}/giu)) {
       if (match[0].length % 2) continue;
-      try { if (echo(utf8.decode(Buffer.from(match[0], "hex")))) return true; } catch { /* A digest is not itself prose. */ }
+      try { if (echo(utf8.decode(Buffer.from(match[0], "hex")), isValue)) return true; } catch { /* A digest is not itself prose. */ }
     }
     return false;
   };
@@ -47,7 +53,7 @@ function containsQuoteToolCopy(reference: string, interim: string, calls: ToolUs
   const strings: string[] = [], values: string[] = [];
   const inspectString = (value: string, isValue: boolean): boolean => {
     if (value.length > MAX_TOOL_BYTES || (bytes += Buffer.byteLength(value)) > MAX_TOOL_BYTES) return false;
-    if (encodedEcho(value)) return false;
+    if (encodedEcho(value, isValue)) return false;
     strings.push(value); if (isValue) values.push(value);
     return true;
   };
@@ -62,9 +68,10 @@ function containsQuoteToolCopy(reference: string, interim: string, calls: ToolUs
   if (!inspectString(interim, true) || !Array.isArray(calls) || !calls.length || calls.length > 64) return true;
   if (!calls.every(call => plain(call) && exact(call, ["id", "name", "input"]) && typeof call.id === "string" && typeof call.name === "string"
     && plain(call.input) && visit(call))) return true;
-  // A copied fragment may be split between JSON fields. Check the bounded joined
-  // view as well, without writing that view or any of the matching text.
-  return encodedEcho(strings.join("")) || encodedEcho(values.join(""));
+  // For long references, retain the cross-field fragment check. Joining fields
+  // cannot establish that a short reference occupied a complete value. Keep
+  // the frame/opaque-payload guards on both bounded joined views in either case.
+  return encodedEcho(strings.join(""), false) || encodedEcho(values.join(""), false);
 }
 
 export function quotedModelError(outcome: WorkspaceProviderOutcome, usage?: TurnResult["usage"]): TurnResult {

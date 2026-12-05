@@ -40,6 +40,40 @@ test("quoted intermediate text and literal, fragmented or encoded tool copies ar
   assert.deepEqual(protectQuotedModelResult(answer, reference, false), answer);
 });
 
+test("short acknowledgements do not reject unrelated paths, prose or argument field names", () => {
+  const quote = preview => workspaceReplyPrompt({ state: "available", sourceRole: "assistant", messageId: randomUUID(), preview, truncated: false });
+  for (const [preview, input] of [
+    ["OK", { path: "book.md", query: "token budget", nested: { OK: "ordinary value" } }],
+    ["a", { path: "src/main.ts", nested: { a: "ordinary value" } }],
+    ["好", { query: "好用的工具", nested: { 好: "ordinary value" } }],
+    ["好的", { query: "好的例子" }],
+    ["abcdefghijk", { query: "prefixabcdefghijkSuffix" }],
+  ]) {
+    const ordinary = turn([tool(input)], "A normal sentence.");
+    assert.deepEqual(protectQuotedModelResult(ordinary, quote(preview), false), ordinary, preview);
+  }
+  // The same literal values, rather than their accidental substrings or keys,
+  // remain refused, including normalized and decoded values.
+  for (const [preview, value] of [["OK", "ＯＫ"], ["OK", "%4f%4b"], ["a", "A"], ["好", "好"], ["好的", "好的"]]) {
+    assert.deepEqual(protectQuotedModelResult(turn([tool({ path: "safe.txt", nested: [value] })]), quote(preview), false), refused);
+    assert.deepEqual(protectQuotedModelResult(turn([tool({ path: "safe.txt" })], preview), quote(preview), false), refused);
+  }
+  // Reaching the threshold retains fragment and field-name checking.
+  const long = quote("abcdefghijkl");
+  assert.deepEqual(protectQuotedModelResult(turn([tool({ query: "prefixABCDefghijklSuffix" })]), long, false), refused);
+  assert.deepEqual(protectQuotedModelResult(turn([tool({ abcdefghijkl: "ordinary" })]), long, false), refused);
+});
+
+test("short acknowledgements do not weaken private reasoning, frame, opaque-payload or shape guards", () => {
+  const short = workspaceReplyPrompt({ state: "available", sourceRole: "assistant", messageId: randomUUID(), preview: "OK", truncated: false });
+  const ordinary = turn([tool({ path: "book.md" })]);
+  assert.deepEqual(protectQuotedModelResult(ordinary, short, true), refused);
+  assert.deepEqual(protectQuotedModelResult({ ...ordinary, continuation: { type: "chat_reasoning", text: "ordinary" } }, short, false), refused);
+  assert.deepEqual(protectQuotedModelResult(turn([tool({ "hara-reply-to": "ordinary" })]), short, false), refused);
+  assert.deepEqual(protectQuotedModelResult(turn([tool({ query: "base64:opaque" })]), short, false), refused);
+  assert.deepEqual(protectQuotedModelResult(turn([tool({ query: "x".repeat(70000) })]), short, false), refused);
+});
+
 test("quoted provider error projection never carries raw text, code or partially assembled calls", () => {
   const outcome = workspaceProviderOutcome("upstream rejected " + marker, { status: 400, code: "QREF_RAW_ECHO" });
   assert.deepEqual(quotedModelError(outcome, usage), { text: "", toolUses: [], stop: "error",
