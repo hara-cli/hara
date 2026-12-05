@@ -7,6 +7,8 @@ import {
 } from "../security/private-state.js";
 import { parseWorkspaceResourceScope, WorkspaceResourceStorage, workspaceResourceScopeKey, type WorkspaceResourceScope } from "./resource-context.js";
 import { clearWorkspaceClaudeOutcomes } from "./claude-outcome-store.js";
+import { clearWorkspaceReplyIndexes } from "./reply-to.js";
+import { WorkspaceConversationStore } from "./conversations.js";
 import { exact, plain, positive, text, UUID } from "./local-state.js";
 import { isWorkspaceId } from "./registry.js";
 
@@ -154,7 +156,8 @@ export class LocalWorkspaceCatalog {
           || latest.hostEpoch !== revoked.hostEpoch || !existsSync(scopeMarker)) throw new Error("Revoked resource cleanup is no longer current");
       });
       storage.initialize();
-      clearWorkspaceClaudeOutcomes(storage);
+      try { clearWorkspaceClaudeOutcomes(storage); } catch { /* Independent optional archive. */ }
+      clearWorkspaceReplyIndexes(storage, agentId => new WorkspaceConversationStore(storage, agentId).clearReplies());
     } catch { /* Revoked content cannot be projected even when optional cleanup is unavailable. */ }
   }
   resolve(workspaceId: string): LocalWorkspaceRecord {

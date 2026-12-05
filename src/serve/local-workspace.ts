@@ -41,6 +41,8 @@ import { offerWorkspaceFileLinkNative, WORKSPACE_FILE_LINK_NATIVE_PREFIX, WORKSP
 import { readWorkspaceFileLinkNativeBody, WORKSPACE_FILE_LINKS_CAPABILITY, workspaceFileLinkReferenceRequest, WorkspaceFileLinkTransport } from "../workspace/file-link-transport.js";
 import { CONVERSATION_DIAGNOSTICS_CAPABILITY, type ConversationDiagnosticScope } from "../workspace/conversation-diagnostics.js";
 import { WORKSPACE_CHAT_WORK_CAPABILITY, WORKSPACE_CHAT_WORK_COMMANDS_CAPABILITY, workSeq, workUuid } from "../workspace/chat-work.js";
+import { parseReplyTarget, replyUnavailable, WORKSPACE_REPLY_TO_CAPABILITY, WorkspaceReplyUnavailableError } from "../workspace/reply-to.js";
+import { isWorkspaceAgentId } from "../workspace/agent-binding.js";
 import { WORKSPACE_CLAUDE_OUTCOME_CAPABILITY } from "../workspace/claude-outcome-store.js";
 import { WORKSPACE_RUNTIME_ADMISSION_REASONS_CAPABILITY } from "../agent-runtime/failure-envelope.js";
 
@@ -74,7 +76,7 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
   // in the generic transport discovery receipt or returned ServeHandle. CLI defaults stay closed.
   if (input.agentBoundaries?.ownerCredential === token) throw new AgentBoundaryContractError("AUTHORITY_UNVERIFIED", "authority.bootstrap");
   const boundaryTransports = input.agentBoundaries ? new AgentBoundaryTransports(input.agentBoundaries.ownerCredential) : undefined;
-  type Client = { id: string; initialized: boolean; credentialEpoch: number; conversationDiagnostics?: boolean; fileLinks?: boolean; chatWork?: boolean;
+  type Client = { id: string; initialized: boolean; credentialEpoch: number; conversationDiagnostics?: boolean; fileLinks?: boolean; chatWork?: boolean; replyTo?: boolean;
     reasoningSummary?: boolean; claudeOutcome?: boolean; runtimeAdmissionReasons?: boolean; boundaryTransport?: AgentBoundaryTransport };
   const origins = new Set(["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost", ...(input.allowedOrigins ?? [])]);
   const dispatch: typeof dispatchMethod = (client, method, params, rpcId, receivedAt) => {
@@ -173,12 +175,14 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
       client.conversationDiagnostics = false;
       client.fileLinks = false;
       client.chatWork = false;
+      client.replyTo = false;
       client.reasoningSummary = false;
       client.claudeOutcome = false;
       client.runtimeAdmissionReasons = false;
       fileLinks.disconnect(client.id);
       host.invalidateFileLinkView(client.id);
       host.setChatWorkCapability(client.id, false);
+      host.setReplyToCapability(client.id, false);
       host.setFolderAccessCapability(client.id, false);
       host.setLiveTraceCapability(client.id, false);
       host.setAssistantPreviewCapability(client.id, false);
@@ -219,6 +223,9 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
       const chatWorkCommands = client.chatWork && Array.isArray(params.clientCapabilities)
         && params.clientCapabilities.includes(WORKSPACE_CHAT_WORK_COMMANDS_CAPABILITY);
       host.setChatWorkCapability(client.id, client.chatWork, chatWorkCommands);
+      client.replyTo = supportsLiveContent && host.supportsReplyTo() && Array.isArray(params.clientCapabilities)
+        && params.clientCapabilities.includes(WORKSPACE_REPLY_TO_CAPABILITY);
+      host.setReplyToCapability(client.id, client.replyTo);
       const initialized = { name: "hara", version: input.version, protocol: 1, provider: input.mode === "workspace" ? "workspace" : mode.syntheticOnly ? "synthetic" : "openai",
         model: mode.budget?.model ?? (input.mode === "workspace" ? "workspace-selected" : "hara-synthetic-v1"), cwd: host.project,
         instanceId: receipt.instanceId,
@@ -229,6 +236,7 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
       if (client.fileLinks) initialized.capabilities.push(WORKSPACE_FILE_LINKS_CAPABILITY);
       if (client.chatWork) initialized.capabilities.push(WORKSPACE_CHAT_WORK_CAPABILITY);
       if (chatWorkCommands) initialized.capabilities.push(WORKSPACE_CHAT_WORK_COMMANDS_CAPABILITY);
+      if (client.replyTo) initialized.capabilities.push(WORKSPACE_REPLY_TO_CAPABILITY);
       if (client.claudeOutcome) initialized.capabilities.push(WORKSPACE_CLAUDE_OUTCOME_CAPABILITY);
       if (client.runtimeAdmissionReasons) initialized.capabilities.push(WORKSPACE_RUNTIME_ADMISSION_REASONS_CAPABILITY);
       return initialized;
@@ -280,6 +288,36 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
       if (closing || !client.initialized || client.credentialEpoch !== credentialEpoch) throw new Error("unauthorized");
       if (input.agentBoundaries?.commandControl || host.hasProtectedAgentCommands()) host.assertBoundaryTransport(client.boundaryTransport);
     } };
+    if (["workspace.session.replyIndex.prepare", "workspace.session.replyPreview", "workspace.session.replyExportProjection"].includes(method)) {
+      // All negative reference lookups share a fixed shape and response floor. No disk lookup
+      // in another Workspace, and no error text, ID, author, or path from a failed read.
+      const started = performance.now();
+      const extra = method === "workspace.session.replyIndex.prepare" ? []
+        : method === "workspace.session.replyPreview" ? ["epoch", "messageId"] : ["epoch", "historyStart"];
+      let result: ReturnType<typeof host.prepareReplyIndex> | ReturnType<typeof host.replyPreview> | ReturnType<typeof host.replyExportProjection> = replyUnavailable();
+      try {
+        if (client.replyTo && exact(params, ["workspaceId", "expectedGeneration", "agentId", "sessionId", "expectedConversationRevision", ...extra])
+          && text(params.workspaceId) && typeof params.expectedGeneration === "string" && UUID.test(params.expectedGeneration)
+          && isWorkspaceAgentId(params.agentId) && typeof params.sessionId === "string" && UUID.test(params.sessionId)
+          && Number.isSafeInteger(params.expectedConversationRevision) && Number(params.expectedConversationRevision) >= 0) {
+          credentialRequest.assertCurrent();
+          const scope = { workspaceId: params.workspaceId, expectedGeneration: params.expectedGeneration, agentId: params.agentId,
+            sessionId: params.sessionId, expectedConversationRevision: Number(params.expectedConversationRevision) };
+          if (method === "workspace.session.replyIndex.prepare") result = host.prepareReplyIndex(client.id, scope);
+          else if (method === "workspace.session.replyPreview") {
+            const target = parseReplyTarget({ sessionId: params.sessionId, epoch: params.epoch, messageId: params.messageId });
+            if (target) result = host.replyPreview(client.id, scope, target);
+          } else if (typeof params.epoch === "string" && UUID.test(params.epoch) && Number.isSafeInteger(params.historyStart) && Number(params.historyStart) >= 0)
+            result = host.replyExportProjection(client.id, scope, params.epoch, Number(params.historyStart));
+          credentialRequest.assertCurrent();
+        }
+      } catch { result = replyUnavailable(); }
+      if (result.state === "unavailable") {
+        const remaining = 25 - (performance.now() - started);
+        if (remaining > 0) await new Promise<void>(resolve => setTimeout(resolve, remaining));
+      }
+      return result;
+    }
     if (method === "workspace.credentialStorage.get") {
       fields([]);
       if (input.mode !== "workspace") throw new Error("Credential storage requires Workspace mode");
@@ -769,16 +807,23 @@ export async function startLocalWorkspaceServe(opts: ServeOpts, input: { root: s
       if (clientTiming === null) throw new Error("Invalid message timing metadata");
       const hasFresh = Object.hasOwn(params, "startFresh");
       if (hasFresh && (method !== "workspace.session.send" || params.startFresh !== true)) throw new Error("Invalid fresh Workspace message intent");
-      fields(["workspaceId", "expectedGeneration", "agentId", "message", "requestId", ...(hasFresh ? ["startFresh"] : []), ...(Object.hasOwn(params, "source") ? ["source"] : []), ...(Object.hasOwn(params, "timing") ? ["timing"] : [])]);
+      const hasReply = Object.hasOwn(params, "replyTo");
+      const target = hasReply ? parseReplyTarget(params.replyTo) : undefined;
+      if (hasReply && (!client.replyTo || !target || method !== "workspace.session.send" || hasFresh || params.source !== "ui"
+        || !Number.isSafeInteger(params.expectedConversationRevision) || Number(params.expectedConversationRevision) < 0)) throw new WorkspaceReplyUnavailableError();
+      fields(["workspaceId", "expectedGeneration", "agentId", "message", "requestId", ...(hasFresh ? ["startFresh"] : []), ...(Object.hasOwn(params, "source") ? ["source"] : []), ...(Object.hasOwn(params, "timing") ? ["timing"] : []),
+        ...(hasReply ? ["replyTo", "expectedConversationRevision"] : [])]);
       if (!text(params.agentId) || !messageBody(params.message) || typeof params.requestId !== "string" || !UUID.test(params.requestId)) throw new Error("invalid Workspace message");
       if (params.source !== undefined && (!workspaceRequestSource(params.source) || !["ui", "cli", "automatic_retry"].includes(params.source))) throw new Error("invalid Workspace request source");
       return host.start(client.id, workspaceId, params.agentId, params.message, params.requestId, method.endsWith(".resume"), undefined, undefined,
-        { source: params.source ?? "legacy_rpc", channel: "rpc", clientId: client.id, rpcIdHash: createHash("sha256").update(JSON.stringify(rpcId)).digest("hex") }, undefined, undefined, undefined, { receivedAt, client: clientTiming }, undefined, credentialRequest.assertCurrent, hasFresh);
+        { source: params.source ?? "legacy_rpc", channel: "rpc", clientId: client.id, rpcIdHash: createHash("sha256").update(JSON.stringify(rpcId)).digest("hex") }, undefined, undefined, undefined, { receivedAt, client: clientTiming }, undefined, credentialRequest.assertCurrent, hasFresh,
+        undefined, undefined, undefined, target ? { target, expectedConversationRevision: Number(params.expectedConversationRevision) } : undefined);
     }
     if (method === "workspace.session.receipt") {
       fields(["workspaceId", "expectedGeneration", "agentId", "requestId"]);
       if (!text(params.agentId) || typeof params.requestId !== "string" || !UUID.test(params.requestId)) throw new Error("invalid Workspace receipt request");
-      return host.requestReceipt(workspaceId, params.agentId, params.requestId);
+      const receipt = host.requestReceipt(workspaceId, params.agentId, params.requestId);
+      return !client.replyTo && receipt.reason === "reply_to" ? { ...receipt, reason: null } : receipt;
     }
     if (method === "workspace.session.new") {
       fields(["workspaceId", "expectedGeneration", "agentId", "expectedRevision", "expectedNativeRevision", "requestId", "approved"]);

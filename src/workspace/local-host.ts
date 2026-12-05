@@ -24,6 +24,9 @@ import { WindowsConversationDiagnostics, WorkspaceConversationDiagnostics, type 
 import { isConversationWorkV1, observeWorkRead, workProjectKey, WorkspaceChatWorkCollector, type ConversationWorkV1, type WorkToolDetail } from "./chat-work.js";
 import { workCommandDirectory, workCommandEndsInReport } from "./chat-work-commands.js";
 import { chatWorkChangeSetForGrants, WorkspaceChatWorkStore } from "./chat-work-store.js";
+import { replyIndexUnavailable, replyUnavailable, replySourceHasKnownKey, workspaceReplyPrompt, WorkspaceReplyUnavailableError,
+  type ReplyAuthority, type ReplySendInput, type ReplyTarget, type ReplyWrite, type WorkspaceReplyIndex } from "./reply-to.js";
+import { isOfficialVolcengineAgentPlanEndpoint, isOfficialVolcengineCodingPlanEndpoint } from "../providers/volcengine.js";
 import { connectionForObjective } from "./connection-effort.js";
 import { queryConnectionCatalog, type ConnectionCatalogQuery } from "./connection-catalog.js";
 import { WorkspaceMcpOwnerReview, type McpOwnerContext } from "./extension-owner-review.js";
@@ -173,6 +176,7 @@ export interface AgentRoutingHostOptions {
   classifier?(workspaceId: string): AgentRoutingClassifierConfig | undefined;
 }
 interface WorkspaceHostContext { folderGrants?: WorkspaceFolderGrants; routing?: WorkspaceAgentRouting; defaultRuntime: WorkspaceDefaultRuntime; onboarding: WorkspaceOnboarding; commandControl?: WorkspaceAgentCommandControl; boundaryAuthority?: WorkspaceAgentBoundaryAuthority; media?: WorkspaceMediaRegistry; resources: WorkspaceResources; storage: WorkspaceResourceStorage; connections: WorkspaceConnectionStoreV2 | WorkspaceSecureConnections; project: string; homes: WorkspaceColleagueHomes; runtimes: WorkspaceRuntimeInstaller; runtimeModels: WorkspaceRuntimeModels; features: WorkspaceFeatures; extensions: WorkspaceExtensions; mcp: WorkspaceMcpManager; scheduler?: WorkspaceScheduler; legacyBusiness?: WorkspaceLegacyBusiness; nextAuditCleanupAt?: number }
+interface ReplyViewScope { workspaceId: string; expectedGeneration: string; agentId: string; sessionId: string; expectedConversationRevision: number }
 type CredentialRequest = { assertCurrent(): void; clientId?: string };
 type WorkspaceConnectionSnapshot = ReturnType<WorkspaceConnectionStoreV2["list"]> & {
   readOnly?: boolean; recovered?: boolean; migrationPending?: boolean; cleanupPending?: boolean; unavailable?: boolean; activeConnectionId?: string | null;
@@ -219,6 +223,8 @@ interface LocalJob {
   messageTiming?: MessageTimingRecorder;
   runtimeStages?: RuntimeStageRecorder; stageStore?: WorkspaceRuntimeStageStore; stageSavedAt?: number;
   chatWork?: { collector: WorkspaceChatWorkCollector; historyStart: number; grantRevision?: number };
+  replySource?: { authority: ReplyAuthority; historyStart: number; apiKey?: string };
+  replyReference?: () => string;
   stageSavePending?: { report: RuntimeStageReport; handle: ReturnType<typeof setImmediate> };
   interaction?: WorkspaceUserInteraction;
   startContext?: ReturnType<typeof prepareWorkspaceStartContext>;
@@ -265,6 +271,7 @@ export class LocalWorkspaceHost {
   private readonly clients = new Map<string, { workspaceId: string | null; agentId: string | null; channelId?: string; epoch: number }>();
   private readonly fileLinkTickets = new WorkspaceFileLinkTickets();
   private readonly chatWorkClients = new Map<string, boolean>();
+  private readonly replyToClients = new Set<string>();
   private readonly chatWorkLinkViews = new Map<string, Map<string, { view: WorkspaceFileLinkView; indexes: Set<number> }>>();
   private readonly channels = new Map<string, WorkspaceLocalChannels>();
   private closing = false;
@@ -909,6 +916,147 @@ export class LocalWorkspaceHost {
     try { return !this.hasProtectedAgentCommands(); } catch { return false; }
   }
 
+  supportsReplyTo(): boolean { return !this.realKey && this.supportsChatWork(); }
+  setReplyToCapability(clientId: string, enabled: boolean): void {
+    if (enabled) this.replyToClients.add(clientId); else this.replyToClients.delete(clientId);
+  }
+  /** Only controlled Pi uses the in-memory model-step route. Full-protected Pi has its own
+   * native session transcript; Responses and native/argv adapters are not admitted here. */
+  private replyProviderSupported(provider: unknown, baseURL: unknown): boolean {
+    return (provider === "openai" || provider === "anthropic") && typeof baseURL === "string"
+      && !isOfficialVolcengineAgentPlanEndpoint(baseURL) && !isOfficialVolcengineCodingPlanEndpoint(baseURL);
+  }
+  private replyRuntimeSupported(context: WorkspaceHostContext, agentId: string): boolean {
+    try {
+      const agent = context.resources.agents.get(agentId);
+      if (agent?.state !== "active" || agent.runtime.id !== "pi" || agent.permissionTier !== "controlled" || agent.permissionTierUnavailable) return false;
+      const list = context.connections.list(), row = list.connections.find(row => row.id === list.defaultConnectionId && row.status === "active");
+      return !!row && this.replyProviderSupported(row.provider, "baseURL" in row ? row.baseURL : undefined);
+    } catch { return false; }
+  }
+  /** Digest only the current local audience and grant generations, never their paths or contents. */
+  private replyAuthority(context: WorkspaceHostContext, agentId: string): ReplyAuthority | undefined {
+    try {
+      return context.storage.run(() => {
+        const host = this.catalog.read(), row = host.workspaces.find(row => row.active && row.scope.workspaceId === context.storage.scope.workspaceId);
+        const agent = context.resources.agents.get(agentId);
+        if (!row || canonical(row.scope) !== canonical(context.storage.scope) || row.scope.authority.kind !== "local"
+          || agent?.state !== "active") return undefined;
+        const grantScope = context.folderGrants?.replyGrantScope(agentId) ?? { revision: 0, grantIds: [] };
+        const home = agent.kind === "colleague" ? context.homes.view(agentId) : undefined;
+        if (home?.created && !home.available) return undefined;
+        // The two managed roots are also source authorities, even when no external folder
+        // has been granted. Prefer the persistent volume ID over st_dev across remounts.
+        const roots = [context.project, ...(home?.created ? [home.path] : [])].map(root => {
+          const identity = captureWorkspaceProjectIdentity(root);
+          return [identity.root, String(identity.ino), identity.volumeId ?? String(identity.dev)];
+        });
+        return { agentEpoch: agent.agentEpoch,
+          authorityHash: createHash("sha256").update(canonical([host.hostId, host.hostEpoch, row.actorId, row.policyRevision, row.grantId, row.grantRevision,
+            agent.configRevision, agent.permissionTier, roots])).digest("hex"),
+          grantRevision: grantScope.revision, grantIds: grantScope.grantIds };
+      });
+    } catch { return undefined; }
+  }
+  private replyBoundary(context: WorkspaceHostContext, value: WorkspaceConversation): number {
+    return new WorkspaceNativeSessions(context.storage, value.agentId, value.sessionId).latest("pi", value.history.length)?.historyStart ?? 0;
+  }
+  private replyIdle(context: WorkspaceHostContext, value: WorkspaceConversation): boolean {
+    return ![...this.jobs.values()].some(job => !job.closed && job.workspaceId === context.storage.scope.workspaceId && job.store.sessionId === value.sessionId)
+      && value.attempt?.state !== "running" && value.attempt?.state !== "draining" && value.task?.status !== "paused"
+      && !value.recoveryRestriction && !this.pendingUserQuestion(context, value)
+      && this.pendingInteractions(context, value, []).length === 0;
+  }
+  private replyViewRead<T>(clientId: string, scope: ReplyViewScope,
+    observe: (index: WorkspaceReplyIndex, value: WorkspaceConversation, authority: ReplyAuthority | undefined, boundary: number, context: WorkspaceHostContext) => T): T {
+    const selected = this.clients.get(clientId), context = this.contexts.get(scope.workspaceId);
+    const assertView = () => {
+      if (!context || !selected || this.clients.get(clientId) !== selected || this.contexts.get(scope.workspaceId) !== context
+        || selected.workspaceId !== scope.workspaceId || selected.agentId !== scope.agentId || selected.channelId
+        || this.closing || this.updateLease || !this.replyToClients.has(clientId) || !this.supportsReplyTo()
+        || context.storage.scope.authority.kind !== "local" || this.agentCommandProtectionActive(scope.workspaceId))
+        throw new WorkspaceReplyUnavailableError();
+      this.catalog.resolve(scope.workspaceId);
+      if (context.storage.run(() => currentWorkspaceResourceBinding()?.generation) !== scope.expectedGeneration
+        || context.resources.agents.get(scope.agentId)?.state !== "active") throw new WorkspaceReplyUnavailableError();
+    };
+    assertView();
+    const store = new WorkspaceConversationStore(context!.storage, scope.agentId);
+    return store.withReplies((index, value) => {
+      if (value.sessionId !== scope.sessionId || value.revision !== scope.expectedConversationRevision) throw new WorkspaceReplyUnavailableError();
+      const authority = this.replyAuthority(context!, scope.agentId), boundary = this.replyBoundary(context!, value);
+      const result = observe(index, value, authority, boundary, context!);
+      assertView();
+      if (canonical(authority ?? null) !== canonical(this.replyAuthority(context!, scope.agentId) ?? null)
+        || boundary !== this.replyBoundary(context!, value)) throw new WorkspaceReplyUnavailableError();
+      return result;
+    });
+  }
+  prepareReplyIndex(clientId: string, scope: ReplyViewScope) {
+    try {
+      // Do not initialize a different Workspace merely to test an opaque identifier.
+      const context = this.contexts.get(scope.workspaceId), selected = this.clients.get(clientId);
+      if (!context || selected?.workspaceId !== scope.workspaceId || selected.agentId !== scope.agentId || selected.channelId
+        || !this.replyToClients.has(clientId) || !this.supportsReplyTo() || this.closing || this.updateLease
+        || scope.sessionId !== scope.agentId.slice(3) || this.lifecycleChanges.has(JSON.stringify([scope.workspaceId, scope.agentId])))
+        return replyUnavailable();
+      if (context.storage.run(() => currentWorkspaceResourceBinding()?.generation) !== scope.expectedGeneration
+        || context.resources.agents.get(scope.agentId)?.state !== "active") return replyUnavailable();
+      const lease = WorkspaceSessionLease.acquire(context.storage, scope.sessionId);
+      try {
+        return this.replyViewRead(clientId, scope, (index, value, _authority, _boundary, current) => {
+          lease.assertCurrent();
+          if (!this.replyIdle(current, value)) throw new WorkspaceReplyUnavailableError();
+          // Legacy rows get IDs independently of their content. Only a uniquely evidenced
+          // ordinary human send can be backfilled as a source; previous assistant provenance
+          // and ambiguous/rewritten/duplicate legacy bodies are never inferred.
+          const prepared = index.prepare(value, () => {
+            const sources: NonNullable<ReplyWrite["sources"]> = [];
+            if (!_authority) return sources;
+            let journal;
+            try { journal = new WorkspaceRequestJournal(context.storage, scope.agentId).list(); }
+            catch { return sources; /* No legacy source evidence, but the ID index can still be built. */ }
+            const counts = new Map<string, number>();
+            for (const row of value.history) if (row.role === "user") counts.set(row.content, (counts.get(row.content) ?? 0) + 1);
+            for (const [ordinal, row] of value.history.entries()) {
+              if (row.role !== "user" || counts.get(row.content) !== 1) continue;
+              const digest = createHash("sha256").update(canonical([row.content, false])).digest("hex");
+              const receipts = value.requests.filter(receipt => receipt.digest === digest);
+              if (receipts.length !== 1) continue;
+              const accepted = journal.find(entry => entry.requestId === receipts[0]!.requestId && entry.digest === digest && entry.state === "accepted"
+                && entry.operation === "send" && entry.reason === null && entry.runId === receipts[0]!.runId && entry.taskId === receipts[0]!.taskId
+                && (entry.source === "ui" && entry.channel === "rpc" || entry.source === "cli" && entry.channel === "cli"));
+              if (accepted) sources.push({ ordinal, authority: _authority });
+            }
+            return sources;
+          });
+          return { ...prepared, revision: value.revision };
+        });
+      } finally { lease.release(); }
+    } catch { return replyUnavailable(); }
+  }
+  replyPreview(clientId: string, scope: ReplyViewScope, target: ReplyTarget) {
+    try { return this.replyViewRead(clientId, scope, (index, value, authority, boundary) => index.preview(value, target, authority, boundary)); }
+    catch { return replyUnavailable(); }
+  }
+  replyExportProjection(clientId: string, scope: ReplyViewScope, epoch: string, historyStart: number) {
+    try { return this.replyViewRead(clientId, scope, (index, value, authority, boundary) => index.exportProjection(value, epoch, historyStart, authority, boundary)); }
+    catch { return replyUnavailable(); }
+  }
+  private replySnapshot(clientId: string | undefined, workspaceId: string, context: WorkspaceHostContext, value: WorkspaceConversation) {
+    if (!clientId || !this.replyToClients.has(clientId)) return undefined;
+    try {
+      const result = this.replyViewRead(clientId, { workspaceId, agentId: value.agentId, sessionId: value.sessionId,
+        expectedGeneration: value.resourceBinding.generation, expectedConversationRevision: value.revision },
+      (index, current, authority, boundary) => {
+        if (canonical(current) !== canonical(value)) throw new WorkspaceReplyUnavailableError();
+        return { ...index.projection(current, authority, boundary), canSendReply: !!authority
+          && this.replyRuntimeSupported(context, current.agentId) && this.replyIdle(context, current) };
+      });
+      return result;
+    } catch { return { index: replyIndexUnavailable(), rows: new Map<number, import("./reply-to.js").ReplyMessageMeta>(), canSendReply: false }; }
+  }
+
   setChatWorkCapability(clientId: string, enabled: boolean, commands = false): void {
     if (enabled) this.chatWorkClients.set(clientId, commands);
     else {
@@ -1067,6 +1215,7 @@ export class LocalWorkspaceHost {
     const job = this.jobs.get(runId);
     if (!job?.folderAccess || job.clientId !== clientId || job.workspaceId !== workspaceId || job.agentId !== agentId)
       throw new Error("Workspace folder request belongs to another view");
+    if (decision === "allow_task") job.replySource = undefined; // never promote prose from an expiring source grant
     return job.folderAccess.respond(id, decision, path);
   }
   setAssistantPreviewCapability(clientId: string, supported: boolean): void {
@@ -1079,7 +1228,7 @@ export class LocalWorkspaceHost {
   setExtensionOwnerReviewCapability(clientId: string, supported: boolean): void {
     if (supported) this.ownerReviewClients.add(clientId); else { this.ownerReviewClients.delete(clientId); this.mcpOwnerReview.dismiss(clientId); }
   }
-  disconnect(clientId: string): void { this.invalidateFileLinkView(clientId); this.setChatWorkCapability(clientId, false); this.setLiveTraceCapability(clientId, false); this.setPausedCloseoutCapability(clientId, false); this.setFolderAccessCapability(clientId, false); this.previewClients.delete(clientId); this.ownerReviewClients.delete(clientId); this.extensionClients.delete(clientId); this.dismissApprovals(clientId); this.clients.delete(clientId); if (this.updateLease?.clientId === clientId) this.updateLease = null; }
+  disconnect(clientId: string): void { this.invalidateFileLinkView(clientId); this.setChatWorkCapability(clientId, false); this.setReplyToCapability(clientId, false); this.setLiveTraceCapability(clientId, false); this.setPausedCloseoutCapability(clientId, false); this.setFolderAccessCapability(clientId, false); this.previewClients.delete(clientId); this.ownerReviewClients.delete(clientId); this.extensionClients.delete(clientId); this.dismissApprovals(clientId); this.clients.delete(clientId); if (this.updateLease?.clientId === clientId) this.updateLease = null; }
   private localChannels(workspaceId: string) {
     const context = this.context(workspaceId);
     let rooms = this.channels.get(workspaceId);
@@ -1830,6 +1979,7 @@ export class LocalWorkspaceHost {
       // never turn a successful deletion into an attempted schedule re-enable.
       let archiveRecoveryPending = false;
       try { context.features.finishArchivePause(agentId, pausedBefore); } catch { archiveRecoveryPending = true; }
+      try { new WorkspaceConversationStore(context.storage, agentId).clearReplies(); } catch { archiveRecoveryPending = true; }
       this.changed(workspaceId); return { agent, pausedSchedules: pausedBefore.length, stoppedTasks: jobs.length, archiveRecoveryPending };
     } catch (error) {
       if (pausedBefore.length) {
@@ -1865,6 +2015,7 @@ export class LocalWorkspaceHost {
     const selected = agentId ?? catalog.mainAgentId;
     if (!selected || !catalog.agents.some(agent => agent.agentId === selected)) throw new Error("Workspace Agent unavailable; no legacy roster was selected");
     const value = new WorkspaceConversationStore(context.storage, selected).read();
+    const replies = this.replySnapshot(clientId, workspaceId, context, value);
     const approvals = this.visibleApprovals(pending => pending.card.workspaceId === workspaceId
       && pending.card.agentId === selected && !pending.card.channelId && pending.clientId === clientId);
     const pendingQuestion = this.pendingUserQuestion(context, value);
@@ -1903,6 +2054,7 @@ export class LocalWorkspaceHost {
       connections, runtimes: context.runtimes.list(),
       accountUsage: this.runtimeUsageAccounts(workspaceId, context).map(account => ({ agentId: account.agentId,
         ...this.usageCache.read(account) })), conversation: { revision: value.revision, sessionId: value.sessionId,
+        ...(replies ? { replyIndex: replies.index, canSendReply: replies.canSendReply } : {}),
         updatedAt: value.attempt?.endedAt ?? value.attempt?.startedAt,
         state: live ? live.controller.signal.aborted ? "draining" : "running"
           : pendingQuestion ? "awaiting_user"
@@ -1938,9 +2090,9 @@ export class LocalWorkspaceHost {
           : resettableNativeRuntime(selectedAgent.runtime.id) ? { nativeSession: new WorkspaceNativeSessions(context.storage, selected, value.sessionId).view(selectedAgent.runtime.id, value.history.length) } : {}),
         resumeAdmission,
         history: value.history.map((message, index) => message.role === "assistant" ? { role: message.role, text: message.text, tools: message.toolUses.map(tool => tool.name),
-          ...(fileLinkSources ? { fileLinkSource: workspaceFileLinkMessageRef(value.history, index) } : {}) }
+          ...(fileLinkSources ? { fileLinkSource: workspaceFileLinkMessageRef(value.history, index) } : {}), ...replies?.rows.get(index) }
           : message.role === "tool" ? { role: message.role, results: message.results.map(result => ({ id: result.id, name: result.name, content: result.content, isError: result.isError ?? false })) }
-          : { role: message.role, content: message.content }) },
+          : { role: message.role, content: message.content, ...replies?.rows.get(index) }) },
       approvals,
       ...this.modelMode() };
   }
@@ -2608,7 +2760,15 @@ export class LocalWorkspaceHost {
       job.interaction?.request("explicit", completion.dependency.detail, completion.dependency.options);
     }
     const liveHistory = job.value.history;
-    job.value = job.store.saveIfChanged(job.value.revision, { ...job.value, history: closedWorkspaceHistory(liveHistory) });
+    const history = closedWorkspaceHistory(liveHistory);
+    let replyWrite: ReplyWrite | undefined;
+    if (job.replySource && job.value.attempt?.state === "completed" && job.value.task?.status === "completed"
+      && history.length > job.replySource.historyStart + 1 && history.at(-1)?.role === "assistant"
+      && canonical(this.replyAuthority(job.context, job.agentId) ?? null) === canonical(job.replySource.authority)
+      && !job.folderAccess?.taskGrants().length && !replySourceHasKnownKey(history.at(-1)!, job.replySource.apiKey)) {
+      replyWrite = { sources: [{ ordinal: history.length - 1, authority: job.replySource.authority }] };
+    }
+    job.value = job.store.saveIfChanged(job.value.revision, { ...job.value, history }, replyWrite);
     job.value.history = liveHistory; // governor owns this mutable transcript; persistence returns a redacted copy
     this.changed(job.workspaceId, job.agentId);
   }
@@ -2902,10 +3062,15 @@ export class LocalWorkspaceHost {
     origin: WorkspaceRequestOrigin = { source: "host", channel: "internal", clientId }, channel?: { id: string; context: string }, questionId?: string,
     scheduledConnection?: ScopedRunConnection, timing?: { receivedAt: number; client?: MessageTimingInput },
     commandExecution?: { control: WorkspaceAgentCommandControl; intake: AgentCommandIntake }, assertTransport?: () => void, startFresh = false,
-    decision?: WorkspaceQuestionDecision, connectionReplacement?: WorkspaceConnectionResumeInput, followUpQuestionId?: string) {
+    decision?: WorkspaceQuestionDecision, connectionReplacement?: WorkspaceConnectionResumeInput, followUpQuestionId?: string, replyInput?: ReplySendInput) {
     if (this.closing || this.updateLease || !messageBody(message) || !UUID.test(requestId)) throw new Error("invalid Workspace message or closing/updating Host");
     // The request keeps its original view while credentials are resolved and the run is admitted.
     const originalSelection = this.clients.get(clientId), selectionEpoch = originalSelection?.epoch;
+    if (replyInput && (!this.supportsReplyTo() || !this.replyToClients.has(clientId) || !assertTransport
+      || resume || startFresh || parent || parentSignal || channel || questionId || decision || connectionReplacement || followUpQuestionId
+      || scheduledConnection || commandExecution || origin.source !== "ui" || origin.channel !== "rpc"
+      || originalSelection?.workspaceId !== workspaceId || originalSelection.agentId !== agentId || originalSelection.channelId
+      || replyInput.target.sessionId !== agentId.slice(3))) throw new WorkspaceReplyUnavailableError();
     const previewSubscription = this.previewClients.get(clientId);
     const reasoningSummaryPreference = this.reasoningSummaryClients.get(clientId);
     const livePlanSubscription = this.livePlanClients.get(clientId);
@@ -2964,8 +3129,10 @@ export class LocalWorkspaceHost {
     let isContinue = canRecognizeContinue && (message.trim() === "/continue"
       || !questionId && (bareContinue || requestsTaskContinuation(message)));
     resume ||= isContinue;
+    if (replyInput && resume) throw new WorkspaceReplyUnavailableError();
     // Preserve the request identity even if recovery is resolved before the caller retries this nonce.
-    const store = new WorkspaceConversationStore(context.storage, agentId, channel?.id), digest = createHash("sha256").update(canonical(followUpQuestionId
+    const store = new WorkspaceConversationStore(context.storage, agentId, channel?.id), digest = createHash("sha256").update(canonical(replyInput
+      ? ["send_with_reply_v1", message, replyInput.target.sessionId, replyInput.target.epoch, replyInput.target.messageId] : followUpQuestionId
       ? ["question_follow_up", followUpQuestionId, message] : decision
       ? [message, resume, questionId, decision] : connectionReplacement ? ["resume_with_connection", connectionReplacement]
         : startFresh ? [message, resume, "fresh"] : questionId ? [message, resume, questionId] : [message, resume])).digest("hex");
@@ -2983,16 +3150,33 @@ export class LocalWorkspaceHost {
       throw new Error("Workspace request outcome is unknown; inspect its receipt, do not resend");
     }
     journal.receive({ requestId, digest, operation: isContinue ? "continue" : resume && !followUpQuestionId ? "resume" : "send",
-      ...(followUpQuestionId ? { reason: "question_follow_up" } : {}) }, origin);
+      ...(replyInput ? { reason: "reply_to" } : followUpQuestionId ? { reason: "question_follow_up" } : {}) }, origin);
     let lease: WorkspaceSessionLease | undefined;
     let job: LocalJob | undefined;
     let commandPreparation: AgentCommandRunPreparation | undefined;
     let commandAccepted: ReturnType<WorkspaceAgentCommandControl["runForIntake"]> = undefined;
+    const replyGeneration = replyInput && context.storage.run(() => currentWorkspaceResourceBinding()!.generation);
+    const replyScope = (revision: number): ReplyViewScope => ({ workspaceId, agentId, sessionId: store.sessionId,
+      expectedGeneration: replyGeneration!, expectedConversationRevision: revision });
+    const assertReplyView = () => {
+      assertTransport!();
+      if (this.clients.get(clientId) !== originalSelection || this.contexts.get(workspaceId) !== context) throw new WorkspaceReplyUnavailableError();
+      lease!.assertCurrent();
+    };
+    const assertReplyAdmission = replyInput ? (apiKey?: string) => {
+      assertReplyView();
+      return this.replyViewRead(clientId, replyScope(replyInput.expectedConversationRevision), (index, current, authority, boundary) => {
+        if (!authority || !this.replyIdle(context, current) || !this.replyRuntimeSupported(context, agentId)
+          || index.preview(current, replyInput.target, authority, boundary, apiKey).state !== "available") throw new WorkspaceReplyUnavailableError();
+        return { authority, boundary };
+      });
+    } : undefined;
     try {
       if (commandExecution && this.options.boundaryLifecycleControl) commandExecution.control.assertConversationStart(commandExecution.intake);
       if ([...this.jobs.values()].some(job => !job.closed && job.workspaceId === workspaceId && job.store.sessionId === store.sessionId)) throw new Error("Agent is still running or draining");
       lease = WorkspaceSessionLease.acquire(context.storage, store.sessionId);
       let value = store.read(); // lock BEFORE loading the resumable state
+      assertReplyAdmission?.();
       let replacement: ScopedRunConnection | undefined;
       let previousConnectionBinding: Readonly<WorkspaceRunBinding> | undefined;
       if (connectionReplacement) {
@@ -3015,6 +3199,13 @@ export class LocalWorkspaceHost {
       if (matchRecovery && !questionId && !isContinue && (standaloneContinue || requestsRecoveryContinuation(message))) {
         isContinue = true;
         resume = true;
+      }
+      if (resume && value.task?.workspaceRunBinding) {
+        // A settled (or acceptance-unknown) quoted run cannot be silently continued without its
+        // run-only reference after restart. The original receipt remains inspectable.
+        const priorRun = value.task.workspaceRunBinding.runId;
+        const quoted = new Set(journal.list().filter(row => row.reason === "reply_to").map(row => row.requestId));
+        if (value.requests.some(row => row.runId === priorRun && quoted.has(row.requestId))) throw new WorkspaceReplyUnavailableError();
       }
       if (!resume && value.recoveryRestriction) {
         if (origin.source === "automatic_retry") throw new Error("Automatic retry must resume the existing read-only recovery");
@@ -3214,6 +3405,7 @@ export class LocalWorkspaceHost {
       const checkAdmission = () => {
         assertTransport?.();
         assertReplacementView?.();
+        assertReplyAdmission?.();
         if (followUpQuestion && this.clients.get(clientId) !== originalSelection) throw new Error("Workspace question follow-up view changed");
         if (this.closing || this.updateLease || parentSignal?.aborted || parent?.closed
           || this.lifecycleChanges.has(JSON.stringify([workspaceId, agentId]))) throw new Error("Workspace run admission changed");
@@ -3233,7 +3425,9 @@ export class LocalWorkspaceHost {
         : context.connections instanceof WorkspaceSecureConnections
           ? await context.connections.resolve(binding.connection, admissionCredentialCall)
           : context.connections.resolve(binding.connection);
-      if (admissionCredentialCall || followUpQuestion) checkAdmission();
+      if (admissionCredentialCall || followUpQuestion || replyInput) checkAdmission();
+      if (replyInput && (binding.agent.runtimeId !== "pi" || binding.agent.permissionTier !== "controlled"
+        || !this.replyProviderSupported(connection.provider, connection.baseURL))) throw new WorkspaceReplyUnavailableError();
       if (previousConnectionBinding) prepareWorkspaceCompletionConnectionReplacement(context.storage, previousConnectionBinding, binding, completionRecovery);
       const providerConnection = connectionForObjective(connection, binding.connection, task.objective);
       let search: WorkspaceSearchSession | undefined;
@@ -3279,18 +3473,39 @@ export class LocalWorkspaceHost {
         const q = startContext.initialQuestion;
         if (q && !interaction.hasReferenceAnswer()) interaction.request(q.reason, q.question, q.options, q.intent ? { intent: q.intent } : {});
       };
-      if (!supersededLookup && !followUpQuestion) requestInitialQuestion();
+      if (!replyInput && !supersededLookup && !followUpQuestion) requestInitialQuestion();
       acceptCommand();
       if (replacement) checkAdmission();
       const modelHistoryStart = value.history.length;
+      const replyAdmission = assertReplyAdmission?.(connection.apiKey);
+      const replySource = replyAdmission?.authority ?? (!resume && !questionId && !decision && !followUpQuestionId && !channel
+        && !parent && !parentSignal && !scheduledConnection && !commandExecution && origin.source === "ui" && origin.channel === "rpc"
+        && this.replyToClients.has(clientId) && originalSelection?.workspaceId === workspaceId && originalSelection.agentId === agentId
+        && !originalSelection.channelId && this.clients.get(clientId) === originalSelection && this.supportsReplyTo()
+        && binding.agent.runtimeId === "pi" && binding.agent.permissionTier === "controlled"
+        && this.replyProviderSupported(connection.provider, connection.baseURL) ? this.replyAuthority(context, agentId) : undefined);
+      const replyWrite: ReplyWrite | undefined = replySource ? {
+        sources: replySourceHasKnownKey({ role: "user", content: message }, connection.apiKey) ? [] : [{ ordinal: modelHistoryStart, authority: replySource }],
+        ...(replyInput && replyAdmission ? { reply: { target: replyInput.target, ordinal: modelHistoryStart, requestId,
+          ...replyAdmission } } : {}),
+      } : undefined;
+      if (replyInput && !replyWrite?.reply) throw new WorkspaceReplyUnavailableError();
       value.history.push({ role: "user", content: message }); value.task = task;
       if (recoveryRestriction) value.recoveryRestriction = { runId: binding.runId, kind: recoveryRestriction };
       else delete value.recoveryRestriction;
       value.attempt = { attemptId: lease.attemptId, fence: (value.attempt?.fence ?? 0) + 1, runId: binding.runId, state: "running", startedAt: new Date().toISOString(), endedAt: null };
       value.requests.push({ requestId, digest, taskId: task.id, runId: binding.runId }); value = store.save(value.revision, value,
-        commandFacts?.recovery ? commandExecution!.control.claimProjection(commandExecution!.intake) : undefined);
+        commandFacts?.recovery ? commandExecution!.control.claimProjection(commandExecution!.intake) : undefined, replyWrite);
       journal.settle(requestId, "accepted", { taskId: task.id, runId: binding.runId,
-        ...(replacement ? { reason: "connection_switched" } : followUpQuestion ? { reason: "question_follow_up" } : {}) });
+        ...(replyInput ? { reason: "reply_to" } : replacement ? { reason: "connection_switched" } : followUpQuestion ? { reason: "question_follow_up" } : {}) });
+      const acceptedReply = replyInput ? () => {
+        assertReplyView();
+        return this.replyViewRead(clientId, replyScope(store.read().revision), (index, current, authority, boundary) =>
+          workspaceReplyPrompt(index.accepted(current, replyInput.target, modelHistoryStart, requestId, authority, boundary, connection.apiKey)));
+      } : undefined;
+      // A failed post-CAS index finalization is an accepted, unissued run, not a rejected nonce.
+      acceptedReply?.();
+      if (replyInput && !supersededLookup && !followUpQuestion) requestInitialQuestion();
       messageTiming.mark("T2");
       if (supersededLookup) {
         // The conversation must durably retire the old blocker before dropping its matching card.
@@ -3303,6 +3518,11 @@ export class LocalWorkspaceHost {
       }
       job = { id: binding.runId, workspaceId, agentId, clientId, selectionEpoch, context, store, value, lease, controller, ...(channel ? { channelId: channel.id } : {}),
         signal: parent ? AbortSignal.any([controller.signal, parent.signal, ...(parentSignal ? [parentSignal] : [])]) : controller.signal, binding, promise: Promise.resolve(), closed: false };
+      if (replySource) job.replySource = { authority: replySource, historyStart: modelHistoryStart, apiKey: connection.apiKey };
+      if (acceptedReply) job.replyReference = () => {
+        try { return acceptedReply(); }
+        catch { controller.abort(); throw new WorkspaceReplyUnavailableError(); }
+      };
       if (followUpQuestion) job.questionFollowUp = { questionId: followUpQuestion.id, afterMessageId: requestId, assertTransport: assertTransport! };
       const owned = job, tree = new WorkspaceTreeBudget(context.storage, binding.lineage.rootRunId ?? binding.runId, binding.budget, binding.lineage.depth === 1);
       const liveContentView = !parent && !parentSignal && !scheduledConnection && !commandExecution && !this.realKey
@@ -3388,7 +3608,7 @@ export class LocalWorkspaceHost {
           ? { volumeId: observedProject.volumeId, dev: legacyProjectDev } : undefined,
         signal: owned.signal, search, toolNames: followUpQuestion ? [] : ["task_intake", "task_checkpoint", "todo_write", "ask_user", ...tools.map(tool => tool.name)], usage: value.runUsage,
         modelHistory: { history: value.history, start: modelHistoryStart, retain: result => owned.receipts!.retain(result), recentConversation: recent.length > 0,
-          usedTokens: () => { const usage = tree.read().usage; return usage.inputTokens + usage.outputTokens; } },
+          usedTokens: () => { const usage = tree.read().usage; return usage.inputTokens + usage.outputTokens; }, replyReference: owned.replyReference },
         observeContext: observation => { owned.lease.assertCurrent(); audit.append(observation); },
         assertClaudeAuthView: this.options.mode === "workspace" && binding.agent.runtimeId === "claude"
           && !channel && !parent && !parentSignal && !scheduledConnection && !commandExecution && !this.realKey
@@ -3544,6 +3764,34 @@ export class LocalWorkspaceHost {
       owned.promise = new Promise<void>(resolve => setImmediate(resolve)).then(() => this.run(owned)); this.changed(workspaceId, agentId);
       return { runId: owned.id, duplicate: false };
     } catch (error) {
+      if (replyInput && lease) {
+        // Own the acceptance result even if a private-file write reported an uncertain outcome.
+        // Only a fresh authoritative receipt can prove accepted; unreadable state leaves the
+        // original received nonce unknown and is never converted to a rejected/retryable one.
+        let durable: WorkspaceConversation | undefined;
+        try { durable = store.read(); } catch { /* unknown acceptance */ }
+        const receipt = durable?.requests.find(row => row.requestId === requestId);
+        if (receipt || !durable) {
+          if (receipt?.digest === digest) {
+            try { journal.settle(requestId, "accepted", { taskId: receipt.taskId, runId: receipt.runId, reason: "reply_to" }); } catch { /* conversation receipt is authoritative */ }
+            try {
+              if (durable?.attempt?.attemptId === lease.attemptId && durable.attempt.runId === receipt.runId && durable.attempt.state === "running"
+                && (!job || this.jobs.get(job.id) !== job) && durable.task) {
+                durable.task = finishTaskExecution(durable.task, { status: "error", error: "Workspace reply reference unavailable; no model request started" })!;
+                durable.attempt = { ...durable.attempt, state: "blocked", endedAt: new Date().toISOString() };
+                store.save(durable.revision, durable);
+              }
+            } catch { /* Keep the accepted checkpoint for explicit recovery. */ }
+          }
+          if (job?.permit) {
+            job.controller.abort();
+            if (this.jobs.get(job.id) !== job) void (async () => { await job!.extensionAttempt?.close(); await closeWorkspaceRunPermit(job!.permit!); })().catch(() => {});
+          } else lease.release();
+          try { this.changed(workspaceId, agentId); } catch { /* acceptance is independent of notification delivery */ }
+          if (receipt?.digest === digest) return { runId: receipt.runId, duplicate: false };
+          throw new WorkspaceReplyUnavailableError();
+        }
+      }
       if (commandExecution && this.options.boundaryLifecycleControl) {
         const result = commandPreparation ? commandExecution.control.settlePreparationFailure(commandPreparation,
           error instanceof AgentBoundaryContractError ? error.code : "AUTHORITY_UNVERIFIED") : { acceptance: "not_accepted" as const };

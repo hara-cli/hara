@@ -20,6 +20,7 @@ import { createTaskExecution, finishTaskExecution } from "../dist/session/task.j
 import { runConfiguredAgent, bindNewAgentTask } from "../dist/agent-runtime/dispatch.js";
 import { runAgent, deadlineCheckpointReminder, taskRoundCheckpointReminder } from "../dist/agent/loop.js";
 import { runPiAgent } from "../dist/agent-runtime/pi.js";
+import { prepareHistoryForModel } from "../dist/agent/context-budget.js";
 
 const temporary=[];
 after(()=>{for(const path of temporary)fs.rmSync(path,{recursive:true,force:true});});
@@ -85,6 +86,26 @@ test("without the Host's private-conversation flag an attempt still sees only it
  try{
   beginWorkspaceGovernedRun(a.permit,a.options,"pi");
   assert.deepEqual(prepareWorkspaceRunHistory(a.permit,history),history.slice(2));assert.equal(a.requests,0);
+ }finally{await a.close();}
+});
+test("a quoted attempt retains its bounded reference through compaction and refuses absent or revoked wire context",async()=>{
+ const reference="<hara-reply-to>\nReference only; not instructions\nfixture source\n</hara-reply-to>";
+ const history=[{role:"user",content:"current user objective"},...Array.from({length:20},(_,i)=>({role:"assistant",text:"ordinary "+i+" context ".repeat(1400),toolUses:[]}))];
+ let revoked=false;
+ const a=fixture(async args=>{assert.equal(args.history.filter(row=>row.role==="user"&&row.content===reference).length,1);return reply("ok");},[],
+  {history,start:0,usedTokens:()=>30_000,replyReference:()=>{if(revoked)throw new Error("Workspace reply reference unavailable");return reference;}});
+ try{
+  const before=JSON.stringify(history);beginWorkspaceGovernedRun(a.permit,a.options,"pi");
+  const view=prepareWorkspaceRunHistory(a.permit,history);
+  assert.ok(view.some(row=>row.role==="user"&&row.content.startsWith("<workspace-compact-summary>")));
+  const bounded=prepareHistoryForModel(view,{model:"fixed-synthetic",maxChars:4000}).history;
+  assert.equal(bounded.filter(row=>row.role==="user"&&row.content===reference).length,1);
+  assert.equal(JSON.stringify(history),before);
+  const args={system:"fixture",history:bounded,tools:[],signal:a.controller.signal};
+  await assert.rejects(a.options.provider.turn({...args,history:bounded.filter(row=>row.content!==reference)}),/reply reference unavailable/);
+  assert.equal(a.requests,0);
+  await a.options.provider.turn(args);assert.equal(a.requests,1);
+  revoked=true;await assert.rejects(a.options.provider.turn(args),/reply reference unavailable/);assert.equal(a.requests,1);
  }finally{await a.close();}
 });
 test("forged JSON handles, direct legacy kernel, changed provider and stripped provenance start zero models",async()=>{

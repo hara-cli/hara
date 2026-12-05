@@ -89,7 +89,7 @@ interface PermitState {
   onNativeRisks?(risks: readonly RuntimeRiskEvent[]): void;
   compactionSource?(): WorkspaceConversation;
   runtimeModel?: (args: TurnArgs) => Promise<TurnResult>;
-  modelHistory?: { history: NeutralMsg[]; start: number; prefixDigest: string; retain?: (result: ToolResult) => string; usedTokens?: () => number; recentConversation?: boolean };
+  modelHistory?: { history: NeutralMsg[]; start: number; prefixDigest: string; retain?: (result: ToolResult) => string; usedTokens?: () => number; recentConversation?: boolean; replyReference?: () => string };
   contextStats?: WorkspaceContextStats;
   wakeChars: number;
   audit: WorkspaceExecutionAudit;
@@ -179,7 +179,7 @@ export function createWorkspaceRunPermit(input: {
   /** Trusted Host-only attempt boundary. Persisted history stays complete and append-only.
    * recentConversation: the Host established a private, human-originated conversation whose earlier
    * durable messages share this run's audience; the bounded view is derived here, never supplied. */
-  modelHistory?: { history: NeutralMsg[]; start: number; retain?: (result: ToolResult) => string; usedTokens?: () => number; recentConversation?: boolean };
+  modelHistory?: { history: NeutralMsg[]; start: number; retain?: (result: ToolResult) => string; usedTokens?: () => number; recentConversation?: boolean; replyReference?: () => string };
   search?: WorkspaceSearchSession;
   observeContext?(value: WorkspaceContextObservation): void;
   onProviderFailure?(modelCall: number, outcome: WorkspaceProviderOutcome): void;
@@ -271,6 +271,13 @@ export function createWorkspaceRunPermit(input: {
     async turn(args) {
       assertLive();
       if (!state.started) throw new Error("Workspace model requires the governed entry");
+      const assertQuote = () => {
+        const reference = state.modelHistory?.replyReference?.();
+        if (reference !== undefined && (state.runtimeModel || binding.agent.runtimeId !== "pi" || binding.agent.permissionTier !== "controlled"
+          || args.history.filter(row => row.role === "user" && row.content === reference).length !== 1))
+          throw new Error("Workspace reply reference unavailable");
+      };
+      assertQuote(); // Do not let context-budget truncation silently remove the reference.
       if (args.signal?.aborted || (binding.budget.mode !== "interactive" && (state.usage.modelCalls >= binding.budget.maxRounds
         || state.usage.inputTokens + state.usage.outputTokens >= binding.budget.maxTokens))) throw new Error("Workspace model budget exhausted or cancelled");
       if (state.questionFollowUp) {
@@ -328,6 +335,7 @@ export function createWorkspaceRunPermit(input: {
         }) };
       const operation = Promise.resolve().then(async () => {
         assertLive();
+        assertQuote(); // Recheck immediately before the provider's physical request path.
         if (guardedArgs.signal.aborted) throw new Error("Workspace model cancelled");
         state.rateLimitRetryCheck?.();
         state.rateLimitRetryCheck = undefined;
@@ -583,7 +591,13 @@ export function bindWorkspaceRoundClock(permit: WorkspaceRunPermit, reset: () =>
 export function workspaceRunIsInteractive(permit: WorkspaceRunPermit): boolean {
   const state = stateOf(permit); state.assertLive(); return permit.binding.budget.mode === "interactive";
 }
-export function assertWorkspaceRunContextCurrent(permit: WorkspaceRunPermit): void { stateOf(permit).assertLive(); }
+export function assertWorkspaceRunContextCurrent(permit: WorkspaceRunPermit): void {
+  const state = stateOf(permit);
+  state.assertLive();
+  // createWorkspaceProvider invokes this again at its fetch boundary, including transport
+  // retries. The reference is recomputed; a revoked source cannot use a cached wire request.
+  state.modelHistory?.replyReference?.();
+}
 export function prepareWorkspaceRunHistory(permit: WorkspaceRunPermit, history: NeutralMsg[], modelTranscript?: NeutralMsg[]): NeutralMsg[] {
   const state = stateOf(permit); state.assertLive();
   state.search?.recheck();
@@ -601,7 +615,14 @@ export function prepareWorkspaceRunHistory(permit: WorkspaceRunPermit, history: 
     maxTokens: permit.binding.budget.maxTokens, task: state.options?.taskIntake?.current?.(), retain: pinned.retain,
     // An explicit native-session reset is a hard boundary: earlier turns never return as context.
     ...(pinned.recentConversation === true ? { earlierConversation: history.slice(workspaceNativeSessionBoundary(permit, pinned.start)?.historyStart ?? 0, pinned.start) } : {}) });
-  state.contextStats = projected.stats; return projected.history;
+  const reference = pinned.replyReference?.();
+  state.contextStats = projected.stats;
+  // The original user row and durable history remain unchanged. The context budget receives
+  // the additional bounded reference and the provider refuses if it cannot keep it intact.
+  // Keep this small per-turn reference at the tail, as with other transient turn context.
+  // The generic context guard can then retain it with the latest user boundary instead of
+  // discarding it with the oldest conversation prefix.
+  return reference === undefined ? projected.history : [...projected.history, { role: "user", content: reference }];
 }
 
 export function maskWorkspaceSearchTurn(permit: WorkspaceRunPermit, result: TurnResult): TurnResult {

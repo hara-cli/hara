@@ -170,6 +170,17 @@ export class WorkspaceFolderGrants {
     return { revision, grantIds: grants.filter(grant => grant.agentId === agentId).map(grant => grant.id) };
   }
 
+  /** A quoted reply may carry material from any root the source run could read. Checking
+   * only the grant IDs would miss a replaced or unavailable root. This is metadata-only. */
+  replyGrantScope(agentId: string) {
+    return this.state.withReadLock(() => {
+      const { revision, grants } = this.state.read();
+      const owned = grants.filter(grant => grant.agentId === agentId);
+      for (const grant of owned) this.assertRoot(grant);
+      return { revision, grantIds: owned.map(grant => grant.id).sort() };
+    });
+  }
+
   view(grant: WorkspaceFolderGrant) {
     let status: "ready" | "unavailable" = "ready";
     try { this.assertRoot(grant); } catch { status = "unavailable"; }
