@@ -509,7 +509,7 @@ test("H2 / H3 / H4' end-to-end Host delegation: live-trace subtasks (cancellable
   host.select(archiveOnly, workspaceId, host.list().revision, true);
   host.selectAgent(archiveOnly, workspaceId, mainId);
   host.setLiveTraceCapability(archiveOnly, true);
-  host.setChatWorkCapability(archiveOnly, true, false, true);
+  host.setChatWorkCapability(archiveOnly, true, false, false, true);
 
   const archiveOnlyAccepted = await host.start(
     archiveOnly, workspaceId, mainId,
