@@ -112,3 +112,26 @@ test("colleague schedule list exposes only its scoped owner and safe editable fi
   assert.equal(Object.hasOwn(legacy, "task"), false);
   assert.equal(Object.hasOwn(legacy, "agentId"), false);
 });
+
+
+test("saved schedule status is bounded read-only and does not treat stale definitions as healthy", async () => {
+  const f=fixture();
+  f.features.saveSchedule(task("one"),0);
+  await f.scheduler.tick("fallback-main",120000);
+  assert.equal(f.scheduler.statusSummary(120000).completed,1);
+  const before=f.scheduler.list(120000);
+  const count=f.calls.length;
+  const summary=f.scheduler.statusSummary(120000);
+  assert.equal(summary.total,1); assert.equal(summary.enabled,1);
+  assert.deepEqual(f.scheduler.list(120000),before); assert.equal(f.calls.length,count);
+  f.features.saveSchedule(task("one",{task:"changed definition"}),1);
+  assert.equal(f.scheduler.statusSummary(120000).completed,0);
+  assert.equal(f.scheduler.statusSummary(120000).noRecord,1);
+  const {isScheduleStatusQuestion,renderScheduleStatus}=await import("../dist/workspace/schedule-status.js");
+  assert.equal(isScheduleStatusQuestion("檢查一下hara的定時任務，有沒有正常的工作"),true);
+  assert.equal(isScheduleStatusQuestion("查看定时任务状态"),true);
+  assert.equal(isScheduleStatusQuestion("查看定时任务状态并删除所有任务"),false);
+  assert.equal(isScheduleStatusQuestion("Do not /schedule-status"),false);
+  assert.match(renderScheduleStatus(null,"en"),/could not verify/);
+  assert.match(renderScheduleStatus(summary,"en"),/not live OS scheduler health/);
+});

@@ -8,6 +8,7 @@ import {
 } from "../external-sessions/process.js";
 import { classifyRuntimeFailure } from "./failure-diagnostics.js";
 import { isForbiddenNativeTool } from "./expanded-protocol.js";
+import type { AgyToolRefusalReason } from "./failure-envelope.js";
 import type { RuntimePermissionTier } from "./execution-policy.js";
 
 /**
@@ -82,6 +83,7 @@ export interface AgyAcpTurnResult {
   authMethods: string[];
   timedOut: boolean;
   errorCode?: string;
+  admissionReason?: AgyToolRefusalReason;
   errorFirstLine?: string;
 }
 
@@ -159,6 +161,14 @@ function extractCandidatePaths(rawInput: Record<string, any> | null, locations?:
   return out;
 }
 
+// Only classify names that the unchanged native-tool guard has already refused.
+function forbiddenReason(...names: unknown[]): AgyToolRefusalReason | undefined {
+  const forbidden = names.filter(isForbiddenNativeTool);
+  if (!forbidden.length) return undefined;
+  return forbidden.some(name => typeof name === "string" && /^(?:cron|schedule|wakeup|background|spawnbackground|startbackground|persistentagent)/.test(name.toLowerCase().replace(/[^a-z0-9]/g, "")))
+    ? "agy_native_scheduler_forbidden" : "agy_native_tool_forbidden";
+}
+
 function isAuthRequiredRpcError(error: unknown): boolean {
   if (error instanceof ExternalJsonlRpcRequestError) {
     if (error.code === -32000) return true;
@@ -209,6 +219,7 @@ export async function runAgyAcpTurn(options: AgyAcpTurnOptions): Promise<AgyAcpT
   let totalBytes = 0;
   let sawFirstEvent = false;
   let failureCode: string | null = null;
+  let failureReason: AgyToolRefusalReason | undefined;
   let firstEventExpired = false;
   let turnExpired = false;
 
@@ -224,8 +235,8 @@ export async function runAgyAcpTurn(options: AgyAcpTurnOptions): Promise<AgyAcpT
     }
   };
 
-  const abortWith = (code: string) => {
-    if (!failureCode) failureCode = code;
+  const abortWith = (code: string, reason?: AgyToolRefusalReason) => {
+    if (!failureCode) { failureCode = code; failureReason = reason; }
     clearFirstEventTimer();
     client?.close();
   };
@@ -288,13 +299,12 @@ export async function runAgyAcpTurn(options: AgyAcpTurnOptions): Promise<AgyAcpT
             if (kind === "tool_call") {
               if (knownTools.has(id) || typeof update.title !== "string") throw new Error("runtime_failed");
               const toolName = update.title.split(/[ (]/, 1)[0] || "native_tool";
-              if (isForbiddenNativeTool(update.title) || isForbiddenNativeTool(toolName)) {
-                throw new Error("runtime_permission_denied");
-              }
+              const forbidden = forbiddenReason(update.title, toolName);
+              if (forbidden) { abortWith("runtime_permission_denied", forbidden); return; }
               const paths = extractCandidatePaths(object(update.rawInput), update.locations);
               for (const candidate of paths) {
                 if (!isPathWithinAuthorizedRoots(candidate, options.cwd, options.authorizedRoots)) {
-                  throw new Error("runtime_permission_denied");
+                  abortWith("runtime_permission_denied", "agy_resource_out_of_scope"); return;
                 }
               }
               knownTools.set(id, toolName);
@@ -335,19 +345,20 @@ export async function runAgyAcpTurn(options: AgyAcpTurnOptions): Promise<AgyAcpT
           }
           if (permissionReplies.size >= 64) throw new Error("runtime_failed");
 
-          const deny = () => {
+          const deny = (reason?: AgyToolRefusalReason) => {
             const cancelled = { outcome: { outcome: "cancelled" } };
             permissionReplies.set(reqKey, { fingerprint, result: cancelled });
             reply(cancelled);
-            abortWith("runtime_permission_denied");
+            abortWith("runtime_permission_denied", reason);
           };
 
-          if (options.tier !== "full-protected") { deny(); return; }
-          if (!call || isForbiddenNativeTool(call.title) || isForbiddenNativeTool(call.name)) { deny(); return; }
+          const forbidden = call && forbiddenReason(call.title, call.name);
+          if (options.tier !== "full-protected") { deny(forbidden || "agy_controlled_permission_cancelled"); return; }
+          if (!call || forbidden) { deny(forbidden || undefined); return; }
 
           const candidatePaths = extractCandidatePaths(object(call.rawInput), call.locations);
           for (const candidate of candidatePaths) {
-            if (!isPathWithinAuthorizedRoots(candidate, options.cwd, options.authorizedRoots)) { deny(); return; }
+            if (!isPathWithinAuthorizedRoots(candidate, options.cwd, options.authorizedRoots)) { deny("agy_resource_out_of_scope"); return; }
           }
 
           const allowOnce = Array.isArray(params?.options)
@@ -367,7 +378,7 @@ export async function runAgyAcpTurn(options: AgyAcpTurnOptions): Promise<AgyAcpT
               : { outcome: { outcome: "cancelled" } };
             permissionReplies.set(reqKey, { fingerprint, result });
             reply(result);
-            if (!approved) abortWith("runtime_permission_denied");
+            if (!approved) abortWith("runtime_permission_denied", "agy_permission_cancelled");
           };
 
           if (options.onPermissionRequest) {
@@ -378,7 +389,7 @@ export async function runAgyAcpTurn(options: AgyAcpTurnOptions): Promise<AgyAcpT
               title,
               paths: candidatePaths,
               allowOnceOptionId,
-            })).then(finalize, () => deny());
+            })).then(finalize, () => deny("agy_permission_cancelled"));
             return;
           }
           finalize(Boolean(allowOnceOptionId));
@@ -484,6 +495,7 @@ export async function runAgyAcpTurn(options: AgyAcpTurnOptions): Promise<AgyAcpT
       authMethods,
       timedOut: errorCode === "first_event_timeout" || errorCode === "turn_timeout" || errorCode === "timeout",
       errorCode,
+      ...(errorCode === "runtime_permission_denied" && failureReason ? { admissionReason: failureReason } : {}),
       ...(typed?.errorFirstLine ? { errorFirstLine: typed.errorFirstLine } : {}),
     };
   } finally {

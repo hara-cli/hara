@@ -56,6 +56,7 @@ interface WorkspaceRunQuiescenceFacts {
 }
 interface PermitState {
   search?: WorkspaceSearchSession;
+  scheduleStatusAnswer?: () => string;
   boundaryExecution?: ReturnType<typeof bindAgentBoundaryExecution>;
   resetRoundClock?: () => void;
   completionEvidence: CompletionEvidenceLedger;
@@ -183,6 +184,8 @@ export function createWorkspaceRunPermit(input: {
    * durable messages share this run's audience; the bounded view is derived here, never supplied. */
   modelHistory?: { history: NeutralMsg[]; start: number; retain?: (result: ToolResult) => string; usedTokens?: () => number; recentConversation?: boolean; replyReference?: () => string };
   search?: WorkspaceSearchSession;
+  /** Explicit direct main private chat only, composed by Host. */
+  scheduleStatusAnswer?: () => string;
   observeContext?(value: WorkspaceContextObservation): void;
   onProviderFailure?(modelCall: number, outcome: WorkspaceProviderOutcome): void;
   /** Host-attested private, manual origin. Other routes do not probe host login. */
@@ -418,7 +421,7 @@ export function createWorkspaceRunPermit(input: {
     updateUsage: input.updateUsage, pending: new Set(), lease: input.lease, retired: false, started: false, wakeChars: 0,
     interaction: input.interaction, questionFollowUp: input.questionFollowUp, retryActionKey: input.retryActionKey, onQuestion: input.onQuestion, onInteractionChanged: input.onInteractionChanged, interactionUsage: input.interactionUsage, startedAt: started, toolTail: Promise.resolve(),
     audit: new WorkspaceExecutionAudit(input.storage, binding.runId, binding.agent.agentId), onProviderFailure: input.onProviderFailure, onRateLimit: input.onRateLimit,
-    assertClaudeAuthView: input.assertClaudeAuthView, search: input.search,
+    assertClaudeAuthView: input.assertClaudeAuthView, search: input.search, scheduleStatusAnswer: input.scheduleStatusAnswer,
     onPausedCloseout: input.onPausedCloseout,
     runtimeStages: input.runtimeStages, chatWork: input.chatWork, messageTiming: input.messageTiming, firstStageToken: false, onRuntimeStageChanged: input.onRuntimeStageChanged,
     onToolStartSeq: input.onToolStartSeq,
@@ -890,6 +893,15 @@ function runtimeStageObserve<T>(state: PermitState, observe: () => T): T | undef
   try { const value = observe(); state.onRuntimeStageChanged?.(); return value; } catch { return undefined; }
 }
 /** Only a real Host permit may attach native lifecycle metadata. No renderer identity is accepted. */
+export function workspaceReadScheduleStatus(permit: WorkspaceRunPermit): string | undefined {
+  const state = stateOf(permit);
+  if (!state.scheduleStatusAnswer) return undefined;
+  state.assertLive();
+  if (!state.started || permit.binding.agent.runtimeId !== "agy") throw new Error("Workspace schedule status authority unavailable");
+  const answer = state.scheduleStatusAnswer();
+  state.assertLive();
+  return answer;
+}
 export function workspaceRunRuntimeStages(permit: WorkspaceRunPermit): RuntimeStageRecorder | undefined {
   const state = stateOf(permit); state.assertLive(); return state.runtimeStages;
 }

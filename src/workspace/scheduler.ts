@@ -4,6 +4,7 @@ import { isDue, nextRun, validTz } from "../cron/schedule.js";
 import { WorkspaceJsonState, plain, text } from "./local-state.js";
 import { sameWorkspaceResourceBinding, type WorkspaceResourceBinding, type WorkspaceResourceStorage } from "./resource-context.js";
 import type { WorkspaceFeatures, WorkspaceSchedule } from "./features.js";
+import type { ScheduleStatusSummary } from "./schedule-status.js";
 
 interface ScheduleRun { id: string; scheduleId: string; definitionHash: string; requestId: string; occurredAt: number; runId: string | null;
   state: "running" | "completed" | "blocked" | "unknown"; reason: string | null }
@@ -46,6 +47,27 @@ export class WorkspaceScheduler {
       nextRunAt: row.enabled ? nextRun(this.timing(row, value.runs).job, now, { deadlineMs: Date.now() + 15 }) : null,
       awaitingHandoff: row.source !== "workspace" && row.source !== "chat" && !value.migratedEnabled,
       lastRun: value.runs.filter(run => run.scheduleId === row.id).at(-1) ?? null })) };
+  }
+  /** Saved status only, no dispatch, paths, command, name, or output. A stale definition cannot prove health. */
+  statusSummary(now = Date.now()): ScheduleStatusSummary {
+    const snapshot = this.state.read(), rows = this.features.schedules();
+    const result: ScheduleStatusSummary = { total: rows.length, enabled: 0, disabled: 0,
+      awaitingHandoff: 0, completed: 0, blocked: 0, running: 0, unknown: 0, noRecord: 0,
+      schedulerEnabled: snapshot.enabled, checkedAt: new Date(now).toISOString() };
+    for (const row of rows) {
+      result[row.enabled ? "enabled" : "disabled"]++;
+      if (row.source !== "workspace" && row.source !== "chat" && !snapshot.migratedEnabled) {
+        result.awaitingHandoff++; continue;
+      }
+      const hash = this.timing(row, snapshot.runs).hash;
+      const prior = snapshot.runs.filter(run => run.scheduleId === row.id);
+      if (prior.some(run => run.definitionHash !== hash && (run.state === "running" || run.state === "unknown"))) {
+        result.unknown++; continue;
+      }
+      const latest = prior.filter(run => run.definitionHash === hash).sort((a,b) => b.occurredAt - a.occurredAt)[0];
+      result[latest?.state ?? "noRecord"]++;
+    }
+    return result;
   }
   async tick(mainAgentId: string, now = Date.now(), manualId?: string): Promise<void> {
     if (this.ticking) return; this.ticking = true;

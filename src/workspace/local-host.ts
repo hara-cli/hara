@@ -6,7 +6,7 @@ import { publicErrorData, publicErrorMessage } from "../i18n/errors.js";
 import { replyCopyLanguage } from "../i18n/reply-language.js";
 import { coreText } from "../i18n/messages.js";
 import { withWorkspaceModelProxy } from "../network/model-fetch.js";
-import { runtimeFailureKind } from "../agent-runtime/failure-envelope.js";
+import { runtimeFailureKind, runtimeFailureAdmissionReason, isAgyToolRefusalReason } from "../agent-runtime/failure-envelope.js";
 import { WorkspaceColleagueHomes, WorkspacePrimaryDirectoryError } from "./colleague-homes.js";
 import { WorkspaceColleagueInstructions, COLLEAGUE_INSTRUCTION_FILES, type InstructionDraft, type ColleagueInstructionFile } from "./colleague-instructions.js";
 import { WorkspaceNativeSessions, resettableNativeRuntime } from "./native-session-boundary.js";
@@ -131,6 +131,7 @@ import { isWorkspaceOperationSkill, withWorkspaceOperationSkill, workspaceOperat
 import { WorkspaceLocalChannels } from "./local-channels.js";
 import { assertChannelAutonomyProductionDispatch } from "./channel-autonomy.js";
 import { ChatScheduleAdmissionError, type ChatScheduleBlockReason, WorkspaceScheduler } from "./scheduler.js";
+import { isScheduleStatusQuestion, renderScheduleStatus } from "./schedule-status.js";
 import { parseChatScheduleTime } from "./chat-schedule.js";
 import type { WorkspaceSchedule } from "./features.js";
 import { legacyPolicyAllowsTool } from "./legacy-role-policy.js";
@@ -2232,11 +2233,14 @@ export class LocalWorkspaceHost {
     const runtimeProviderOutcome = !live && includeClaudeOutcome && clientId
       ? this.claudeOutcomeSnapshot(clientId, row, context, selectedAgent, value) : undefined;
     const attempt = value.attempt, task = value.task, runtime = selectedAgent.runtime.id;
+    const agyToolRefusal = runtime === "agy" && isAgyToolRefusalReason(runtimeFailureAdmissionReason(task?.checkpoint?.blockReason));
     const admissionReasonRuntime = includeRuntimeAdmissionReasons && !live && attempt?.state === "blocked"
       && task?.lastOutcome === "error" && task.workspaceRunBinding?.runId === attempt.runId && task.workspaceRunBinding.agent.runtimeId === runtime
       && runtimeStages.some(report => report.attemptId === attempt.attemptId && report.runId === attempt.runId
         && report.runtime.id === runtime && report.state === "error" && report.errorKind === runtimeFailureKind(task.checkpoint?.blockReason)
-        && report.droppedEvents === 0 && !report.events.some(event => event.kind === "spawn"))
+        && report.droppedEvents === 0 && (agyToolRefusal
+          ? report.events.some(event => event.kind === "spawn" && event.phase === "end" && event.outcome === "completed")
+          : !report.events.some(event => event.kind === "spawn")))
       ? runtime : undefined;
     const rateLimit = this.rateLimitProjection(context, value, Boolean(live?.rateLimitWait));
     const pausedCloseout = !live && !pendingQuestion && !rateLimit ? this.pausedCloseout(context, value, resumeAdmission.allowed) : undefined;
@@ -3879,6 +3883,20 @@ export class LocalWorkspaceHost {
         modelHistory: { history: value.history, start: modelHistoryStart, retain: result => owned.receipts!.retain(result), recentConversation: recent.length > 0,
           usedTokens: () => { const usage = tree.read().usage; return usage.inputTokens + usage.outputTokens; }, replyReference: owned.replyReference },
         observeContext: observation => { owned.lease.assertCurrent(); audit.append(observation); },
+        scheduleStatusAnswer: this.options.mode === "workspace" && agent.kind === "main" && binding.agent.runtimeId === "agy"
+          && context.storage.scope.authority.kind === "local" && !this.agentCommandProtectionActive(workspaceId)
+          && !resume && !parent && !parentSignal && !channel && !questionId && !decision && !connectionReplacement && !followUpQuestionId
+          && !replyInput && !scheduledConnection && !commandExecution && !this.realKey && origin.source === "ui" && origin.channel === "rpc"
+          && this.privateChatAttached(owned) && isScheduleStatusQuestion(message) ? () => {
+            if (!this.privateChatAttached(owned)) throw new Error("Workspace schedule status view changed");
+            assertTransport?.();
+            const locale = replyCopyLanguage(message);
+            let status = null;
+            try { status = context.scheduler!.statusSummary(); } catch { /* Unknown, never claim a successful check. */ }
+            if (!this.privateChatAttached(owned)) throw new Error("Workspace schedule status view changed");
+            assertTransport?.();
+            return renderScheduleStatus(status, locale);
+          } : undefined,
         assertClaudeAuthView: this.options.mode === "workspace" && binding.agent.runtimeId === "claude"
           && !channel && !parent && !parentSignal && !scheduledConnection && !commandExecution && !this.realKey
           && origin.source === "ui" && origin.channel === "rpc" && this.privateChatAttached(owned) ? () => {

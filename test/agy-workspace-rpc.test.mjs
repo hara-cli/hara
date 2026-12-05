@@ -151,6 +151,26 @@ test("Workspace RPC routes Antigravity through the bound macOS driver and keeps 
     const permission = await run("Send a fixture permission request.");
     assert.notEqual(permission.conversation.state, "completed");
     assert.equal(diagnostic(permission).kind, "runtime_permission_denied");
-    assert.equal(diagnostic(permission).admissionReason, undefined);
+    assert.equal(diagnostic(permission).admissionReason, "agy_controlled_permission_cancelled");
     assert.deepEqual(audit(), ["acp-started-with-scoped-reads", "acp-started-with-scoped-reads", "controlled-permission-requested"]);
+    const main = list.agents.find(row => row.kind === "main");
+    await rpc("workspace.agents.setRuntime", { ...scope, agentId: main.agentId, runtimeId: "agy", configRevision: main.configRevision, agentEpoch: main.agentEpoch });
+    await rpc("workspace.agent.select", { ...scope, agentId: main.agentId });
+    const features = await rpc("workspace.features.list", scope);
+    await rpc("workspace.schedule.save", { ...scope, expectedRevision: features.revision, approved: true,
+      input: { id: randomUUID(), name: "PRIVATE_SCHEDULE_NAME", task: "PRIVATE_SCHEDULE_TASK", agentId: main.agentId,
+        enabled: false, schedule: { kind: "once", runAt: Date.now()+3600000, display: "fixture" } } });
+    const before = await rpc("workspace.features.list", scope), auditBefore = audit();
+    const {runId: statusRun} = await rpc("workspace.session.send", { ...scope, agentId: main.agentId, requestId: randomUUID(),
+      source: "ui", message: "檢查一下hara的定時任務，有沒有正常的工作", startFresh: true });
+    const status = await until(() => rpc("workspace.snapshot", { workspaceId: scope.workspaceId, agentId: main.agentId }),
+      view => view.conversation.runId === statusRun && ["completed", "blocked", "error"].includes(view.conversation.state));
+    assert.equal(status.conversation.state, "completed", status.conversation.blockReason);
+    const answer = status.conversation.history.at(-1).text ?? status.conversation.history.at(-1).content;
+    assert.match(String(answer), /已保存排程狀態|已保存定时任务状态/);
+    assert.doesNotMatch(String(answer), /PRIVATE_SCHEDULE_(?:NAME|TASK)/);
+    assert.deepEqual(audit(), auditBefore, "read-only Host status never starts ACP");
+    const after = await rpc("workspace.features.list", scope);
+    assert.deepEqual(after.schedules, before.schedules);
+
   });

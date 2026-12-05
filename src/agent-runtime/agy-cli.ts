@@ -2,7 +2,7 @@ import type { RunOpts, RunOutcome } from "../agent/loop.js";
 import type { NeutralMsg } from "../providers/types.js";
 import type { TaskRuntimeBinding } from "./bindings.js";
 import type { GovernedAgentRuntimeDriver } from "./registry.js";
-import { assertWorkspaceRunAdmission, workspaceRunChatWork, workspaceRunRuntimeStages } from "../workspace/execution.js";
+import { assertWorkspaceRunAdmission, workspaceRunChatWork, workspaceRunRuntimeStages, workspaceReadScheduleStatus } from "../workspace/execution.js";
 import type { WorkspaceRuntimeInstaller } from "../workspace/runtime-install.js";
 import type { WorkspaceRuntimeModels } from "../workspace/runtime-models.js";
 import { classifyRuntimeFailure, runtimeFailureMessage } from "./failure-diagnostics.js";
@@ -49,6 +49,11 @@ export function agyCliDriver(installer: WorkspaceRuntimeInstaller, models?: Work
       const assertCurrent = () => assertWorkspaceRunAdmission(permit, options, "agy");
       assertCurrent();
       if (options.signal?.aborted) return { status: "error", error: "Antigravity Runtime execution cancelled" };
+      const scheduleStatus = workspaceReadScheduleStatus(permit);
+      if (scheduleStatus !== undefined) {
+        history.push({ role: "assistant", text: scheduleStatus, toolUses: [] });
+        return { status: "completed" };
+      }
       if (process.platform !== "darwin") {
         return { status: "error", error: "Agent Runtime 'agy' is only supported on macOS in this release" };
       }
@@ -154,7 +159,7 @@ export function agyCliDriver(installer: WorkspaceRuntimeInstaller, models?: Work
             return { status: "error", error: "Antigravity Runtime execution cancelled" };
           }
           const kind = classifyRuntimeFailure({ code: res.errorCode, timedOut: res.timedOut });
-          const message = tracker.failed(kind, Date.now() - started, res.errorFirstLine);
+          const message = tracker.failed(kind, Date.now() - started, res.errorFirstLine, undefined, res.admissionReason);
           return { status: "error", error: message };
         }
 

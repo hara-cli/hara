@@ -8,9 +8,15 @@ export type RuntimeFailureKind = typeof RUNTIME_FAILURE_KINDS[number];
 const KINDS: ReadonlySet<string> = new Set(RUNTIME_FAILURE_KINDS);
 const FAILURE_MARKER = "hara_runtime_failure_v1=";
 export const WORKSPACE_RUNTIME_ADMISSION_REASONS_CAPABILITY = "workspace.runtime-admission-reasons.v1";
-export type RuntimeAdmissionReason = "prompt_reference_refused" | "instruction_import_unverified" | "copilot_paused";
+export const AGY_TOOL_REFUSAL_REASONS = ["agy_controlled_permission_cancelled", "agy_permission_cancelled", "agy_resource_out_of_scope", "agy_native_tool_forbidden", "agy_native_scheduler_forbidden"] as const;
+export type AgyToolRefusalReason = typeof AGY_TOOL_REFUSAL_REASONS[number];
+export function isAgyToolRefusalReason(value: unknown): value is AgyToolRefusalReason {
+  return AGY_TOOL_REFUSAL_REASONS.some(reason => reason === value);
+}
+export type RuntimeAdmissionReason = "prompt_reference_refused" | "instruction_import_unverified" | "copilot_paused" | AgyToolRefusalReason;
 
 export function validRuntimeAdmissionReason(runtime: unknown, kind: unknown, value: unknown): value is RuntimeAdmissionReason {
+  if (isAgyToolRefusalReason(value)) return kind === "runtime_permission_denied" && runtime === "agy";
   if (value === "instruction_import_unverified") return kind === "runtime_failed" && (runtime === "claude" || runtime === "gemini");
   return kind === "runtime_permission_denied" && (value === "copilot_paused" && runtime === "copilot"
     || value === "prompt_reference_refused" && (runtime === "gemini" || runtime === "cursor" || runtime === "agy"));
@@ -62,6 +68,17 @@ export function runtimeFailureKind(message: string | undefined): RuntimeFailureK
   if (!message?.includes(FAILURE_MARKER)) return undefined;
   const kind = readEnvelope(message)?.data.kind;
   return isRuntimeFailureKind(kind) ? kind : "runtime_failed";
+}
+
+/** Inspect only a canonical Host envelope; never infer reasons from error prose. */
+export function runtimeFailureAdmissionReason(message: string | undefined): RuntimeAdmissionReason | undefined {
+  if (!message) return undefined;
+  const envelope = readEnvelope(message);
+  if (!envelope || envelope.endOfBody !== message.length) return undefined;
+  const prefix = message.slice(0, envelope.startOfBody - FAILURE_MARKER.length);
+  if (prefix && !/^\[[a-z][a-z0-9_-]{0,63} error\] $/u.test(prefix)) return undefined;
+  return validRuntimeAdmissionReason(envelope.data.runtime, envelope.data.kind, envelope.data.admissionReason)
+    ? envelope.data.admissionReason : undefined;
 }
 
 /** Legacy clients use an exact field allowlist. Only a negotiated, current Runtime view may

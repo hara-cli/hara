@@ -261,6 +261,7 @@ test("agy ACP normal turn streams verified live-trace stages, routes permission 
   observer.finish(res.ok, res.errorCode);
 
   assert.equal(res.ok, true);
+  assert.equal(res.admissionReason, undefined);
   assert.equal(res.text, "Hello from agy!");
   assert.equal(permissionSeen.length, 1);
   assert.equal(permissionSeen[0].toolName, "File");
@@ -344,6 +345,7 @@ test("agy ACP negative security tests: outside root, forbidden tool, controlled 
     });
     assert.equal(res.ok, false);
     assert.equal(res.errorCode, "runtime_permission_denied");
+    assert.equal(res.admissionReason, "agy_resource_out_of_scope");
     const replies = JSON.parse(readFileSync(auditFile, "utf8")).clientReplies;
     if (replies.length > 0) assert.equal(replies[0]?.result?.outcome?.outcome, "cancelled");
     assert.equal(await waitPidDead(Number(readFileSync(pidFile, "utf8").trim())), true);
@@ -359,6 +361,7 @@ test("agy ACP negative security tests: outside root, forbidden tool, controlled 
     });
     assert.equal(res.ok, false);
     assert.equal(res.errorCode, "runtime_permission_denied");
+    assert.equal(res.admissionReason, "agy_native_scheduler_forbidden");
     assert.equal(await waitPidDead(Number(readFileSync(pidFile, "utf8").trim())), true);
   }
   // 3. Controlled tier denies native permission requests
@@ -374,6 +377,7 @@ test("agy ACP negative security tests: outside root, forbidden tool, controlled 
     });
     assert.equal(res.ok, false);
     assert.equal(res.errorCode, "runtime_permission_denied");
+    assert.equal(res.admissionReason, "agy_controlled_permission_cancelled");
     assert.equal(await waitPidDead(Number(readFileSync(pidFile, "utf8").trim())), true);
   }
   // 4. Reverse fs/read_text_file rejected with -32601
