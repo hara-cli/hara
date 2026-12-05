@@ -59,21 +59,30 @@ const CATALOG: Partial<Record<OptionalRuntimeId, readonly RuntimeModel[]>> = {
   // to the CLI's configured default instead of pinning a stale model ID.
   agy: [{ id: "default", label: "CLI default", description: "Follows the current default model configured in the installed Antigravity CLI/account.", recommended: true }],
 };
-/** Parse `agy models` stdout (stripping ANSI escapes and carriage-return spinners) and prepend CLI default. */
+const AGY_INFO_LINE = /^(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*)?(?:(?:Fetching|Loading|Available)\s+(?:available\s+)?models(?::|\.{3})?$|Models(?::|\.{3})?$|ID(?:\s+(?:NAME|MODEL|DISPLAY\s+NAME|DESCRIPTION))+$|[-─═=_]{3,}(?:\s+[-─═=_]{3,})*$|(?:Update available|A new version|Run\s+`?agy\s+update|Logged in as|Signed in as)\b|(?:Account|Note|Hint|Warning):)/i;
+const DISALLOWED_LABEL_CHARS = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu;
+/** Parse `agy models` stdout (stripping ANSI escapes, spinners, info banners, and control/bidi chars) and prepend CLI default. */
 export function parseAgyModels(output: string): RuntimeModel[] {
   if (Buffer.byteLength(output) > 1024 * 1024) throw new Error("agy model inventory is invalid");
   const models: RuntimeModel[] = [];
   const seen = new Set<string>();
-  const normalized = output.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/\r\n/g, "\n");
+  const normalized = output
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/\r\n/g, "\n");
   for (const raw of normalized.split("\n")) {
     const line = (raw.split("\r").at(-1) ?? "").trim();
-    if (!line || /^(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*)?(?:(?:Fetching|Loading|Available)\s+(?:available\s+)?models|Models)(?::|\.{3})?$/i.test(line)) continue;
+    if (!line || AGY_INFO_LINE.test(line)) continue;
     const match = /^(?:[*•>]\s*)?([A-Za-z0-9][A-Za-z0-9._/-]*)(?:\s+(?:[-—]\s*)?(.+))?$/.exec(line);
     if (!match || !validModelId(match[1]) || models.length >= 256) throw new Error("agy model inventory is invalid");
     const id = match[1]!;
     if (seen.has(id)) throw new Error("agy model inventory has duplicate IDs");
     seen.add(id);
-    const description = match[2]?.replace(/\s*\((?:current|default)\)\s*$/i, "").trim();
+    const description = match[2]
+      ?.replace(/\s*\((?:current|default)\)\s*$/i, "")
+      .replace(DISALLOWED_LABEL_CHARS, "")
+      .replace(/\s+/g, " ")
+      .trim();
     models.push({ id, label: description && description.length <= 160 ? description : id, ...(id === "default" ? { recommended: true } : {}) });
   }
   if (!models.length) throw new Error("agy model inventory is unavailable");
@@ -358,6 +367,9 @@ export class WorkspaceRuntimeModels {
   async launchSelection(runtimeId: OptionalRuntimeId, objective = ""): Promise<{ modelId: string | null; effort: string | null; effortSource: "auto" | "user" | "default" }> {
     this.bound(runtimeId);
     const row = this.state.read().selections.find(value => value.runtimeId === runtimeId);
+    // Antigravity persists its model choice directly and has no per-message effort discovery;
+    // return the saved selection immediately without spawning `agy models` on the turn launch path.
+    if (runtimeId === "agy") return { modelId: row?.selectedModelId ?? "default", effort: null, effortSource: "default" };
     const engineDefault = row?.selectedEffort === ENGINE_DEFAULT_EFFORT;
     // One-shot engines can omit the override. Codex overrides are sticky, so its sentinel must
     // resolve through inventory to the declared default, before the fixed-effort fast path.

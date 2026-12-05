@@ -52,11 +52,15 @@ ${modelsBranch}exit 1
   return binPath;
 }
 
-test("parseAgyModels strips spinners/ANSI, prepends CLI default, and rejects invalid/duplicate/empty output", () => {
+test("parseAgyModels strips spinners/ANSI/info banners/control+bidi chars, prepends CLI default, and rejects invalid/duplicate/empty output", () => {
   const raw =
+    "Update available: 1.5.26 (run agy update)\n" +
+    "Logged in as dev@example.com\n" +
+    "ID                             NAME\n" +
+    "-----------------------------  --------------------\n" +
     "\r⠋ Fetching available models...\r⠙ Fetching available models...\r" +
-    "gemini-4-neon-high             Gemini 4 Neon (High)\n" +
-    "claude-opus-5-5-high           Claude Opus 5.5 (High) (current)\n" +
+    "gemini-4-neon-high             Gemini 4 Neon\u202e (High)\u0007\n" +
+    "claude-opus-5-5-high           Claude Opus \u20665.5\u2069 (High) (current)\n" +
     "\x1b[32mgemini-pro-orchestrator-neon\x1b[0m   Orchestrator (Neon)\n";
   const parsed = parseAgyModels(raw);
   assert.deepEqual(
@@ -70,7 +74,7 @@ test("parseAgyModels strips spinners/ANSI, prepends CLI default, and rejects inv
   );
   assert.throws(() => parseAgyModels("gemini-4-neon-high A\ngemini-4-neon-high B\n"), /duplicate IDs/);
   assert.throws(() => parseAgyModels("../escape Bad\n"), /invalid/);
-  assert.throws(() => parseAgyModels("\r⠋ Fetching available models...\n"), /unavailable/);
+  assert.throws(() => parseAgyModels("\r⠋ Fetching available models...\nUpdate available: 1.5.26\n"), /unavailable/);
 });
 
 test("WorkspaceRuntimeModels: agy discovers live models via `agy models` after confirmation, strips SSH env, and persists chosen model",
@@ -129,12 +133,18 @@ test("WorkspaceRuntimeModels: agy discovers live models via `agy models` after c
     await assert.rejects(() => models.select("agy", "nonexistent-model", 0), /Invalid runtime modelId/);
     await assert.rejects(() => models.select("agy", "gemini-4-neon-high", 0, "high"), /does not report reasoning effort/);
 
-    // Persist live model choice and verify launchSelection
+    // Persist live model choice and verify launchSelection returns it directly without spawning `agy models`
     await models.select("agy", "gemini-4-neon-high", 0);
     const afterSelect = await models.list("agy");
     assert.equal(afterSelect.selectedModelId, "gemini-4-neon-high");
     assert.equal(afterSelect.revision, 1);
-    const launch = await models.launchSelection("agy", "build feature");
+
+    // Fresh WorkspaceRuntimeModels (empty cache) + poisoned list/prepareBound: proves zero spawn on launchSelection
+    const freshModels = new WorkspaceRuntimeModels(storage, installer);
+    let listCalled = false;
+    freshModels.list = async () => { listCalled = true; throw new Error("launchSelection must not call list()"); };
+    const launch = await freshModels.launchSelection("agy", "build feature");
+    assert.equal(listCalled, false);
     assert.deepEqual(launch, { modelId: "gemini-4-neon-high", effort: null, effortSource: "default" });
   });
 
