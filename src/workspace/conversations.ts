@@ -8,6 +8,7 @@ import { sameWorkspaceResourceBinding, type WorkspaceResourceBinding, type Works
 import { canonical, exact, plain, positive, UUID, WorkspaceJsonState } from "./local-state.js";
 import { channelSessionId } from "./channel-session.js";
 import { WorkspaceChatWorkStore, type SavedConversationWork } from "./chat-work-store.js";
+import { WorkspaceChatWorkSubtaskStore, type SavedSubtaskCard } from "./chat-work-subtasks.js";
 import { workspaceFileLinkMessageRef } from "./file-link-source.js";
 import { WorkspaceClaudeOutcomeStore, type WorkspaceClaudeFailure } from "./claude-outcome-store.js";
 
@@ -145,6 +146,19 @@ export class WorkspaceConversationStore {
       if (!reply) return;
       const { currentGrantIds, ...work } = capture();
       new WorkspaceChatWorkStore(this.storage, this.agentId, this.sessionId).save({ ...work, attemptId, runId, reply }, value.history, currentGrantIds);
+    });
+  }
+  retainSubtaskWork(runId: string, attemptId: string, historyStart: number,
+    capture: () => Pick<SavedSubtaskCard, "agentEpoch" | "subtasks" | "moreSubtasks">): void {
+    if (this.sessionId !== this.agentId.slice(3)) return;
+    this.state.withReadLock(() => {
+      const value = this.read(), attempt = value.attempt;
+      if (attempt?.attemptId !== attemptId || attempt.runId !== runId || !attempt.endedAt || value.history.length <= historyStart) return;
+      const reply = workspaceFileLinkMessageRef(value.history, value.history.length - 1);
+      if (!reply) return;
+      const work = capture();
+      if (!work.subtasks.length) return;
+      new WorkspaceChatWorkSubtaskStore(this.storage, this.agentId, this.sessionId).save({ ...work, attemptId, runId, reply }, value.history);
     });
   }
   pruneRevokedChatWork(currentGrantIds: () => readonly string[]): void {

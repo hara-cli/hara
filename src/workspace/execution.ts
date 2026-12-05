@@ -103,6 +103,7 @@ interface PermitState {
   messageTiming?: MessageTimingRecorder;
   firstStageToken: boolean;
   onRuntimeStageChanged?: () => void;
+  onToolStartSeq?: (name: string, startSeq: number | undefined) => void;
   interaction?: WorkspaceUserInteraction;
   questionFollowUp?: true;
   questionFollowUpDispatched?: true;
@@ -192,6 +193,7 @@ export function createWorkspaceRunPermit(input: {
   chatWork?: WorkspaceChatWorkCollector;
   messageTiming?: MessageTimingRecorder;
   onRuntimeStageChanged?(): void;
+  onToolStartSeq?(name: string, startSeq: number | undefined): void;
   onNativeRisks?(risks: readonly RuntimeRiskEvent[]): void;
   compactionSource?(): WorkspaceConversation;
   interaction?: WorkspaceUserInteraction;
@@ -385,6 +387,7 @@ export function createWorkspaceRunPermit(input: {
     assertClaudeAuthView: input.assertClaudeAuthView, search: input.search,
     onPausedCloseout: input.onPausedCloseout,
     runtimeStages: input.runtimeStages, chatWork: input.chatWork, messageTiming: input.messageTiming, firstStageToken: false, onRuntimeStageChanged: input.onRuntimeStageChanged,
+    onToolStartSeq: input.onToolStartSeq,
     ...(input.modelHistory ? { modelHistory: { ...input.modelHistory,
       prefixDigest: createHash("sha256").update(canonical(input.modelHistory.history.slice(0, input.modelHistory.start))).digest("hex") } } : {}) };
   for (const value of Object.values(state.usage)) if (!Number.isSafeInteger(value) || value < 0) throw new Error("invalid Workspace persisted usage");
@@ -709,12 +712,14 @@ export function executeWorkspaceTool<T>(permit: WorkspaceRunPermit, name: string
     const confirmedRetry = state.retryActionKey !== undefined && state.audit.matchesReadAction(permit.binding.runId, tool, toolInput, state.retryActionKey);
     if (confirmedRetry) state.retryActionKey = undefined;
     const targetLabel = runtimeToolTargetLabel(name, toolInput);
-    const endStage = runtimeStageObserve(state, () => state.runtimeStages?.beginEvent("tool_call", {
+    const toolStage = runtimeStageObserve(state, () => state.runtimeStages?.beginToolCall({
       call: state.usage.toolCalls, toolName: name, ...(targetLabel ? { targetLabel } : {}), ...(tool?.kind === "exec" ? { command: true } : {}),
     }));
+    const endStage = toolStage?.end;
     const work = state.chatWork?.span(name);
     let outcome: "completed" | "error" | "cancelled" = "error", errorKind: WorkspaceExecutionError = "thrown";
     let failureError: unknown;
+    state.onToolStartSeq?.(name, toolStage?.startSeq);
     try {
       state.assertLive();
       const dispatch = () => state.boundaryExecution
@@ -734,6 +739,7 @@ export function executeWorkspaceTool<T>(permit: WorkspaceRunPermit, name: string
       }
       throw error;
     } finally {
+      state.onToolStartSeq?.(name, undefined);
       if (state.signal.aborted) { outcome = "cancelled"; errorKind = "cancelled"; }
       const toolFailure = outcome === "error" ? describeWorkspaceToolFailure(tool, targetLabel, failureError) : undefined;
       const endSeq = runtimeStageObserve(state, () => endStage?.(outcome, outcome === "error"
