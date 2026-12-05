@@ -380,23 +380,38 @@ test("M4 ALS isolation, M6 independent sidecar persistence, M9 canary isolation,
   assert.equal(modernInit.capabilities.includes(WORKSPACE_CHAT_WORK_SUBTASKS_CAPABILITY), true);
 });
 
-test("H2 / H3 / H4 end-to-end Host delegation: live-trace subtasks (cancellable:false), modern vs legacy stripping, stage isolation, and clear() removes sidecar", async (t) => {
+test("H2 / H3 / H4' end-to-end Host delegation: live-trace subtasks (cancellable:false + legacy live stripping), canary isolation, modern vs legacy card stripping, and clear() removes sidecar", async (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "hara-subtask-e2e-")));
   const liveFrames = [];
+  const capturedConsole = [];
+  const origConsole = {
+    log: console.log, info: console.info, warn: console.warn, error: console.error, debug: console.debug,
+  };
+  const capture = (...args) => {
+    capturedConsole.push(args.map(a => (typeof a === "string" ? a : JSON.stringify(a))).join(" "));
+  };
+  console.log = capture;
+  console.info = capture;
+  console.warn = capture;
+  console.error = capture;
+  console.debug = capture;
+
   const host = new LocalWorkspaceHost(root, {
     mode: "workspace",
     credentialVault: new MemoryCredentialVault(),
     providerFactory: (conn, binding, ctx) => createWorkspaceSyntheticProvider(conn, binding, ctx),
     onLiveTrace: (cid, trace) => {
-      liveFrames.push({ cid, subtasks: trace.subtasks, phase: trace.phase });
+      liveFrames.push({ cid, trace });
       return true;
     },
   });
   t.after(async () => {
+    Object.assign(console, origConsole);
     await host.close();
     rmSync(root, { recursive: true, force: true });
   });
 
+  const canaryName = "Canary Helper 7731";
   const modern = "client-modern";
   const legacy = "client-legacy";
   const ws = host.createWorkspace("Subtask E2E", host.list().revision);
@@ -407,11 +422,12 @@ test("H2 / H3 / H4 end-to-end Host delegation: live-trace subtasks (cancellable:
   const main = agents.list().agents.find(a => a.kind === "main");
   const mainId = main.agentId;
   agents.setPermissionTier(mainId, "controlled", main.configRevision, main.agentEpoch);
-  const colleague = agents.create({ username: "helper", profile: { displayName: "Design Helper" }, runtimeId: "pi" }, agents.list().revision);
+  const colleague = agents.create({ username: "helper", profile: { displayName: canaryName }, runtimeId: "pi" }, agents.list().revision);
   agents.setPermissionTier(colleague.agentId, "controlled", colleague.configRevision, colleague.agentEpoch);
   await host.configureConnection(workspaceId, SYNTHETIC_CONNECTION, 0);
 
-  // Configure modern client (with subtask capabilities) and legacy client (without)
+  // Configure modern client (with live-trace + chat-work subtask capabilities)
+  // and legacy client (with live-trace + chat-work, WITHOUT subtask capabilities)
   host.select(modern, workspaceId, host.list().revision, true);
   host.selectAgent(modern, workspaceId, mainId);
   host.setLiveTraceCapability(modern, true);
@@ -423,6 +439,7 @@ test("H2 / H3 / H4 end-to-end Host delegation: live-trace subtasks (cancellable:
   host.setLiveTraceCapability(legacy, true);
   host.setChatWorkCapability(legacy, true, false, false);
 
+  // Run 1: modern client initiates delegation
   const accepted = await host.start(
     modern, workspaceId, mainId,
     "请委派同事整理这份方案摘要",
@@ -438,33 +455,86 @@ test("H2 / H3 / H4 end-to-end Host delegation: live-trace subtasks (cancellable:
     runId: accepted.runId, attemptId: conv.attempt.attemptId, historyIndex: conv.history.length - 1,
   };
 
-  // H3: any live-trace subtask frame emitted during Slice 1 must have cancellable === false (never true)
-  const modernLiveWithSubtasks = liveFrames.filter(f => f.cid === modern && f.subtasks?.length);
+  // H3: live-trace subtask frames for modern client contain the real canary and never advertise cancellable:true
+  const modernLiveWithSubtasks = liveFrames.filter(f => f.cid === modern && f.trace.subtasks?.length);
+  assert.ok(modernLiveWithSubtasks.length > 0, "modern client receives live-trace frames with subtasks");
+  assert.equal(
+    modernLiveWithSubtasks.some(f => f.trace.subtasks.some(item => item.name === canaryName)),
+    true,
+    "canary colleague display name must appear in live-trace subtasks",
+  );
   for (const frame of modernLiveWithSubtasks) {
-    for (const item of frame.subtasks) {
+    for (const item of frame.trace.subtasks) {
       assert.notEqual(item.cancellable, true, "Slice 1 must not advertise cancellable:true");
     }
   }
 
-  // H4: Modern client receives subtasks card; legacy client reading the SAME attempt gets stripped (no subtasks)
+  // H4: Modern client receives subtasks card containing the unsanitized-passable canary;
+  // legacy client reading the SAME attempt receives null (subtask-only turn stripped).
   const modernCard = host.conversationWork(modern, scope, false);
   assert.ok(modernCard?.subtasks?.length >= 1, "modern client receives subtasks card");
   assert.equal(modernCard.subtasks[0].agentId, colleague.agentId);
-  assert.equal(modernCard.subtasks[0].name, "Design Helper");
+  assert.equal(modernCard.subtasks[0].name, canaryName);
   assert.equal(modernCard.subtasks[0].status, "completed");
   assert.equal(modernCard.subtasks[0].resultCode, "verified");
   assert.equal(modernCard.subtasks[0].cancellable, undefined);
 
   const legacyCard = host.conversationWork(legacy, scope, false);
-  assert.equal(legacyCard?.subtasks, undefined, "legacy client must not receive subtasks");
+  assert.equal(legacyCard, null, "legacy client must receive null for subtask-only turn");
 
-  // M9: runtimeStages export must NOT contain the subtask taskLabel
-  const stagesJson = JSON.stringify(host.snapshot(workspaceId, mainId).conversation.runtimeStages);
-  assert.equal(stagesJson.includes(modernCard.subtasks[0].taskLabel), false);
+  // H4' canary isolation: canary is confirmed visible on the card above, and must NOT leak into
+  // runtimeStages export, diagnostic archive, messageTimings, or captured console output.
+  const snap = host.snapshot(workspaceId, mainId);
+  const stagesJson = JSON.stringify(snap.conversation.runtimeStages);
+  const exportedDiag = host.exportRuntimeDiagnostic(workspaceId, mainId, conv.sessionId, accepted.runId, conv.attempt.attemptId);
+  const archivedDiag = await host.conversationDiagnostic(modern, {
+    workspaceId, resourceGeneration, agentId: mainId, sessionId: conv.sessionId,
+    channelId: null, runId: accepted.runId, attemptId: conv.attempt.attemptId,
+  });
+  const timingsJson = JSON.stringify(snap.conversation.messageTimings);
+  const consoleJoined = capturedConsole.join("\n");
+
+  assert.equal(stagesJson.includes(canaryName), false, "canary must not leak into runtimeStages snapshot");
+  assert.equal(JSON.stringify(exportedDiag).includes(canaryName), false, "canary must not leak into runtime diagnostic export");
+  assert.equal(JSON.stringify(archivedDiag ?? "").includes(canaryName), false, "canary must not leak into conversation diagnostic archive");
+  assert.equal(timingsJson.includes(canaryName), false, "canary must not leak into messageTimings");
+  assert.equal(consoleJoined.includes(canaryName), false, "canary must not leak into console output");
+
+  // Run 2 (H4'): client with workspace.live-trace.v1 + workspace.chat-work.subtasks.v1
+  // (so subtasks collector runs) but WITHOUT workspace.live-trace.subtasks.v1 initiates delegation;
+  // every live-trace frame it receives must omit both subtasks and moreSubtasks.
+  const archiveOnly = "client-archive-only";
+  host.select(archiveOnly, workspaceId, host.list().revision, true);
+  host.selectAgent(archiveOnly, workspaceId, mainId);
+  host.setLiveTraceCapability(archiveOnly, true);
+  host.setChatWorkCapability(archiveOnly, true, false, true);
+
+  const archiveOnlyAccepted = await host.start(
+    archiveOnly, workspaceId, mainId,
+    "请再次委派同事核对结论",
+    randomUUID(), false, undefined, undefined,
+    { source: "ui", channel: "rpc", clientId: archiveOnly },
+  );
+  await host.wait(archiveOnlyAccepted.runId);
+
+  const archiveOnlyLiveFrames = liveFrames.filter(f => f.cid === archiveOnly);
+  assert.ok(archiveOnlyLiveFrames.length > 0, "archive-only client receives live-trace frames during its delegation");
+  for (const frame of archiveOnlyLiveFrames) {
+    assert.equal("subtasks" in frame.trace, false, "live-trace frame without workspace.live-trace.subtasks.v1 must not include subtasks key");
+    assert.equal("moreSubtasks" in frame.trace, false, "live-trace frame without workspace.live-trace.subtasks.v1 must not include moreSubtasks key");
+  }
+  const conv2 = convStore.read();
+  const scope2 = {
+    workspaceId, resourceGeneration, agentId: mainId, sessionId: conv2.sessionId,
+    runId: archiveOnlyAccepted.runId, attemptId: conv2.attempt.attemptId, historyIndex: conv2.history.length - 1,
+  };
+  const archiveOnlyCard = host.conversationWork(archiveOnly, scope2, false);
+  assert.ok(archiveOnlyCard?.subtasks?.length >= 1, "archive-only client still receives archived subtasks card");
+  assert.equal(host.conversationWork(legacy, scope2, false), null, "legacy client still receives null for Run 2");
 
   // H2: clearing conversation removes the subtask sidecar so re-reading returns null
-  convStore.save(conv.revision, { ...conv, history: [] });
+  convStore.save(conv2.revision, { ...conv2, history: [] });
   assert.equal(host.conversationWork(modern, scope, false), null);
-  const sidecarAfterClear = new WorkspaceChatWorkSubtaskStore(ctx.storage, mainId, conv.sessionId).read(scope.attemptId, conv.history);
+  const sidecarAfterClear = new WorkspaceChatWorkSubtaskStore(ctx.storage, mainId, conv2.sessionId).read(scope.attemptId, conv2.history);
   assert.equal(sidecarAfterClear, undefined, "sidecar removed on conversation clear");
 });
