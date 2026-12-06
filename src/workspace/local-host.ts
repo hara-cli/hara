@@ -313,6 +313,8 @@ export class LocalWorkspaceHost {
     hostHome?: string;
     discoveryHome?: string;
     legacySourceHome?: string;
+    /** Native candidate-only, OS-account-validated runtime discovery/login source. Never a Hara data root. */
+    runtimeLoginHome?: string;
     credentialVault?: CredentialVault;
     asyncCredentialVault?: AsyncCredentialVault;
     credentialStorageDescriptor?: CredentialStorageDescriptor;
@@ -355,6 +357,8 @@ export class LocalWorkspaceHost {
     /** Trusted native/owner composition only; never supplied by an RPC or imported instructions. */
     legacyBusinessFactory?: (input: { storage: WorkspaceResourceStorage; features: WorkspaceFeatures; resources: WorkspaceLegacyResources }) => WorkspaceLegacyBusiness;
   } = {}) {
+    if (options.runtimeLoginHome !== undefined && (options.mode !== "workspace" || !options.runtimeLoginHome || !options.hostHome))
+      throw new Error("Workspace runtime login source requires a separate Host home");
     this.workspaceSearch = new WorkspaceSearchPool(workspaceSearchExecutable(options.workspaceSearchWorker));
     if (options.boundaryLifecycleControl && !options.boundaryCommandControl) throw new AgentBoundaryContractError("AUTHORITY_UNVERIFIED", "lifecycle.bootstrap");
     if (options.boundaryRouting && !options.boundaryLifecycleControl) throw new AgentBoundaryContractError("AUTHORITY_UNVERIFIED", "routing.bootstrap");
@@ -685,8 +689,13 @@ export class LocalWorkspaceHost {
       try { connections.stageLegacyImport(this.legacy.personalSeeds(source)); }
       catch { /* Snapshot isolates unavailable connections; history/roster must remain usable. */ }
     }
-    const runtimes = new WorkspaceRuntimeInstaller(storage, { ...((this.options.discoveryHome ?? this.options.hostHome) ? { discovery: { home: (this.options.discoveryHome ?? this.options.hostHome)!, probeHome: this.options.hostHome, shell: process.env.HARA_WORKSPACE_HOST_SHELL } } : {}),
-      ...this.options.runtimeInstallerOptions, onChange: () => this.changed(workspaceId) });
+    const runtimeLoginHome = this.options.runtimeLoginHome, discoveryHome = runtimeLoginHome ?? this.options.discoveryHome ?? this.options.hostHome;
+    const runtimes = new WorkspaceRuntimeInstaller(storage, { ...(discoveryHome ? { discovery: { home: discoveryHome, probeHome: this.options.hostHome, shell: process.env.HARA_WORKSPACE_HOST_SHELL } } : {}),
+      ...this.options.runtimeInstallerOptions,
+      // Even a trusted fixture may customize discovery probes, but the candidate's login and
+      // probe homes must not be redirected back into one another.
+      ...(runtimeLoginHome ? { discovery: { shell: process.env.HARA_WORKSPACE_HOST_SHELL, ...this.options.runtimeInstallerOptions?.discovery,
+        home: runtimeLoginHome, probeHome: this.options.hostHome } } : {}), onChange: () => this.changed(workspaceId) });
     const resources = new WorkspaceResources(this.home, row.scope, { assertCurrent: assertAuthority, runtimeInstaller: runtimes }); resources.initialize(); resources.agents.migrateDefaultLabels();
     const context: WorkspaceHostContext = { defaultRuntime: new WorkspaceDefaultRuntime(storage, () => this.preferences.legacyDefaultRuntimeId()), onboarding: new WorkspaceOnboarding(storage), storage, resources, connections, project, homes: new WorkspaceColleagueHomes(storage, project), extensions: new WorkspaceExtensions(storage),
       mcp: new WorkspaceMcpManager(storage, { accountHome: this.options.hostHome ?? this.home, invalidateReview: (sourceId, revision) => this.mcpOwnerReview.invalidate(sourceId, revision), proxy: () => runtimes.proxy.read(), onChange: () => this.changed(workspaceId) }),
@@ -695,7 +704,7 @@ export class LocalWorkspaceHost {
     if (this.options.backgroundRuntimeDetectionMs !== undefined) runtimes.scheduleDiscovery(this.options.backgroundRuntimeDetectionMs);
     const folders = new WorkspaceLegacyResources(storage);
     if (this.options.mode === "workspace" && process.platform === "darwin" && storage.scope.authority.kind === "local") {
-      context.folderGrants = new WorkspaceFolderGrants(storage, this.root, this.options.discoveryHome ?? this.options.hostHome,
+      context.folderGrants = new WorkspaceFolderGrants(storage, this.root, runtimeLoginHome ? this.options.hostHome : (this.options.discoveryHome ?? this.options.hostHome),
         () => {
           this.fileLinkTickets.invalidate(scope => scope.workspaceId === workspaceId);
           this.filePreviewTickets.invalidate(scope => scope.workspaceId === workspaceId);

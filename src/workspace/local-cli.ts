@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { realpathSync, statSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import type { ServeHandle } from "../serve/server.js";
 import { messageBody, text } from "./local-state.js";
 import { ARK_CONTEXT_TRIM_SLICE } from "./real-key-provider.js";
@@ -7,11 +10,41 @@ import { homedir, userInfo } from "node:os";
 import { HARA_RUNTIME_VERSION } from "../version.js";
 import { claimWorkspaceFileLinkNativePipe, WORKSPACE_FILE_LINK_NATIVE_FD } from "./file-link-native.js";
 
+/** Bun's macOS os.userInfo() can follow HOME. The candidate runtime login channel must
+ * independently bind to the same passwd identity used by WorkspaceRuntimeInstaller. */
+function runtimeLoginAccountHome(): string {
+  if (process.platform !== "darwin") return userInfo().homedir;
+  const uid = process.geteuid?.();
+  if (uid === undefined) throw new Error("OS account identity unavailable");
+  const fields = execFileSync("/usr/bin/id", ["-P"], { encoding: "utf8", timeout: 1500,
+    maxBuffer: 4096, env: { PATH: "/usr/bin:/bin" } }).trim().split(":");
+  if (fields.length !== 10 || fields[2] !== String(uid)) throw new Error("OS account identity unavailable");
+  return fields[8]!;
+}
+
 /** Operator-only paths, never accepted from model/RPC. Writes stay under hostHome; discovery and
- * legacy reads use the OS account Home, not the Workspace/SDK/isolated process HOME. */
-export function workspaceHostSources(env: NodeJS.ProcessEnv = process.env, osHome: string = userInfo().homedir) {
-  return { hostHome: env.HARA_WORKSPACE_HOST_HOME ?? homedir(), discoveryHome: env.HARA_WORKSPACE_DISCOVERY_HOME ?? osHome,
-    legacySourceHome: env.HARA_WORKSPACE_LEGACY_SOURCE_HOME ?? osHome };
+ * legacy reads use their own sources, not the Workspace/SDK/isolated process HOME. */
+export function workspaceHostSources(env: NodeJS.ProcessEnv = process.env, osHome?: string): {
+  hostHome: string; discoveryHome: string; legacySourceHome: string; runtimeLoginHome?: string;
+} {
+  const account = osHome ?? userInfo().homedir;
+  const sources = { hostHome: env.HARA_WORKSPACE_HOST_HOME ?? homedir(), discoveryHome: env.HARA_WORKSPACE_DISCOVERY_HOME ?? account,
+    legacySourceHome: env.HARA_WORKSPACE_LEGACY_SOURCE_HOME ?? account };
+  // The native launcher clears ambient env and emits this channel ONLY for isolated candidates
+  // with explicit opt-in. An ambient opt-in flag alone never changes the three existing sources.
+  const requested = env.HARA_WORKSPACE_RUNTIME_LOGIN_HOME;
+  if (requested === undefined) return sources;
+  try {
+    const passwd = osHome ?? runtimeLoginAccountHome();
+    if (![requested, passwd].every(value => isAbsolute(value) && value !== "/" && !/[\u0000-\u001f\u007f]/u.test(value))) throw new Error();
+    const actual = realpathSync.native(passwd), candidate = realpathSync.native(requested);
+    if (actual === "/" || candidate !== actual || !statSync(actual).isDirectory()) throw new Error();
+    // A missing or aliased data lane is not a candidate isolation configuration. Do not
+    // let a mistaken native launch fall back to the real account for Hara's own data.
+    const isolated = [env.HARA_WORKSPACE_HOST_HOME, env.HARA_WORKSPACE_DISCOVERY_HOME, env.HARA_WORKSPACE_LEGACY_SOURCE_HOME];
+    if (isolated.some(value => !value || !isAbsolute(value) || realpathSync.native(value) === actual || !statSync(value).isDirectory())) throw new Error();
+    return { ...sources, runtimeLoginHome: actual };
+  } catch { throw new Error("Workspace runtime login home does not match the OS account or isolated sources"); }
 }
 
 /** Real CLI entry for the explicitly opted-in synthetic local Workspace lane. No legacy boot/config. */
