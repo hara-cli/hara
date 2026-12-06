@@ -1,7 +1,7 @@
 import { ComputerConnectionStore } from "./connection.js";
 import { authorizeComputer } from "./authorize.js";
 import { ComputerConnector, probeComputerRuntimes } from "./connector.js";
-import { computerHttpOrigin, computerRegion, type ComputerPlatform } from "./protocol.js";
+import { computerCredentialAudience, computerHttpOrigin, computerRegion, type ComputerPlatform } from "./protocol.js";
 import { launchBrowserUrl } from "../tools/open-browser.js";
 
 function usage() {
@@ -28,6 +28,13 @@ function platform(): ComputerPlatform {
   throw new Error("COMPUTER_PRIVATE_STORE_UNAVAILABLE");
 }
 
+function configuredComputerAudience(): string {
+  return computerCredentialAudience(process.env.HARA_ACCOUNT_COMPUTER_AUDIENCE?.trim() || undefined, [
+    process.env.HARA_ACCOUNT_AUTH_AUDIENCE?.trim(), process.env.HARA_ACCOUNT_DEVICE_AUDIENCE?.trim(),
+    process.env.HARA_ACCOUNT_REALM_CONTEXT_AUDIENCE?.trim(),
+  ]);
+}
+
 function connectOptions(args: string[]) {
   let accountOrigin: string | undefined, label = "Hara Computer";
   const seen = new Set<string>();
@@ -52,7 +59,7 @@ function connectOptions(args: string[]) {
   const webOrigin = process.env.HARA_CLOUD_WEB_ORIGIN
     ?? (fixture ? "http://127.0.0.1:5174" : region === "CN" ? "https://nanhara.tech" : "https://hara.run");
   return { accountOrigin: origin, webOrigin, region, label, platform: platform(), allowInsecureLoopback,
-    issuer: process.env.HARA_ACCOUNT_AUTH_ISSUER, audience: process.env.HARA_ACCOUNT_DEVICE_AUDIENCE ?? "hara-relay" };
+    issuer: process.env.HARA_ACCOUNT_AUTH_ISSUER, audience: configuredComputerAudience() };
 }
 
 export async function mainComputerCli(args: string[]): Promise<void> {
@@ -92,6 +99,7 @@ export async function mainComputerCli(args: string[]): Promise<void> {
     const probeHome = store.probeHome();
     const connector = new ComputerConnector({
       connection: saved.record, allowInsecureLoopback: process.env.HARA_ALLOW_INSECURE_LOOPBACK === "1",
+      computerAudience: configuredComputerAudience(),
       assertCurrent: () => store.assertCurrent(saved.text),
       detectRuntimes: signal => probeComputerRuntimes({ home: probeHome, probeHome, path: process.env.PATH, signal }),
       onState: state => {

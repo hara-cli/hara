@@ -81,6 +81,19 @@ export const computerInboundFrame = z.discriminatedUnion("type", [
     decidedAt: z.string().datetime(), signature: z.string().min(1).max(16_384) }).strict(),
 ]);
 
+export type ComputerInboundFrame = z.infer<typeof computerInboundFrame>;
+export type ComputerDispatchFrame = Extract<ComputerInboundFrame, { type: "turn.dispatch" }>;
+export type ComputerApprovalFrame = Extract<ComputerInboundFrame, { type: "approval.resolved" }>;
+
+export const DEFAULT_COMPUTER_AUDIENCE = "hara-computer";
+export function computerCredentialAudience(value: string = DEFAULT_COMPUTER_AUDIENCE, otherAudiences: readonly (string | undefined)[] = []): string {
+  if (typeof value !== "string" || !value || value.length > 160 || /\s/u.test(value)
+    || ["hara-account", "hara-relay", ...otherAudiences].includes(value)) {
+    throw new Error("COMPUTER_CREDENTIAL_INVALID");
+  }
+  return value;
+}
+
 export type ComputerRegion = z.infer<typeof computerRegion>;
 export type ComputerPlatform = z.infer<typeof computerPlatform>;
 
@@ -94,7 +107,7 @@ export function computerWsProofPayload(deviceId: string, realmId: string, challe
   return Buffer.from(["hara-computer-ws-v1", deviceId, realmId, challengeNonce].join("\n"), "utf8");
 }
 export function p256Signature(payload: Buffer, privateKey: KeyObject): string {
-  return sign("sha256", payload, privateKey).toString("base64url");
+  return sign("sha256", payload, { key: privateKey, dsaEncoding: "der" }).toString("base64url");
 }
 export function readComputerPrivateKey(pkcs8: string, spki: string): KeyObject {
   const privateBytes = Buffer.from(base64url(80, 512).parse(pkcs8), "base64url");

@@ -4,7 +4,7 @@ import { decodeJwt, decodeProtectedHeader } from "jose";
 import { z } from "zod";
 import { ComputerConnectionStore, computerPublicJwk, verifyComputerConnection, type ComputerConnection } from "./connection.js";
 import {
-  computerAuthorizationProofPayload, computerHttpOrigin, computerPlatform, computerRegion,
+  computerAuthorizationProofPayload, computerCredentialAudience, computerHttpOrigin, computerPlatform, computerRegion,
   p256Signature, redactOutboundPayload, sha256, uuid, type ComputerPlatform, type ComputerRegion,
 } from "./protocol.js";
 
@@ -84,6 +84,7 @@ async function jsonHttp(fetcher: typeof fetch, url: URL, signal: AbortSignal, bo
 /** Explicit local user action. No auto-login, no retry on an uncertain create
  * or exchange, and no code/credential in the browser URL. */
 export async function authorizeComputer(options: ComputerAuthorizationOptions): Promise<ComputerConnection> {
+  const audience = computerCredentialAudience(options.audience);
   const account = computerHttpOrigin(options.accountOrigin, options.allowInsecureLoopback);
   const web = computerHttpOrigin(options.webOrigin, options.allowInsecureLoopback);
   const local = account.startsWith("http:");
@@ -152,8 +153,8 @@ export async function authorizeComputer(options: ComputerAuthorizationOptions): 
     schemaVersion: 1, accountOrigin: account, collabOrigin: exchange.collabOrigin,
     region, deviceId: exchange.deviceId, realmId: exchange.realmId, label, platform,
     deviceCredential: exchange.deviceCredential, expiresAt: unverified.exp! * 1000,
-    publicKeySpki, publicKeyThumbprint, privateKeyPkcs8, issuer, audience: options.audience, verificationKey,
-  }, options.allowInsecureLoopback);
+    publicKeySpki, publicKeyThumbprint, privateKeyPkcs8, issuer, audience, verificationKey,
+  }, options.allowInsecureLoopback, audience);
   options.signal.throwIfAborted();
   options.store.save(connection, previous);
   return connection;

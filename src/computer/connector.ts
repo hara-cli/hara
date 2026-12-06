@@ -5,6 +5,7 @@ import { runtimeDistribution } from "../runtime-distribution.js";
 import { detectInstalledRuntimes, type DetectionOptions } from "../workspace/runtime-detect.js";
 import { runtimeRequiresWorkspaceConnection } from "../workspace/run-binding.js";
 import { verifyComputerConnection, type ComputerConnection } from "./connection.js";
+import { CollabDispatchVerifier, ComputerApprovalReplayFence } from "./dispatch-auth.js";
 import {
   COMPUTER_FRAME_BYTES, COMPUTER_HANDSHAKE_MS, COMPUTER_HEARTBEAT_MS,
   computerHello, computerInboundFrame, computerOutboundFrame, computerWsProofPayload,
@@ -47,6 +48,8 @@ export type ComputerConnectorResult =
 export interface ComputerConnectorOptions {
   connection: ComputerConnection;
   allowInsecureLoopback: boolean;
+  /** Independent Computer domain, default hara-computer, never inferred from a JWT. */
+  computerAudience?: string;
   detectRuntimes: (signal: AbortSignal) => Promise<ComputerRuntime[]>;
   /** Bind startup and later sends to the same private on-disk generation. */
   assertCurrent?: () => void;
@@ -55,6 +58,7 @@ export interface ComputerConnectorOptions {
   /** Local test seams, never supplied by a cloud frame. */
   wait?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
   random?: () => number;
+  dispatchFetch?: typeof fetch;
   handshakeMs?: number;
   heartbeatMs?: number;
   refreshMs?: number;
@@ -72,6 +76,7 @@ function frameText(data: RawData): string {
  * frame is checked, but C0 has no local execution/approval capability. */
 export class ComputerConnector {
   private running = false;
+  private readonly approvalReplayFence = new ComputerApprovalReplayFence();
   constructor(private readonly options: ComputerConnectorOptions) {}
 
   private notice(state: Parameters<NonNullable<ComputerConnectorOptions["onState"]>>[0]): void {
@@ -84,7 +89,7 @@ export class ComputerConnector {
     try {
       if (signal.aborted) return { state: "stopped" };
       let record: ComputerConnection;
-      try { record = await verifyComputerConnection(this.options.connection, this.options.allowInsecureLoopback); }
+      try { record = await verifyComputerConnection(this.options.connection, this.options.allowInsecureLoopback, this.options.computerAudience); }
       catch { return { state: "reconnect_required", reason: "credential_rejected" }; }
       const started = performance.now();
       let failures = 0;
@@ -138,6 +143,9 @@ export class ComputerConnector {
       let closer: ReturnType<typeof setTimeout> | undefined;
       let runtimes = initialRuntimes;
       let refreshInFlight: Promise<void> | undefined;
+      let dispatchInFlight: Promise<void> | undefined;
+      let dispatchTurnId: string | undefined;
+      let dispatchVerifier: CollabDispatchVerifier | undefined;
       let finishing = false;
       const stoppedResult = () => ({ state: "stopped" as const });
       const retryResult = () => ({ state: "retry" as const, stable: onlineAt !== undefined && performance.now() - onlineAt >= COMPUTER_HEARTBEAT_MS });
@@ -153,7 +161,7 @@ export class ComputerConnector {
         signal.removeEventListener("abort", abort);
         // Do not start a new discovery or socket while this connection's
         // bounded metadata probe is still unwinding.
-        void (refreshInFlight ?? Promise.resolve()).catch(() => undefined).then(() => resolve(result));
+        void Promise.allSettled([refreshInFlight, dispatchInFlight]).then(() => resolve(result));
       };
       const end = (result: SessionResult) => {
         if (finishing) return;
@@ -240,6 +248,12 @@ export class ComputerConnector {
             send(computerHello.parse({ protocolVersion: 1, type: "computer.hello", ...metadata,
               deviceCredential: record.deviceCredential, proofSignature }));
           } else if (stage === "welcome" && frame.type === "computer.welcome") {
+            // The signed computer_id is tied to this authenticated socket's
+            // welcome identity, not any future frame-supplied identifier.
+            dispatchVerifier = new CollabDispatchVerifier({
+              collabOrigin: record.collabOrigin, region: record.region, realmId: record.realmId,
+              computerId: frame.computerId, allowInsecureLoopback: this.options.allowInsecureLoopback,
+            }, this.options.dispatchFetch, this.approvalReplayFence);
             stage = "online"; onlineAt = performance.now(); clearTimeout(handshake);
             this.notice("online");
             if (frame.pendingTurns.length) this.notice("dispatch_not_admitted");
@@ -250,14 +264,34 @@ export class ComputerConnector {
           } else if (stage === "online" && frame.type === "turn.dispatch") {
             if (frame.realmId !== record.realmId || frame.audienceFloor.realmId !== record.realmId) throw new Error();
             this.notice("dispatch_not_admitted");
-            // No local Workspace/agent ownership binding or verified audience
-            // has been commissioned in C0. An identical dispatch on reconnect
-            // receives the same failure; no model, process or tool is started.
-            sendApplication({ protocolVersion: 1, type: "turn.failed", turnRunId: frame.turnRunId,
-              errorCode: "COMPUTER_EXECUTION_NOT_CONFIGURED", safeMessage: "Local execution is not configured for this computer." });
+            if (!dispatchVerifier) throw new Error();
+            // Only one bounded signature check per live session. Other
+            // frames are rejected rather than starting multiple fetches.
+            if (dispatchInFlight) {
+              if (frame.turnRunId === dispatchTurnId) return; // the original will return the receipt
+              sendApplication({ protocolVersion: 1, type: "turn.failed", turnRunId: frame.turnRunId,
+                errorCode: "COMPUTER_DISPATCH_BUSY", safeMessage: "Computer dispatch verification is busy." });
+              return;
+            }
+            const verifier = dispatchVerifier;
+            dispatchTurnId = frame.turnRunId;
+            dispatchInFlight = (async () => {
+              let verified = false;
+              try { await verifier.verifyTurn(frame, sessionAbort.signal); verified = true; }
+              catch { /* No signature error details, tokens, or remote content leave the device. */ }
+              if (!current() || !assertGeneration()) return;
+              // Even a valid Collab signature is NOT a local Host authorization.
+              // C0 deliberately starts zero models/tools/processes.
+              sendApplication({ protocolVersion: 1, type: "turn.failed", turnRunId: frame.turnRunId,
+                errorCode: verified ? "COMPUTER_EXECUTION_NOT_CONFIGURED" : "COMPUTER_DISPATCH_SIGNATURE_INVALID",
+                safeMessage: verified ? "Local execution is not configured for this computer." : "Computer dispatch signature was rejected." });
+            })().catch(() => end({ state: "failed", reason: "protocol_rejected" })).finally(() => {
+              dispatchInFlight = undefined; dispatchTurnId = undefined;
+            });
           } else if (stage === "online" && (frame.type === "turn.cancel" || frame.type === "approval.resolved")) {
-            // C0 cannot have an active or awaiting-approval run. No action
-            // may be taken on an unbound cancel/approval.
+            // C0 cannot have an active or awaiting-approval run. There is
+            // no local pending approval to pass to verifyApproval; neither
+            // an unbound signature nor an unbound cancel can take action.
             return;
           } else throw new Error();
         } catch { end({ state: "failed", reason: "protocol_rejected" }); }

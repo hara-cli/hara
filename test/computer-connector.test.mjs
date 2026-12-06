@@ -18,7 +18,7 @@ import { authorizeComputer } from "../dist/computer/authorize.js";
 import { ComputerConnector, computerReconnectDelay, probeComputerRuntimes } from "../dist/computer/connector.js";
 
 const fixtureIssuer = "https://account.example.test";
-const audience = "hara-computer-fixture";
+const audience = "hara-computer";
 const header = { protocolVersion: 1 };
 const env = { FIXTURE_TOKEN: "opaque-c0-fixture-credential", CONFIG_ECHO: "opaque-env-value" };
 const nativeRows = [
@@ -30,25 +30,25 @@ const nativeRows = [
 const hash = value => createHash("sha256").update(value, "utf8").digest("hex");
 const wireProof = (action, secret, challengeId, thumbprint) =>
   Buffer.from(["hara-computer-auth-v1", action, "CN", challengeId, hash(secret), thumbprint].join("\n"));
-async function signing() {
+async function signing(kid = "fixture-account-key") {
   const pair = await generateKeyPair("ES256", { extractable: true });
-  return { ...pair, jwk: { ...await exportJWK(pair.publicKey), kid: "fixture-account-key", alg: "ES256", use: "sig" } };
+  return { ...pair, jwk: { ...await exportJWK(pair.publicKey), kid, alg: "ES256", use: "sig" } };
 }
 function deviceKeys() {
   const k = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   const spki = k.publicKey.export({ format: "der", type: "spki" }).toString("base64url");
   return { ...k, spki, thumbprint: hash(spki), pkcs8: k.privateKey.export({ format: "der", type: "pkcs8" }).toString("base64url") };
 }
-async function issue(signer, spki, deviceId, realmId, overrides = {}) {
+async function issue(signer, spki, deviceId, realmId, overrides = {}, options = {}) {
   const now = Math.floor(Date.now() / 1000);
   return new SignJWT({
-    account_id: "account_fixture", account_region: "CN", hara_region: "CN", realm_id: realmId,
-    device_id: deviceId, device_kind: "COMPUTER", token_use: "device", credential_version: 1,
-    device_platform: "macos", device_public_key_spki: spki, public_key_thumbprint: hash(spki), device_key_sha256: hash(spki),
+    account_id: "account_fixture", hara_region: "CN", realm_id: realmId,
+    device_id: deviceId, device_kind: "computer", token_use: "computer", credential_version: 1,
+    device_platform: "macos", device_public_key_spki: spki, device_key_sha256: hash(spki),
     ...overrides,
   }).setProtectedHeader({ alg: "ES256", kid: signer.jwk.kid, typ: "JWT" })
-    .setIssuer(fixtureIssuer).setAudience(audience).setSubject("account_fixture")
-    .setIssuedAt(now).setJti(randomUUID()).setExpirationTime(now + 600).sign(signer.privateKey);
+    .setIssuer(options.issuer ?? fixtureIssuer).setAudience(options.audience ?? audience).setSubject("account_fixture")
+    .setIssuedAt(now).setJti(options.jti ?? randomUUID()).setExpirationTime(now + 600).sign(signer.privateKey);
 }
 async function connection(signer, collabOrigin, fields = {}) {
   const key = deviceKeys(), deviceId = randomUUID(), realmId = randomUUID();
@@ -230,16 +230,25 @@ test("connect rejects an unknown write result instead of retrying or storing cre
   assert.equal(calls, 1); assert.equal(store.snapshot(), null);
 });
 
-async function mockWs(t) {
-  const wss = new WebSocketServer({ host: "127.0.0.1", port: 0, perMessageDeflate: false, maxPayload: 262144 });
-  await once(wss, "listening");
+async function mockWs(t, getJwks) {
+  const server = createServer((req, res) => {
+    if (getJwks && req.method === "GET" && req.url === "/.well-known/hara-collab-jwks.json") {
+      assert.equal(req.headers.authorization, undefined);
+      assert.equal(req.headers.cookie, undefined);
+      res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(getJwks()));
+    } else res.writeHead(404).end();
+  });
+  const wss = new WebSocketServer({ server, perMessageDeflate: false, maxPayload: 262144 });
+  server.listen(0, "127.0.0.1"); await once(server, "listening");
   t.after(async () => {
     for (const ws of wss.clients) ws.terminate();
     await new Promise(resolve => wss.close(resolve));
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
   });
-  return { wss, origin: "http://127.0.0.1:" + wss.address().port };
+  return { wss, origin: "http://127.0.0.1:" + server.address().port };
 }
-function acceptHello(ws, req, record, signer, onMessage) {
+function acceptHello(ws, req, record, signer, onMessage, computerId = randomUUID()) {
   assert.equal(req.url, "/v1/computers/ws");
   assert.equal(req.headers.origin, undefined);
   assert.equal(req.headers["sec-websocket-protocol"], undefined);
@@ -252,37 +261,57 @@ function acceptHello(ws, req, record, signer, onMessage) {
     if (!accepted) {
       assert.equal(frame.type, "computer.hello");
       const payload = (await jwtVerify(frame.deviceCredential, signer.publicKey, { issuer: fixtureIssuer, audience, algorithms: ["ES256"] })).payload;
-      assert.equal(payload.device_kind, "COMPUTER");
+      assert.equal(payload.device_kind, "computer");
+      assert.equal(payload.token_use, "computer");
+      assert.equal(payload.aud, audience);
       assert.equal(payload.realm_id, record.realmId);
       assert.equal(verify("sha256", Buffer.from(["hara-computer-ws-v1", record.deviceId, record.realmId, nonce].join("\n")),
         createPublicKey({ key: Buffer.from(record.publicKeySpki, "base64url"), format: "der", type: "spki" }),
         Buffer.from(frame.proofSignature, "base64url")), true);
       accepted = true;
-      ws.send(JSON.stringify({ ...header, type: "computer.welcome", computerId: randomUUID(), heartbeatIntervalMs: 25000, pendingTurns: [] }));
+      ws.send(JSON.stringify({ ...header, type: "computer.welcome", computerId, heartbeatIntervalMs: 25000, pendingTurns: [] }));
       onMessage(frame);
     } else onMessage(frame);
   });
 }
 
-test("mock WSS: challenge/hello/welcome, safe capability refresh, heartbeat, closed dispatch and 4403 terminal", { timeout: 8_000 }, async t => {
-  const { wss, origin } = await mockWs(t), signer = await signing();
+test("mock WSS: domain-bound hello, pinned Dispatch JWKS, safe failure, heartbeat and 4403 terminal", { timeout: 8_000 }, async t => {
+  const signer = await signing(), dispatch = await signing("fixture-collab-dispatch");
+  let jwksReads = 0;
+  const { wss, origin } = await mockWs(t, () => { jwksReads++; return { keys: [dispatch.jwk] }; });
   const record = await connection(signer, origin, { label: "opaque-c0-fixture-credential /Users/synthetic/private-path" });
-  const states = [], frames = [], waits = [], turnId = randomUUID();
-  let connections = 0, refresh = 0, sentDispatch = false;
+  const computerId = randomUUID(), turnId = randomUUID(), invalidId = randomUUID();
+  const states = [], frames = [], waits = [];
+  let connections = 0, refresh = 0, sentDispatch = false, sentInvalid = false;
+  const valid = { ...header, type: "turn.dispatch", turnRunId: turnId, realmId: record.realmId,
+    channelId: randomUUID(), channelKind: "DM", triggerMessageId: randomUUID(), agentId: randomUUID(),
+    runtimeId: "agy", model: "default", permissionTier: "FULL_PROTECTED", actorPrincipalId: "human:fixture",
+    audienceFloor: { realmId: record.realmId, principalIds: ["human:fixture"], signedToken: "" },
+    prompt: "DO_NOT_EXECUTE_SYNTHETIC", recentMessages: [] };
+  const now = Math.floor(Date.now() / 1000);
+  const signed = async (frame, privateKey) => new SignJWT({
+    hara_region: "CN", realm_id: record.realmId, channel_id: frame.channelId, channel_kind: frame.channelKind,
+    computer_id: computerId, actor_principal_id: frame.actorPrincipalId, permission_tier: frame.permissionTier,
+    audience_principals_sha256: hash(frame.audienceFloor.principalIds.slice().sort().join("\n")),
+  }).setProtectedHeader({ alg: "ES256", typ: "hara-audience-floor+jwt", kid: dispatch.jwk.kid })
+    .setIssuer(origin).setAudience("hara-computer-turn").setSubject(frame.agentId).setJti(frame.turnRunId)
+    .setIssuedAt(now).setExpirationTime(now + 300).sign(privateKey);
+  valid.audienceFloor.signedToken = await signed(valid, dispatch.privateKey);
+  const wrong = { ...valid, turnRunId: invalidId, audienceFloor: { ...valid.audienceFloor } };
+  wrong.audienceFloor.signedToken = await signed(wrong, signer.privateKey); // Account key is never a Dispatch key
   wss.on("connection", (ws, req) => {
     connections++;
     acceptHello(ws, req, record, signer, frame => {
       frames.push(frame);
       if (frame.type === "computer.heartbeat" && !sentDispatch) {
-        sentDispatch = true;
-        ws.send(JSON.stringify({ ...header, type: "turn.dispatch", turnRunId: turnId, realmId: record.realmId,
-          channelId: randomUUID(), channelKind: "DM", triggerMessageId: randomUUID(), agentId: randomUUID(),
-          runtimeId: "agy", model: "default", permissionTier: "FULL_PROTECTED", actorPrincipalId: "human:fixture",
-          audienceFloor: { realmId: record.realmId, principalIds: ["human:fixture"], signedToken: "synthetic-not-authority" },
-          prompt: "DO_NOT_EXECUTE_SYNTHETIC", recentMessages: [] }));
+        sentDispatch = true; ws.send(JSON.stringify(valid));
       }
-      if (frames.some(f => f.type === "turn.failed") && frames.some(f => f.type === "computer.capabilities")) ws.close(4403, "revoked");
-    });
+      if (frame.type === "turn.failed" && frame.turnRunId === turnId && !sentInvalid) {
+        sentInvalid = true; ws.send(JSON.stringify(wrong));
+      }
+      if (frames.some(f => f.type === "turn.failed" && f.turnRunId === invalidId)
+        && frames.some(f => f.type === "computer.capabilities")) ws.close(4403, "revoked");
+    }, computerId);
   });
   const connector = new ComputerConnector({
     connection: record, allowInsecureLoopback: true, environment: env, onState: state => states.push(state),
@@ -292,6 +321,7 @@ test("mock WSS: challenge/hello/welcome, safe capability refresh, heartbeat, clo
   const outcome = await connector.run(new AbortController().signal);
   assert.deepEqual(outcome, { state: "reconnect_required", reason: "device_revoked" });
   assert.equal(connections, 1); assert.deepEqual(waits, []);
+  assert.equal(jwksReads, 1); // same pinned key set, not an Account key or URL from a frame
   assert.ok(states.includes("online") && states.includes("dispatch_not_admitted"));
   const hello = frames.find(frame => frame.type === "computer.hello");
   assert.equal(hello.label.includes("opaque-c0-fixture-credential"), false);
@@ -299,9 +329,14 @@ test("mock WSS: challenge/hello/welcome, safe capability refresh, heartbeat, clo
   assert.deepEqual(hello.detectedRuntimes, nativeRows);
   assert.ok(frames.some(f => f.type === "computer.heartbeat" && f.activeTurnRunIds.length === 0));
   assert.ok(frames.some(f => f.type === "computer.capabilities" && f.workspaceLabels.length === 0 && f.detectedRuntimes[0].version === "1.5.26"));
-  assert.deepEqual(frames.find(f => f.type === "turn.failed"), { ...header, type: "turn.failed", turnRunId: turnId,
-    errorCode: "COMPUTER_EXECUTION_NOT_CONFIGURED", safeMessage: "Local execution is not configured for this computer." });
+  assert.deepEqual(frames.find(f => f.type === "turn.failed" && f.turnRunId === turnId),
+    { ...header, type: "turn.failed", turnRunId: turnId, errorCode: "COMPUTER_EXECUTION_NOT_CONFIGURED",
+      safeMessage: "Local execution is not configured for this computer." });
+  assert.deepEqual(frames.find(f => f.type === "turn.failed" && f.turnRunId === invalidId),
+    { ...header, type: "turn.failed", turnRunId: invalidId, errorCode: "COMPUTER_DISPATCH_SIGNATURE_INVALID",
+      safeMessage: "Computer dispatch signature was rejected." });
   assert.equal(JSON.stringify(frames).includes("DO_NOT_EXECUTE_SYNTHETIC"), false);
+  assert.equal(JSON.stringify(frames).includes(valid.audienceFloor.signedToken), false);
 });
 
 test("mock WSS: network close backs off; 4401 prohibits reconnection", { timeout: 8_000 }, async t => {
@@ -409,4 +444,34 @@ test("signed but wrong-device-kind credential is rejected before discovery and n
     detectRuntimes: async () => { probes++; return []; } }).run(new AbortController().signal);
   assert.deepEqual(result, { state: "reconnect_required", reason: "credential_rejected" });
   assert.equal(probes, 0);
+});
+
+test("Computer credential audience is a separate explicit pin, not a value chosen by the saved token", async () => {
+  const signer = await signing("account:fixture"), record = await connection(signer, "http://127.0.0.1:7300");
+  const cases = [
+    [{ token_use: "device", device_kind: "desktop" }, { audience: "hara-relay" }],
+    [{ token_use: "device" }, {}],
+    [{ device_kind: "COMPUTER" }, {}],
+    [{ realm_id: undefined }, {}],
+    [{}, { audience: "hara-relay" }],
+    [{}, { audience: ["hara-relay", "hara-computer"] }],
+    [{}, { jti: "not-a-uuid" }],
+  ];
+  for (const [claims, options] of cases) {
+    const token = await issue(signer, record.publicKeySpki, record.deviceId, record.realmId, claims, options);
+    await assert.rejects(verifyComputerConnection({ ...record, deviceCredential: token,
+      expiresAt: JSON.parse(Buffer.from(token.split(".")[1], "base64url")).exp * 1000 }, true), /COMPUTER_CREDENTIAL_INVALID/);
+  }
+  const custom = "computer-fixture-custom";
+  const token = await issue(signer, record.publicKeySpki, record.deviceId, record.realmId, {}, { audience: custom });
+  const candidate = { ...record, audience: custom, deviceCredential: token,
+    expiresAt: JSON.parse(Buffer.from(token.split(".")[1], "base64url")).exp * 1000 };
+  await assert.rejects(verifyComputerConnection(candidate, true), /COMPUTER_CREDENTIAL_INVALID/);
+  assert.equal((await verifyComputerConnection(candidate, true, custom)).audience, custom);
+  await assert.rejects(verifyComputerConnection(candidate, true, "hara-relay"), /COMPUTER_CREDENTIAL_INVALID/);
+  const localToken = await issue(signer, record.publicKeySpki, record.deviceId, record.realmId, {}, { issuer: record.accountOrigin });
+  const local = { ...record, issuer: record.accountOrigin, deviceCredential: localToken,
+    expiresAt: JSON.parse(Buffer.from(localToken.split(".")[1], "base64url")).exp * 1000 };
+  assert.equal((await verifyComputerConnection(local, true)).issuer, record.accountOrigin);
+  await assert.rejects(verifyComputerConnection(local, false), /COMPUTER_CREDENTIAL_INVALID/);
 });

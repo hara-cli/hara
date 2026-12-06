@@ -9,11 +9,11 @@ import {
   type PrivateStateFileBinding,
 } from "../security/private-state.js";
 import { effectiveHomeDir } from "../runtime.js";
-import { base64url, computerHttpOrigin, computerPlatform, computerRegion, hashHex, readComputerPrivateKey, sha256, uuid } from "./protocol.js";
+import { base64url, computerCredentialAudience, computerHttpOrigin, computerPlatform, computerRegion, hashHex, readComputerPrivateKey, sha256, uuid } from "./protocol.js";
 
 const signingJwk = z.object({
   kty: z.literal("EC"), crv: z.literal("P-256"), x: base64url(43, 43), y: base64url(43, 43),
-  kid: z.string().regex(/^[A-Za-z0-9._-]{1,128}$/), alg: z.literal("ES256").optional(),
+  kid: z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/), alg: z.literal("ES256").optional(),
   use: z.literal("sig").optional(),
 }).strict();
 
@@ -24,7 +24,7 @@ const connectionSchema = z.object({
   issuer: z.string().max(2048), audience: z.string().min(1).max(160),
   verificationKey: signingJwk,
   deviceCredential: z.string().min(20).max(16_384), expiresAt: z.number().int().safe().positive(),
-  publicKeySpki: base64url(80, 256), publicKeyThumbprint: hashHex, privateKeyPkcs8: base64url(80, 512),
+  publicKeySpki: base64url(80, 2048), publicKeyThumbprint: hashHex, privateKeyPkcs8: base64url(80, 512),
   label: z.string().min(1).max(120).refine(value => !/[\u0000-\u001f\u007f]/u.test(value)),
   platform: computerPlatform,
 }).strict();
@@ -32,13 +32,17 @@ const connectionSchema = z.object({
 export type ComputerConnection = z.infer<typeof connectionSchema>;
 export const computerPublicJwk = signingJwk;
 
-function trustedIssuer(value: string): string {
+function trustedIssuer(value: string, accountOrigin: string, allowInsecureLoopback: boolean): string {
   const url = new URL(value);
-  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) throw new Error("COMPUTER_CREDENTIAL_INVALID");
+  const local = allowInsecureLoopback && url.protocol === "http:" && url.origin === accountOrigin
+    && ["localhost", "127.0.0.1"].includes(url.hostname) && url.pathname === "/";
+  if ((url.protocol !== "https:" && !local) || url.username || url.password || url.search || url.hash) {
+    throw new Error("COMPUTER_CREDENTIAL_INVALID");
+  }
   return value;
 }
 
-export async function verifyComputerConnection(value: unknown, allowInsecureLoopback: boolean): Promise<ComputerConnection> {
+export async function verifyComputerConnection(value: unknown, allowInsecureLoopback: boolean, expectedAudience?: string): Promise<ComputerConnection> {
   try {
     const record = connectionSchema.parse(value);
     const accountOrigin = computerHttpOrigin(record.accountOrigin, allowInsecureLoopback);
@@ -48,23 +52,26 @@ export async function verifyComputerConnection(value: unknown, allowInsecureLoop
       || (accountOrigin.startsWith("http:") && !["localhost", "127.0.0.1"].includes(new URL(collabOrigin).hostname))) {
       throw new Error();
     }
-    trustedIssuer(record.issuer);
+    const audience = computerCredentialAudience(expectedAudience);
+    if (record.audience !== audience) throw new Error();
+    trustedIssuer(record.issuer, accountOrigin, allowInsecureLoopback);
     readComputerPrivateKey(record.privateKeyPkcs8, record.publicKeySpki);
     const identity = await jwtVerify(record.deviceCredential, createLocalJWKSet({ keys: [record.verificationKey] }), {
-      issuer: record.issuer, audience: record.audience, algorithms: ["ES256"], typ: "JWT",
-      requiredClaims: ["sub", "iat", "exp", "jti", "account_id", "device_id", "realm_id",
-        "account_region", "hara_region", "device_kind", "credential_version", "device_platform",
-        "device_public_key_spki", "public_key_thumbprint", "device_key_sha256", "token_use"],
+      issuer: record.issuer, audience, algorithms: ["ES256"], typ: "JWT",
+      requiredClaims: ["iss", "aud", "sub", "iat", "exp", "jti", "account_id", "device_id", "realm_id",
+        "hara_region", "device_kind", "credential_version", "device_platform", "device_public_key_spki",
+        "device_key_sha256", "token_use"],
     });
     const claims = identity.payload;
-    if (identity.protectedHeader.kid !== record.verificationKey.kid || claims.sub !== claims.account_id
-      || typeof claims.account_id !== "string" || !claims.account_id || claims.account_id.length > 160
-      || claims.account_region !== record.region || claims.hara_region !== record.region
-      || claims.device_kind !== "COMPUTER" || claims.token_use !== "device"
+    if (identity.protectedHeader.kid !== record.verificationKey.kid || identity.protectedHeader.alg !== "ES256"
+      || identity.protectedHeader.typ !== "JWT" || Object.keys(identity.protectedHeader).length !== 3
+      || claims.aud !== audience || !uuid.safeParse(claims.jti).success || claims.sub !== claims.account_id
+      || typeof claims.account_id !== "string" || !claims.account_id || claims.account_id.length > 160 || /\s/u.test(claims.account_id)
+      || claims.hara_region !== record.region
+      || claims.device_kind !== "computer" || claims.token_use !== "computer"
       || claims.realm_id !== record.realmId || claims.device_id !== record.deviceId
       || claims.device_platform !== record.platform
       || claims.device_public_key_spki !== record.publicKeySpki
-      || claims.public_key_thumbprint !== record.publicKeyThumbprint
       || claims.device_key_sha256 !== record.publicKeyThumbprint
       || sha256(record.publicKeySpki) !== record.publicKeyThumbprint
       || !Number.isSafeInteger(claims.credential_version) || Number(claims.credential_version) < 1
