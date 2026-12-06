@@ -136,16 +136,24 @@ export async function mainComputerCli(args: string[]): Promise<void> {
     store.assertCurrent(saved.text);
     lease.assertCurrent();
     if (selection) {
-      workspace = await prepareComputerWorkspaceHost(store, selection, lease);
+      const allowRemoteExecution = start.requestedMaxTier !== undefined;
+      workspace = await prepareComputerWorkspaceHost(store, selection, lease, {
+        allowRemoteExecution,
+        maxTier: start.requestedMaxTier,
+      });
       abort.signal.throwIfAborted();
-      console.log("Local Workspace selected. Remote execution remains disabled.");
-      if (start.requestedMaxTier) console.log("Requested local ceiling: " + start.requestedMaxTier + "; no execution capability is configured.");
+      if (allowRemoteExecution && start.requestedMaxTier) {
+        console.log("Local Workspace selected with controlled remote execution (max tier: " + start.requestedMaxTier + ").");
+      } else {
+        console.log("Local Workspace selected. Remote execution remains disabled.");
+      }
     }
     const probeHome = store.probeHome();
     const connector = new ComputerConnector({
       connection: saved.record, allowInsecureLoopback,
       computerAudience: audience,
       requestedMaxTier: start.requestedMaxTier,
+      turnExecutor: workspace?.turnExecutor,
       assertCurrent: () => { store.assertCurrent(saved.text); lease.assertCurrent(); workspace?.assertCurrent(); },
       detectRuntimes: signal => probeComputerRuntimes({ home: probeHome, probeHome, path: process.env.PATH, signal }),
       onState: state => {

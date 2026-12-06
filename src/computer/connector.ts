@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { WebSocket, type RawData } from "ws";
 import { HARA_RUNTIME_VERSION } from "../version.js";
@@ -13,8 +14,20 @@ import {
   computerWsUrl, helloMetadata, p256Signature, readComputerPrivateKey, redactOutboundPayload,
   runtimeRows, type ComputerOutboundFrame, type ComputerRuntime,
 } from "./protocol.js";
+import {
+  resolveEffectiveLocalTier,
+  type ComputerApprovalPrompt,
+  type ComputerTurnExecutor,
+  type ComputerTurnProgressEvent,
+} from "./turn-executor.js";
 
 const nativeIds = ["agy", "claude", "codex"] as const;
+const MAX_TURN_HISTORY = 512;
+const MAX_CONCURRENT_TURNS = 4;
+const DEFAULT_PROGRESS_THROTTLE_MS = 250;
+const DEFAULT_APPROVAL_TTL_MS = 120_000;
+const MIN_APPROVAL_TTL_MS = 50;
+const MAX_APPROVAL_TTL_MS = 300_000;
 
 /** Same fingerprinted, isolated --version discovery as the Step 1 installer.
  * No new source registration, model request, Keychain or login state mutation.
@@ -54,8 +67,10 @@ export interface ComputerConnectorOptions {
   detectRuntimes: (signal: AbortSignal) => Promise<ComputerRuntime[]>;
   /** Bind startup and later sends to the same private on-disk generation. */
   assertCurrent?: () => void;
-  /** Local argv/lease-derived rejection ceiling, never a tool grant. */
+  /** Local argv/lease-derived rejection ceiling, never a tool grant by itself. */
   requestedMaxTier?: ComputerLocalMaxTier;
+  /** Optional controlled turn executor; requires requestedMaxTier + assertCurrent. */
+  turnExecutor?: ComputerTurnExecutor;
   onState?: (state: "connecting" | "online" | "retrying" | "dispatch_not_admitted") => void;
   environment?: NodeJS.ProcessEnv;
   /** Local test seams, never supplied by a cloud frame. */
@@ -65,9 +80,31 @@ export interface ComputerConnectorOptions {
   handshakeMs?: number;
   heartbeatMs?: number;
   refreshMs?: number;
+  progressThrottleMs?: number;
 }
 
 type SessionResult = ComputerConnectorResult | { state: "retry"; stable: boolean };
+type TerminalTurnFrame = Extract<ComputerOutboundFrame, { type: "turn.completed" | "turn.failed" }>;
+
+interface ActiveTurn {
+  readonly turnRunId: string;
+  readonly abort: AbortController;
+  readonly startedAt: number;
+  progressSeq: number;
+  lastProgressAt: number;
+  lastStage?: ComputerTurnProgressEvent["stage"];
+  promise: Promise<void>;
+}
+
+interface PendingLocalApproval {
+  readonly approvalId: string;
+  readonly turnRunId: string;
+  readonly expiresAtMs: number;
+  readonly timer: ReturnType<typeof setTimeout>;
+  verifying: boolean;
+  settled: boolean;
+  readonly settle: (decision: "APPROVE" | "DECLINE") => void;
+}
 
 function frameText(data: RawData): string {
   const bytes = Array.isArray(data) ? Buffer.concat(data) : Buffer.isBuffer(data) ? data : Buffer.from(data);
@@ -75,21 +112,49 @@ function frameText(data: RawData): string {
   return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 }
 
-/** A single outbound client, not a listener or remote shell. The local ceiling
- * can reject a dispatch; it cannot create an execution/approval capability. */
+function cleanBoundedLine(raw: string, maxLength: number, fallback: string): string {
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f]+/gu, " ").trim();
+  if (!cleaned) return fallback;
+  return cleaned.length > maxLength ? cleaned.slice(0, maxLength) : cleaned;
+}
+
+function cleanErrorCode(raw: string): string {
+  return /^[A-Z][A-Z0-9_]{0,79}$/.test(raw) ? raw : "COMPUTER_TURN_EXECUTION_FAILED";
+}
+
+/** A single outbound client, not a listener or remote shell. Without an
+ * explicit local turnExecutor + requestedMaxTier + assertCurrent, all remote
+ * turns fail closed with COMPUTER_EXECUTION_NOT_CONFIGURED. */
 export class ComputerConnector {
   private running = false;
   private readonly approvalReplayFence = new ComputerApprovalReplayFence();
+  private readonly completedTurns = new Map<string, TerminalTurnFrame>();
   private readonly requestedMaxTier: ComputerLocalMaxTier | undefined;
   private readonly assertLocalCurrent: (() => void) | undefined;
+  private readonly turnExecutor: ComputerTurnExecutor | undefined;
+
   constructor(private readonly options: ComputerConnectorOptions) {
     const parsed = computerLocalMaxTier.optional().safeParse(options.requestedMaxTier);
-    if (!parsed.success || (parsed.data !== undefined && typeof options.assertCurrent !== "function")) {
+    if (
+      !parsed.success
+      || (parsed.data !== undefined && typeof options.assertCurrent !== "function")
+      || (options.turnExecutor !== undefined && (parsed.data === undefined || typeof options.assertCurrent !== "function"))
+    ) {
       throw new Error("COMPUTER_ARGUMENTS_INVALID");
     }
     // Snapshot the local ceiling once for this connector generation.
     this.requestedMaxTier = parsed.data;
     this.assertLocalCurrent = options.assertCurrent;
+    this.turnExecutor = options.turnExecutor;
+  }
+
+  private rememberTerminalTurn(turnRunId: string, frame: TerminalTurnFrame): void {
+    if (this.completedTurns.has(turnRunId)) this.completedTurns.delete(turnRunId);
+    else if (this.completedTurns.size >= MAX_TURN_HISTORY) {
+      const oldest = this.completedTurns.keys().next().value;
+      if (oldest !== undefined) this.completedTurns.delete(oldest);
+    }
+    this.completedTurns.set(turnRunId, frame);
   }
 
   private notice(state: Parameters<NonNullable<ComputerConnectorOptions["onState"]>>[0]): void {
@@ -159,26 +224,51 @@ export class ComputerConnector {
       let dispatchInFlight: Promise<void> | undefined;
       let dispatchTurnId: string | undefined;
       let dispatchVerifier: CollabDispatchVerifier | undefined;
+      const activeTurns = new Map<string, ActiveTurn>();
+      const pendingApprovals = new Map<string, PendingLocalApproval>();
+      const auxiliaryTasks = new Set<Promise<void>>();
       let finishing = false;
+      const progressThrottleMs = this.options.progressThrottleMs ?? DEFAULT_PROGRESS_THROTTLE_MS;
       const stoppedResult = () => ({ state: "stopped" as const });
       const retryResult = () => ({ state: "retry" as const, stable: onlineAt !== undefined && performance.now() - onlineAt >= COMPUTER_HEARTBEAT_MS });
+
       function current(): boolean {
         return !finishing && stage !== "closed" && !sessionAbort.signal.aborted && socket.readyState === WebSocket.OPEN;
       }
+
+      const declinePendingApprovals = (turnRunId?: string) => {
+        for (const [id, entry] of [...pendingApprovals.entries()]) {
+          if (turnRunId !== undefined && entry.turnRunId !== turnRunId) continue;
+          pendingApprovals.delete(id);
+          clearTimeout(entry.timer);
+          entry.settle("DECLINE");
+        }
+      };
+
+      const abortAllActiveTurns = () => {
+        declinePendingApprovals();
+        for (const active of activeTurns.values()) {
+          active.abort.abort();
+        }
+      };
+
       const finish = (result: SessionResult) => {
         if (finishing) return;
         finishing = true; stage = "closed";
+        abortAllActiveTurns();
         sessionAbort.abort();
         clearTimeout(handshake); clearTimeout(expiry); clearTimeout(closer);
         clearInterval(heartbeat); clearInterval(refresh);
         signal.removeEventListener("abort", abort);
-        // Do not start a new discovery or socket while this connection's
-        // bounded metadata probe is still unwinding.
-        void Promise.allSettled([refreshInFlight, dispatchInFlight]).then(() => resolve(result));
+        // Drain all active turns, approval checks, and probes before releasing the session.
+        const activePromises = [...activeTurns.values()].map(active => active.promise);
+        void Promise.allSettled([refreshInFlight, dispatchInFlight, ...activePromises, ...auxiliaryTasks])
+          .then(() => resolve(result));
       };
       const end = (result: SessionResult) => {
         if (finishing) return;
         terminal ??= result;
+        abortAllActiveTurns();
         sessionAbort.abort();
         if (socket.readyState === WebSocket.CLOSED) { finish(terminal); return; }
         try { socket.terminate(); } catch { /* close event or terminal stop below */ }
@@ -200,18 +290,30 @@ export class ComputerConnector {
         }
         socket.send(bytes, error => { if (error && !finishing) end(retryResult()); });
       };
-      const sendApplication = (frame: ComputerOutboundFrame) => {
+      const projectApplication = <T extends ComputerOutboundFrame>(frame: T): T => {
         const projected = computerOutboundFrame.parse(redact(frame));
         // Redaction is never permitted to retarget a correlated response.
         if ("turnRunId" in frame && (!("turnRunId" in projected) || projected.turnRunId !== frame.turnRunId)) {
           throw new Error("COMPUTER_OUTBOUND_INVALID");
         }
+        if ("approvalId" in frame && (!("approvalId" in projected) || projected.approvalId !== frame.approvalId)) {
+          throw new Error("COMPUTER_OUTBOUND_INVALID");
+        }
+        return projected as T;
+      };
+      const sendApplication = (frame: ComputerOutboundFrame) => {
+        const projected = projectApplication(frame);
         send(projected);
+        return projected;
       };
       const beat = () => {
         try {
-          sendApplication({ protocolVersion: 1, type: "computer.heartbeat", activeTurnRunIds: [],
-            uptimeMs: Math.max(0, Math.floor(performance.now() - started)) });
+          sendApplication({
+            protocolVersion: 1,
+            type: "computer.heartbeat",
+            activeTurnRunIds: [...activeTurns.keys()].slice(0, 128),
+            uptimeMs: Math.max(0, Math.floor(performance.now() - started)),
+          });
         } catch { end({ state: "failed", reason: "protocol_rejected" }); }
       };
       const refreshCapabilities = () => {
@@ -224,6 +326,10 @@ export class ComputerConnector {
             runtimes = next;
           } catch { /* no stale/unverified expansion of capabilities */ }
         })().finally(() => { refreshInFlight = undefined; });
+      };
+      const trackAux = (promise: Promise<void>) => {
+        auxiliaryTasks.add(promise);
+        void promise.finally(() => auxiliaryTasks.delete(promise));
       };
       socket.on("error", (error: Error) => {
         if (finishing || terminal) return;
@@ -269,44 +375,252 @@ export class ComputerConnector {
             }, this.options.dispatchFetch, this.approvalReplayFence);
             stage = "online"; onlineAt = performance.now(); clearTimeout(handshake);
             this.notice("online");
-            if (frame.pendingTurns.length) this.notice("dispatch_not_admitted");
+            if (frame.pendingTurns.length && !this.turnExecutor) this.notice("dispatch_not_admitted");
             // Allow the server to settle the welcome transaction before
             // the first heartbeat; the wire interval is always 25 seconds.
             heartbeat = setInterval(beat, this.options.heartbeatMs ?? COMPUTER_HEARTBEAT_MS);
             refresh = setInterval(refreshCapabilities, this.options.refreshMs ?? 120_000);
           } else if (stage === "online" && frame.type === "turn.dispatch") {
             if (frame.realmId !== record.realmId || frame.audienceFloor.realmId !== record.realmId) throw new Error();
-            this.notice("dispatch_not_admitted");
             if (!dispatchVerifier) throw new Error();
-            // Only one bounded signature check per live session. Other
-            // frames are rejected rather than starting multiple fetches.
-            if (dispatchInFlight) {
-              if (frame.turnRunId === dispatchTurnId) return; // the original will return the receipt
+            const verifier = dispatchVerifier;
+            const executor = this.turnExecutor;
+            if (!executor) {
+              this.notice("dispatch_not_admitted");
+              // Only one bounded signature check per live session when unconfigured.
+              if (dispatchInFlight) {
+                if (frame.turnRunId === dispatchTurnId) return;
+                sendApplication({ protocolVersion: 1, type: "turn.failed", turnRunId: frame.turnRunId,
+                  errorCode: "COMPUTER_DISPATCH_BUSY", safeMessage: "Computer dispatch verification is busy." });
+                return;
+              }
+              dispatchTurnId = frame.turnRunId;
+              dispatchInFlight = (async () => {
+                let verified = false;
+                try { await verifier.verifyTurn(frame, sessionAbort.signal); verified = true; }
+                catch { /* No signature error details, tokens, or remote content leave the device. */ }
+                if (!current() || !assertGeneration()) return;
+                const refusal = verified ? computerLocalAdmissionRefusal(this.requestedMaxTier, frame.permissionTier)
+                  : { errorCode: "COMPUTER_DISPATCH_SIGNATURE_INVALID", safeMessage: "Computer dispatch signature was rejected." };
+                sendApplication({ protocolVersion: 1, type: "turn.failed", turnRunId: frame.turnRunId, ...refusal });
+              })().catch(() => end({ state: "failed", reason: "protocol_rejected" })).finally(() => {
+                dispatchInFlight = undefined; dispatchTurnId = undefined;
+              });
+              return;
+            }
+
+            // Controlled execution path (explicit --workspace + --allow-remote-execution).
+            if (activeTurns.has(frame.turnRunId)) {
+              // Idempotent: in-flight turn already owns this turnRunId.
+              return;
+            }
+            const cached = this.completedTurns.get(frame.turnRunId);
+            if (cached) {
+              trackAux((async () => {
+                let verified = false;
+                try { await verifier.verifyTurn(frame, sessionAbort.signal); verified = true; }
+                catch { /* reject unverified replay */ }
+                if (!current() || !assertGeneration()) return;
+                if (!verified) {
+                  sendApplication({ protocolVersion: 1, type: "turn.failed", turnRunId: frame.turnRunId,
+                    errorCode: "COMPUTER_DISPATCH_SIGNATURE_INVALID", safeMessage: "Computer dispatch signature was rejected." });
+                  return;
+                }
+                sendApplication(cached);
+              })().catch(() => end({ state: "failed", reason: "protocol_rejected" })));
+              return;
+            }
+            if (activeTurns.size >= MAX_CONCURRENT_TURNS) {
               sendApplication({ protocolVersion: 1, type: "turn.failed", turnRunId: frame.turnRunId,
-                errorCode: "COMPUTER_DISPATCH_BUSY", safeMessage: "Computer dispatch verification is busy." });
+                errorCode: "COMPUTER_DISPATCH_BUSY", safeMessage: "Computer is busy with active turns." });
+              return;
+            }
+
+            const turnAbort = new AbortController();
+            const active: ActiveTurn = {
+              turnRunId: frame.turnRunId,
+              abort: turnAbort,
+              startedAt: performance.now(),
+              progressSeq: 0,
+              lastProgressAt: 0,
+              promise: Promise.resolve(),
+            };
+            activeTurns.set(frame.turnRunId, active);
+
+            const emitProgress = (event: ComputerTurnProgressEvent) => {
+              if (!current() || turnAbort.signal.aborted) return;
+              const now = performance.now();
+              if (
+                active.progressSeq > 0
+                && event.stage !== "starting"
+                && event.stage === active.lastStage
+                && now - active.lastProgressAt < progressThrottleMs
+              ) {
+                return;
+              }
+              active.progressSeq += 1;
+              active.lastProgressAt = now;
+              active.lastStage = event.stage;
+              try {
+                sendApplication({
+                  protocolVersion: 1,
+                  type: "turn.progress",
+                  turnRunId: frame.turnRunId,
+                  seq: active.progressSeq,
+                  stage: event.stage,
+                  ...(event.toolKind ? { toolKind: event.toolKind } : {}),
+                  summary: cleanBoundedLine(event.summary, 200, "Working"),
+                  elapsedMs: Math.max(0, Math.floor(now - active.startedAt)),
+                });
+              } catch { /* redaction/frame guard failure must not leak raw data */ }
+            };
+
+            const requestApproval = (prompt: ComputerApprovalPrompt): Promise<"APPROVE" | "DECLINE"> => {
+              if (!current() || turnAbort.signal.aborted || !assertGeneration()) {
+                return Promise.resolve("DECLINE");
+              }
+              const approvalId = randomUUID();
+              const ttlMs = Math.min(MAX_APPROVAL_TTL_MS, Math.max(MIN_APPROVAL_TTL_MS, Math.floor(prompt.ttlMs ?? DEFAULT_APPROVAL_TTL_MS)));
+              const expiresAtMs = Date.now() + ttlMs;
+              const expiresAt = new Date(expiresAtMs).toISOString();
+              return new Promise<"APPROVE" | "DECLINE">(resolveApproval => {
+                let entry: PendingLocalApproval;
+                const settle = (decision: "APPROVE" | "DECLINE") => {
+                  if (entry.settled) return;
+                  entry.settled = true;
+                  clearTimeout(entry.timer);
+                  pendingApprovals.delete(approvalId);
+                  resolveApproval(decision);
+                };
+                const timer = setTimeout(() => settle("DECLINE"), ttlMs);
+                entry = {
+                  approvalId,
+                  turnRunId: frame.turnRunId,
+                  expiresAtMs,
+                  timer,
+                  verifying: false,
+                  settled: false,
+                  settle,
+                };
+                pendingApprovals.set(approvalId, entry);
+                try {
+                  sendApplication({
+                    protocolVersion: 1,
+                    type: "turn.approval_request",
+                    approvalId,
+                    turnRunId: frame.turnRunId,
+                    kind: prompt.kind,
+                    title: cleanBoundedLine(prompt.title, 160, "Approval required"),
+                    safeSummary: cleanBoundedLine(prompt.safeSummary, 200, "Local action requires approval."),
+                    ...(prompt.commandPreviewRedacted
+                      ? { commandPreviewRedacted: cleanBoundedLine(prompt.commandPreviewRedacted, 200, "command") }
+                      : {}),
+                    requiredApproverPolicy: prompt.requiredApproverPolicy,
+                    expiresAt,
+                  });
+                } catch {
+                  settle("DECLINE");
+                }
+              });
+            };
+
+            active.promise = (async () => {
+              let verified = false;
+              try { await verifier.verifyTurn(frame, turnAbort.signal); verified = true; }
+              catch { /* no verification detail leaves device */ }
+              if (!current() || !assertGeneration()) return;
+              if (!verified) {
+                sendApplication({ protocolVersion: 1, type: "turn.failed", turnRunId: frame.turnRunId,
+                  errorCode: "COMPUTER_DISPATCH_SIGNATURE_INVALID", safeMessage: "Computer dispatch signature was rejected." });
+                return;
+              }
+              const maxTier = this.requestedMaxTier!;
+              const effectiveTier = resolveEffectiveLocalTier(maxTier, frame.permissionTier);
+              if (!effectiveTier) {
+                const refusal: TerminalTurnFrame = projectApplication({
+                  protocolVersion: 1,
+                  type: "turn.failed",
+                  turnRunId: frame.turnRunId,
+                  errorCode: "COMPUTER_TIER_EXCEEDS_LOCAL_CAP",
+                  safeMessage: "Requested permission tier exceeds the local ceiling.",
+                });
+                this.rememberTerminalTurn(frame.turnRunId, refusal);
+                send(refusal);
+                return;
+              }
+
+              let outcome;
+              try {
+                outcome = await executor.execute({
+                  dispatch: frame,
+                  effectiveTier,
+                  maxTier,
+                  signal: turnAbort.signal,
+                  reportProgress: emitProgress,
+                  requestApproval,
+                });
+              } catch {
+                outcome = {
+                  ok: false as const,
+                  errorCode: turnAbort.signal.aborted ? "COMPUTER_TURN_CANCELLED" : "COMPUTER_TURN_EXECUTION_FAILED",
+                  safeMessage: turnAbort.signal.aborted ? "Turn cancelled." : "Local workspace turn failed.",
+                  ...(turnAbort.signal.aborted ? { cancelled: true } : {}),
+                };
+              } finally {
+                declinePendingApprovals(frame.turnRunId);
+              }
+
+              const terminalFrame: TerminalTurnFrame = outcome.ok
+                ? projectApplication({
+                  protocolVersion: 1,
+                  type: "turn.completed",
+                  turnRunId: frame.turnRunId,
+                  replyBody: outcome.replyBody.length > 8192 ? outcome.replyBody.slice(0, 8192) : outcome.replyBody,
+                  receipt: outcome.receipt,
+                })
+                : projectApplication({
+                  protocolVersion: 1,
+                  type: "turn.failed",
+                  turnRunId: frame.turnRunId,
+                  errorCode: cleanErrorCode(outcome.errorCode),
+                  safeMessage: cleanBoundedLine(outcome.safeMessage, 200, "Turn did not complete."),
+                  ...(outcome.cancelled ? { cancelled: true } : {}),
+                  ...(outcome.receipt ? { receipt: outcome.receipt } : {}),
+                });
+              this.rememberTerminalTurn(frame.turnRunId, terminalFrame);
+              if (current() && assertGeneration()) {
+                send(terminalFrame);
+              }
+            })().catch(() => end({ state: "failed", reason: "protocol_rejected" })).finally(() => {
+              declinePendingApprovals(frame.turnRunId);
+              activeTurns.delete(frame.turnRunId);
+            });
+          } else if (stage === "online" && frame.type === "turn.cancel") {
+            const active = activeTurns.get(frame.turnRunId);
+            if (!active) return; // Unknown or already completed turn: safely ignore.
+            declinePendingApprovals(frame.turnRunId);
+            active.abort.abort();
+          } else if (stage === "online" && frame.type === "approval.resolved") {
+            if (!this.turnExecutor || !dispatchVerifier) return;
+            const pending = pendingApprovals.get(frame.approvalId);
+            if (!pending || pending.settled || pending.verifying || pending.turnRunId !== frame.turnRunId || pending.expiresAtMs <= Date.now()) {
+              // Fail closed: no matching live local pending barrier.
               return;
             }
             const verifier = dispatchVerifier;
-            dispatchTurnId = frame.turnRunId;
-            dispatchInFlight = (async () => {
-              let verified = false;
-              try { await verifier.verifyTurn(frame, sessionAbort.signal); verified = true; }
-              catch { /* No signature error details, tokens, or remote content leave the device. */ }
-              if (!current() || !assertGeneration()) return;
-              // The signature and fresh local identity precede the ceiling
-              // check. Neither one is an execution authorization.
-              const refusal = verified ? computerLocalAdmissionRefusal(this.requestedMaxTier, frame.permissionTier)
-                : { errorCode: "COMPUTER_DISPATCH_SIGNATURE_INVALID", safeMessage: "Computer dispatch signature was rejected." };
-              sendApplication({ protocolVersion: 1, type: "turn.failed", turnRunId: frame.turnRunId,
-                ...refusal });
-            })().catch(() => end({ state: "failed", reason: "protocol_rejected" })).finally(() => {
-              dispatchInFlight = undefined; dispatchTurnId = undefined;
-            });
-          } else if (stage === "online" && (frame.type === "turn.cancel" || frame.type === "approval.resolved")) {
-            // A local ceiling cannot create an active or awaiting-approval run. There is
-            // no local pending approval to pass to verifyApproval; neither
-            // an unbound signature nor an unbound cancel can take action.
-            return;
+            pending.verifying = true;
+            trackAux((async () => {
+              try {
+                await verifier.verifyApproval(frame, { approvalId: pending.approvalId, turnRunId: pending.turnRunId }, sessionAbort.signal);
+              } catch {
+                pending.verifying = false;
+                return;
+              }
+              if (pending.settled || !pendingApprovals.has(pending.approvalId) || pending.expiresAtMs <= Date.now() || !current()) {
+                return;
+              }
+              pending.settle(frame.decision);
+            })());
           } else throw new Error();
         } catch { end({ state: "failed", reason: "protocol_rejected" }); }
       });
