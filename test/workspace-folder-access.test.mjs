@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { claudeProjectFixtureHome } from "./helpers/claude-project-fixture-home.mjs";
 import { join } from "node:path";
 import { WebSocket } from "ws";
 import { startLocalWorkspaceServe } from "../dist/serve/local-workspace.js";
@@ -60,7 +61,9 @@ test("a changed folder reuses the original request's trust policy when preparing
 });
 
 async function fixture(t, { beforeAdmission, firstTurnGate, projectMemory = false } = {}) {
-  const home = realpathSync.native(mkdtempSync(join(tmpdir(), "hara-folder-access-")));
+  const home = projectMemory === "claude" || projectMemory === "claude-picker"
+    ? claudeProjectFixtureHome("hara-folder-access-")
+    : realpathSync.native(mkdtempSync(join(tmpdir(), "hara-folder-access-")));
   const create = (name, contents) => {
     const path = join(home, name);
     mkdirSync(path, { mode: 0o700 });
