@@ -11,6 +11,7 @@ import { effectiveHomeDir } from "../runtime.js";
 import { base64url, computerCredentialAudience, computerHttpOrigin, computerPlatform, computerRegion, hashHex, readComputerPrivateKey, sha256, uuid } from "./protocol.js";
 import { assertComputerWorkspaceCurrent, computerWorkspaceSelection, selectComputerWorkspace,
   type ComputerWorkspaceSelection } from "./workspace-binding.js";
+import { computerLocalMaxTier, type ComputerLocalMaxTier } from "./local-authority.js";
 
 const signingJwk = z.object({
   kty: z.literal("EC"), crv: z.literal("P-256"), x: base64url(43, 43), y: base64url(43, 43),
@@ -111,11 +112,13 @@ function connectionHome(home: string): string {
 const leaseSchema = z.object({
   pid: z.number().int().positive().safe(), nonce: uuid,
   workspace: computerWorkspaceSelection.optional(),
-}).strict();
+  requestedMaxTier: computerLocalMaxTier.optional(),
+}).strict().refine(lease => lease.requestedMaxTier === undefined || lease.workspace !== undefined);
 export type ComputerRunLease = (() => void) & { assertCurrent(): void };
 export type ComputerLeaseStatus = Readonly<{
   lease: "absent" | "present_unverified";
   workspace: "none" | "selected" | "changed";
+  requestedMaxTier?: ComputerLocalMaxTier;
 }>;
 
 /** Private state is selected by the local CLI, never by Cloud data. Keep the
@@ -247,13 +250,17 @@ export class ComputerConnectionStore {
       }
       // A private lease also survives a crash or uncertain exit. Its
       // presence is never evidence that the computer is online.
-      return { lease: "present_unverified", workspace };
+      return { lease: "present_unverified", workspace,
+        ...(lease.requestedMaxTier === undefined ? {} : { requestedMaxTier: lease.requestedMaxTier }) };
     } catch { throw new Error("COMPUTER_PRIVATE_STORE_UNAVAILABLE"); }
   }
 
-  acquireRunLease(workspace?: ComputerWorkspaceSelection): ComputerRunLease {
+  acquireRunLease(workspace?: ComputerWorkspaceSelection, requestedMaxTier?: ComputerLocalMaxTier): ComputerRunLease {
     const path = join(this.directory, "start.lock");
-    const text = JSON.stringify(leaseSchema.parse({ pid: process.pid, nonce: randomUUID(), ...(workspace ? { workspace } : {}) }));
+    const parsed = leaseSchema.safeParse({ pid: process.pid, nonce: randomUUID(),
+      ...(workspace ? { workspace } : {}), ...(requestedMaxTier === undefined ? {} : { requestedMaxTier }) });
+    if (!parsed.success) throw new Error("COMPUTER_ARGUMENTS_INVALID");
+    const text = JSON.stringify(parsed.data);
     if (workspace) this.assertWorkspaceCurrent(workspace);
     try {
       this.assertDirectory();

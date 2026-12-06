@@ -18,6 +18,7 @@ import { authorizeComputer } from "../dist/computer/authorize.js";
 import { ComputerConnector, computerReconnectDelay, probeComputerRuntimes } from "../dist/computer/connector.js";
 import { readComputerStatus } from "../dist/computer/status.js";
 import { prepareComputerWorkspaceHost } from "../dist/computer/workspace-host.js";
+import { parseComputerStartOptions, computerLocalAdmissionRefusal } from "../dist/computer/local-authority.js";
 
 const fixtureIssuer = "https://account.example.test";
 const audience = "hara-computer";
@@ -342,6 +343,74 @@ test("C1 enrollment lease is checked before creating an Account authorization", 
   } finally { successor(); }
 });
 
+test("C1-B local argv ceiling is explicit, closed, and not a grant", () => {
+  const path = "/private/tmp/explicit-project";
+  assert.deepEqual(parseComputerStartOptions([]), {});
+  assert.deepEqual(parseComputerStartOptions(["--workspace", path]), { workspace: path });
+  const controlled = parseComputerStartOptions(["--workspace", path, "--allow-remote-execution"]);
+  assert.deepEqual(controlled, { workspace: path, requestedMaxTier: "controlled" });
+  assert.equal(Object.isFrozen(controlled), true);
+  assert.deepEqual(parseComputerStartOptions(["--max-tier", "full-protected", "--allow-remote-execution", "--workspace", path]),
+    { workspace: path, requestedMaxTier: "full-protected" });
+  for (const invalid of [
+    ["--allow-remote-execution"], ["--max-tier", "controlled"], ["--workspace", path, "--max-tier", "controlled"],
+    ["--workspace", path, "--allow-remote-execution", "--max-tier", "FULL_PROTECTED"],
+    ["--workspace", path, "--allow-remote-execution", "--max-tier", "unknown"],
+    ["--workspace", path, "--allow-remote-execution", "--allow-remote-execution"],
+    ["--workspace", path, "--workspace", path], ["--workspace", "--allow-remote-execution"],
+    ["--workspace", path, "--allow-remote-execution", "--max-tier"],
+    ["--workspace", path, "--allow-remote-execution=false"], ["--workspace", path, "--permissionTier", "FULL_PROTECTED"],
+  ]) assert.throws(() => parseComputerStartOptions(invalid), /COMPUTER_ARGUMENTS_INVALID/);
+  for (const cap of [undefined, "controlled", "full-protected"]) {
+    for (const tier of ["READ_ONLY", "CONTROLLED", "FULL_PROTECTED"]) {
+      const expected = cap === "controlled" && tier === "FULL_PROTECTED"
+        ? "COMPUTER_TIER_EXCEEDS_LOCAL_CAP" : "COMPUTER_EXECUTION_NOT_CONFIGURED";
+      assert.equal(computerLocalAdmissionRefusal(cap, tier).errorCode, expected);
+    }
+  }
+});
+
+test("C1-B requested ceiling is bound to the exact leased local scope, not inherited after a stop", { skip: process.platform === "win32" }, async t => {
+  const root = await realpath(await fixture(t)), home = join(root, "state"), project = join(root, "project");
+  await mkdir(project, { mode: 0o700 });
+  const store = new ComputerConnectionStore(home);
+  const selection = store.selectWorkspace(project);
+  assert.throws(() => store.acquireRunLease(undefined, "controlled"), /COMPUTER_ARGUMENTS_INVALID/);
+  assert.throws(() => store.acquireRunLease(selection, "FULL_PROTECTED"), /COMPUTER_ARGUMENTS_INVALID/);
+  assert.equal(store.leaseStatus().lease, "absent");
+  const lease = store.acquireRunLease(selection, "controlled");
+  try {
+    lease.assertCurrent();
+    assert.deepEqual(store.leaseStatus(), { lease: "present_unverified", workspace: "selected", requestedMaxTier: "controlled" });
+    const output = await readComputerStatus({ store, audience, allowInsecureLoopback: true,
+      signal: new AbortController().signal, detectRuntimes: async () => nativeRows });
+    assert.equal(output.requestedMaxTier, "controlled");
+    assert.equal(output.execution, "not_enabled");
+    assert.equal(JSON.stringify(output).includes(project), false);
+  } finally { lease(); }
+  const next = store.acquireRunLease(selection);
+  try {
+    assert.deepEqual(store.leaseStatus(), { lease: "present_unverified", workspace: "selected" });
+  } finally { next(); }
+});
+
+test("C1-B real CLI rejects an incomplete remote-ceiling request before creating private state", { skip: process.platform === "win32" }, async t => {
+  const root = await realpath(await fixture(t)), home = join(root, "state");
+  const childEnv = { PATH: process.env.PATH, HOME: root, HARA_HOME: home, HARA_ALLOW_INSECURE_LOOPBACK: "1" };
+  for (const args of [
+    ["--allow-remote-execution"],
+    ["--max-tier", "full-protected"],
+    ["--workspace", join(root, "project"), "--max-tier", "controlled"],
+  ]) {
+    let error;
+    try { execFileSync(process.execPath, ["runtime-bootstrap.cjs", "computer", "start", ...args], { env: childEnv, encoding: "utf8", stdio: "pipe" }); }
+    catch (cause) { error = cause; }
+    assert.equal(error?.status, 1);
+    assert.match(error.stderr, /Invalid computer command arguments/);
+    await assert.rejects(lstat(home), { code: "ENOENT" });
+  }
+});
+
 test("connect uses one create/exchange, explicit browser approval, P-256 status proofs, and fixed JWKS", { timeout: 10_000, skip: process.platform === "win32" }, async t => {
   const home = await fixture(t), signer = await signing();
   const controller = new AbortController();
@@ -595,6 +664,126 @@ test("C1 mock WSS: an explicit local Host selection is not an execution grant; v
     }
     assert.deepEqual(await readdir(project), ["README.md"]);
     assert.equal(await readFile(join(project, "README.md"), "utf8"), "PRIVATE_PROJECT_SENTINEL");
+  } finally { await host.close(); lease(); }
+});
+
+async function signedCeilingFixture(record, origin, computerId, dispatch, tier, signingKey = dispatch.privateKey) {
+  const frame = { ...header, type: "turn.dispatch", turnRunId: randomUUID(), realmId: record.realmId,
+    channelId: randomUUID(), channelKind: "DM", triggerMessageId: randomUUID(), agentId: randomUUID(),
+    runtimeId: "agy", model: "default", permissionTier: tier, actorPrincipalId: "human:fixture",
+    audienceFloor: { realmId: record.realmId, principalIds: ["human:fixture"], signedToken: "" },
+    prompt: "PRIVATE_REMOTE_TEXT_SENTINEL", recentMessages: [{ content: "PRIVATE_REMOTE_HISTORY_SENTINEL" }] };
+  const now = Math.floor(Date.now() / 1000);
+  frame.audienceFloor.signedToken = await new SignJWT({
+    hara_region: record.region, realm_id: record.realmId, channel_id: frame.channelId, channel_kind: frame.channelKind,
+    computer_id: computerId, actor_principal_id: frame.actorPrincipalId, permission_tier: frame.permissionTier,
+    audience_principals_sha256: hash(frame.audienceFloor.principalIds.join("\n")),
+  }).setProtectedHeader({ alg: "ES256", typ: "hara-audience-floor+jwt", kid: dispatch.jwk.kid })
+    .setIssuer(origin).setAudience("hara-computer-turn").setSubject(frame.agentId).setJti(frame.turnRunId)
+    .setIssuedAt(now).setExpirationTime(now + 300).sign(signingKey);
+  return frame;
+}
+
+for (const cap of ["controlled", "full-protected"]) {
+  test("C1-B signed dispatch local ceiling " + cap + " is immutable and cannot confer execution",
+    { timeout: 12_000, skip: process.platform === "win32" }, async t => {
+    const root = await realpath(await fixture(t)), home = join(root, "state"), project = join(root, "project");
+    await mkdir(project, { mode: 0o700 });
+    await writeFile(join(project, "README.md"), "PRIVATE_PROJECT_SENTINEL");
+    const account = await signing(), dispatch = await signing("fixture-collab-cap-ceiling");
+    const { wss, origin } = await mockWs(t, () => ({ keys: [dispatch.jwk] }));
+    const record = await connection(account, origin), computerId = randomUUID();
+    const store = new ComputerConnectionStore(home);
+    store.save(record, null);
+    const saved = store.snapshot(), scope = store.selectWorkspace(project), lease = store.acquireRunLease(scope, cap);
+    const host = await prepareComputerWorkspaceHost(store, scope, lease);
+    const above = await signedCeilingFixture(record, origin, computerId, dispatch, "FULL_PROTECTED");
+    const inside = await signedCeilingFixture(record, origin, computerId, dispatch, "CONTROLLED");
+    const bad = await signedCeilingFixture(record, origin, computerId, dispatch, "FULL_PROTECTED", account.privateKey);
+    const expectedAbove = cap === "controlled" ? "COMPUTER_TIER_EXCEEDS_LOCAL_CAP" : "COMPUTER_EXECUTION_NOT_CONFIGURED";
+    const requests = [bad, above, inside, inside];
+    const expected = ["COMPUTER_DISPATCH_SIGNATURE_INVALID", expectedAbove, "COMPUTER_EXECUTION_NOT_CONFIGURED", "COMPUTER_EXECUTION_NOT_CONFIGURED"];
+    const unboundApproval = { ...header, type: "approval.resolved", approvalId: randomUUID(), turnRunId: inside.turnRunId,
+      decision: "APPROVE", decidedByPrincipalId: inside.actorPrincipalId, decidedAt: new Date().toISOString(), signature: "" };
+    const now = Math.floor(Date.now() / 1000);
+    unboundApproval.signature = await new SignJWT({
+      hara_region: record.region, realm_id: record.realmId, computer_id: computerId,
+      turn_run_id: unboundApproval.turnRunId, approval_id: unboundApproval.approvalId,
+      decision: unboundApproval.decision, decided_at: unboundApproval.decidedAt,
+    }).setProtectedHeader({ alg: "ES256", typ: "hara-approval-decision+jwt", kid: dispatch.jwk.kid })
+      .setIssuer(origin).setAudience("hara-computer-approval").setSubject(unboundApproval.decidedByPrincipalId)
+      .setJti(unboundApproval.approvalId).setIssuedAt(now).setExpirationTime(now + 300).sign(dispatch.privateKey);
+    const frames = [], receipts = [];
+    let sent = false;
+    wss.on("connection", (ws, req) => acceptHello(ws, req, record, account, output => {
+      frames.push(output);
+      if (output.type === "computer.heartbeat" && !sent) {
+        sent = true; ws.send(JSON.stringify(requests[0]));
+      } else if (output.type === "turn.failed") {
+        receipts.push(output);
+        if (receipts.length === 3) {
+          ws.send(JSON.stringify(unboundApproval));
+          ws.send(JSON.stringify(unboundApproval));
+          ws.send(JSON.stringify({ ...header, type: "turn.cancel", turnRunId: inside.turnRunId,
+            requestedByPrincipalId: inside.actorPrincipalId }));
+        }
+        if (receipts.length === requests.length) ws.close(4403, "fixture complete");
+        else ws.send(JSON.stringify(requests[receipts.length]));
+      }
+    }, computerId));
+    try {
+      assert.throws(() => new ComputerConnector({ connection: record, allowInsecureLoopback: true, requestedMaxTier: cap,
+        detectRuntimes: async () => [] }), /COMPUTER_ARGUMENTS_INVALID/);
+      const options = { connection: record, allowInsecureLoopback: true, environment: env,
+        requestedMaxTier: cap, assertCurrent: () => { store.assertCurrent(saved.text); host.assertCurrent(); },
+        detectRuntimes: async () => nativeRows, heartbeatMs: 25 };
+      const connector = new ComputerConnector(options);
+      // A later change to an options container is not a local reauthorization.
+      options.requestedMaxTier = cap === "controlled" ? "full-protected" : "controlled";
+      assert.deepEqual(await connector.run(new AbortController().signal), { state: "reconnect_required", reason: "device_revoked" });
+      assert.deepEqual(receipts.map(row => row.errorCode), expected);
+      assert.deepEqual(receipts.map(row => row.turnRunId), requests.map(row => row.turnRunId));
+      assert.deepEqual(receipts.at(-1), receipts.at(-2));
+      assert.ok(frames.filter(row => row.type === "computer.heartbeat").every(row => row.activeTurnRunIds.length === 0));
+      assert.ok(frames.filter(row => row.type.startsWith("turn.")).every(row => row.type === "turn.failed"));
+      for (const sentinel of [project, "PRIVATE_PROJECT_SENTINEL", "PRIVATE_REMOTE_TEXT_SENTINEL", "PRIVATE_REMOTE_HISTORY_SENTINEL",
+        unboundApproval.signature, ...requests.map(row => row.audienceFloor.signedToken)]) assert.ok(!JSON.stringify(frames).includes(sentinel));
+      assert.deepEqual(await readdir(project), ["README.md"]);
+      assert.equal(await readFile(join(project, "README.md"), "utf8"), "PRIVATE_PROJECT_SENTINEL");
+    } finally { await host.close(); lease(); }
+  });
+}
+
+test("C1-B local Workspace replacement during signature verification prevents even a stale ceiling receipt",
+  { timeout: 12_000, skip: process.platform === "win32" }, async t => {
+  const root = await realpath(await fixture(t)), home = join(root, "state"), project = join(root, "project");
+  await mkdir(project, { mode: 0o700 });
+  const account = await signing(), dispatch = await signing("fixture-collab-cap-drift");
+  const { wss, origin } = await mockWs(t);
+  const record = await connection(account, origin), computerId = randomUUID(), store = new ComputerConnectionStore(home);
+  store.save(record, null);
+  const saved = store.snapshot(), scope = store.selectWorkspace(project), lease = store.acquireRunLease(scope, "controlled");
+  const host = await prepareComputerWorkspaceHost(store, scope, lease);
+  const turn = await signedCeilingFixture(record, origin, computerId, dispatch, "FULL_PROTECTED");
+  let sent = false, jwks = 0;
+  const frames = [];
+  wss.on("connection", (ws, req) => acceptHello(ws, req, record, account, output => {
+    frames.push(output);
+    if (output.type === "computer.heartbeat" && !sent) { sent = true; ws.send(JSON.stringify(turn)); }
+  }, computerId));
+  try {
+    const connector = new ComputerConnector({ connection: record, allowInsecureLoopback: true, environment: env,
+      requestedMaxTier: "controlled", assertCurrent: () => { store.assertCurrent(saved.text); host.assertCurrent(); },
+      detectRuntimes: async () => nativeRows, heartbeatMs: 25,
+      dispatchFetch: async () => {
+        jwks++;
+        await rename(project, join(root, "previous-project"));
+        await mkdir(project, { mode: 0o700 });
+        return new Response(JSON.stringify({ keys: [dispatch.jwk] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      } });
+    assert.deepEqual(await connector.run(new AbortController().signal), { state: "reconnect_required", reason: "connection_changed" });
+    assert.equal(jwks, 1);
+    assert.ok(!frames.some(row => row.type.startsWith("turn.")));
   } finally { await host.close(); lease(); }
 });
 

@@ -12,6 +12,7 @@ type ComputerStatus = {
   credential: "missing" | "verified" | "unverified";
   lease: ComputerLeaseStatus["lease"];
   workspace: ComputerLeaseStatus["workspace"];
+  requestedMaxTier?: ComputerLeaseStatus["requestedMaxTier"];
   online: "unverified";
   execution: "not_enabled";
   runtimes: { runtimeId: typeof COMPUTER_RUNTIME_IDS[number]; state: "detected" | "unverified";

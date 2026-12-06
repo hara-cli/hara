@@ -6,6 +6,7 @@ import { detectInstalledRuntimes, type DetectionOptions } from "../workspace/run
 import { runtimeRequiresWorkspaceConnection } from "../workspace/run-binding.js";
 import { verifyComputerConnection, type ComputerConnection } from "./connection.js";
 import { CollabDispatchVerifier, ComputerApprovalReplayFence } from "./dispatch-auth.js";
+import { computerLocalAdmissionRefusal, computerLocalMaxTier, type ComputerLocalMaxTier } from "./local-authority.js";
 import {
   COMPUTER_FRAME_BYTES, COMPUTER_HANDSHAKE_MS, COMPUTER_HEARTBEAT_MS,
   computerHello, computerInboundFrame, computerOutboundFrame, computerWsProofPayload,
@@ -53,6 +54,8 @@ export interface ComputerConnectorOptions {
   detectRuntimes: (signal: AbortSignal) => Promise<ComputerRuntime[]>;
   /** Bind startup and later sends to the same private on-disk generation. */
   assertCurrent?: () => void;
+  /** Local argv/lease-derived rejection ceiling, never a tool grant. */
+  requestedMaxTier?: ComputerLocalMaxTier;
   onState?: (state: "connecting" | "online" | "retrying" | "dispatch_not_admitted") => void;
   environment?: NodeJS.ProcessEnv;
   /** Local test seams, never supplied by a cloud frame. */
@@ -72,12 +75,22 @@ function frameText(data: RawData): string {
   return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 }
 
-/** A single outbound client, not a listener or remote shell. Every C0 control
- * frame is checked, but C0 has no local execution/approval capability. */
+/** A single outbound client, not a listener or remote shell. The local ceiling
+ * can reject a dispatch; it cannot create an execution/approval capability. */
 export class ComputerConnector {
   private running = false;
   private readonly approvalReplayFence = new ComputerApprovalReplayFence();
-  constructor(private readonly options: ComputerConnectorOptions) {}
+  private readonly requestedMaxTier: ComputerLocalMaxTier | undefined;
+  private readonly assertLocalCurrent: (() => void) | undefined;
+  constructor(private readonly options: ComputerConnectorOptions) {
+    const parsed = computerLocalMaxTier.optional().safeParse(options.requestedMaxTier);
+    if (!parsed.success || (parsed.data !== undefined && typeof options.assertCurrent !== "function")) {
+      throw new Error("COMPUTER_ARGUMENTS_INVALID");
+    }
+    // Snapshot the local ceiling once for this connector generation.
+    this.requestedMaxTier = parsed.data;
+    this.assertLocalCurrent = options.assertCurrent;
+  }
 
   private notice(state: Parameters<NonNullable<ComputerConnectorOptions["onState"]>>[0]): void {
     try { this.options.onState?.(state); } catch { /* display is not authority */ }
@@ -95,12 +108,12 @@ export class ComputerConnector {
       let failures = 0;
       while (!signal.aborted) {
         if (record.expiresAt <= Date.now()) return { state: "reconnect_required", reason: "credential_rejected" };
-        try { this.options.assertCurrent?.(); } catch { return { state: "reconnect_required", reason: "connection_changed" }; }
+        try { this.assertLocalCurrent?.(); } catch { return { state: "reconnect_required", reason: "connection_changed" }; }
         let runtimes: ComputerRuntime[];
         try { runtimes = runtimeRows.parse(await this.options.detectRuntimes(signal)); }
         catch { runtimes = []; }
         if (signal.aborted) return { state: "stopped" };
-        try { this.options.assertCurrent?.(); } catch { return { state: "reconnect_required", reason: "connection_changed" }; }
+        try { this.assertLocalCurrent?.(); } catch { return { state: "reconnect_required", reason: "connection_changed" }; }
         if (record.expiresAt <= Date.now()) return { state: "reconnect_required", reason: "credential_rejected" };
         this.notice("connecting");
         const outcome = await this.session(record, runtimes, started, signal);
@@ -173,7 +186,7 @@ export class ComputerConnector {
       };
       const abort = () => end(stoppedResult());
       const assertGeneration = () => {
-        try { this.options.assertCurrent?.(); }
+        try { this.assertLocalCurrent?.(); }
         catch { end({ state: "reconnect_required", reason: "connection_changed" }); return false; }
         if (record.expiresAt <= Date.now()) { end({ state: "reconnect_required", reason: "credential_rejected" }); return false; }
         return true;
@@ -280,16 +293,17 @@ export class ComputerConnector {
               try { await verifier.verifyTurn(frame, sessionAbort.signal); verified = true; }
               catch { /* No signature error details, tokens, or remote content leave the device. */ }
               if (!current() || !assertGeneration()) return;
-              // Even a valid Collab signature is NOT a local Host authorization.
-              // C0 deliberately starts zero models/tools/processes.
+              // The signature and fresh local identity precede the ceiling
+              // check. Neither one is an execution authorization.
+              const refusal = verified ? computerLocalAdmissionRefusal(this.requestedMaxTier, frame.permissionTier)
+                : { errorCode: "COMPUTER_DISPATCH_SIGNATURE_INVALID", safeMessage: "Computer dispatch signature was rejected." };
               sendApplication({ protocolVersion: 1, type: "turn.failed", turnRunId: frame.turnRunId,
-                errorCode: verified ? "COMPUTER_EXECUTION_NOT_CONFIGURED" : "COMPUTER_DISPATCH_SIGNATURE_INVALID",
-                safeMessage: verified ? "Local execution is not configured for this computer." : "Computer dispatch signature was rejected." });
+                ...refusal });
             })().catch(() => end({ state: "failed", reason: "protocol_rejected" })).finally(() => {
               dispatchInFlight = undefined; dispatchTurnId = undefined;
             });
           } else if (stage === "online" && (frame.type === "turn.cancel" || frame.type === "approval.resolved")) {
-            // C0 cannot have an active or awaiting-approval run. There is
+            // A local ceiling cannot create an active or awaiting-approval run. There is
             // no local pending approval to pass to verifyApproval; neither
             // an unbound signature nor an unbound cancel can take action.
             return;

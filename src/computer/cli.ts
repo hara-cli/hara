@@ -5,13 +5,15 @@ import { computerCredentialAudience, computerHttpOrigin, computerRegion, type Co
 import { launchBrowserUrl } from "../tools/open-browser.js";
 import { readComputerStatus } from "./status.js";
 import { prepareComputerWorkspaceHost } from "./workspace-host.js";
+import { parseComputerStartOptions } from "./local-authority.js";
 
 function usage() {
   console.log("hara computer connect [--account-origin <url>] [--label <name>]");
-  console.log("hara computer start [--workspace <absolute-directory>]");
+  console.log("hara computer start [--workspace <absolute-directory>] [--allow-remote-execution [--max-tier controlled|full-protected]]");
   console.log("hara computer status");
   console.log("hara computer disconnect");
   console.log("Connect requires your explicit browser approval. Start optionally selects an isolated local Workspace; remote task execution is not enabled.");
+  console.log("The remote-execution switch records a requested local ceiling only, default controlled. It does not enable native tools or grant permission.");
   console.log("Status reports local metadata only. Disconnect removes local enrollment; revoke the device in the web console as well.");
 }
 
@@ -74,14 +76,6 @@ function connectOptions(args: string[]) {
     issuer: process.env.HARA_ACCOUNT_AUTH_ISSUER, audience: configuredComputerAudience() };
 }
 
-function startWorkspace(args: string[]): string | undefined {
-  if (!args.length) return;
-  if (args.length !== 2 || args[0] !== "--workspace" || !args[1] || args[1].startsWith("--")) {
-    throw new Error("COMPUTER_ARGUMENTS_INVALID");
-  }
-  return args[1];
-}
-
 export async function mainComputerCli(args: string[]): Promise<void> {
   if (!args.length || args.includes("--help") || args.includes("-h")) { usage(); return; }
   const [command, ...rest] = args;
@@ -128,12 +122,12 @@ export async function mainComputerCli(args: string[]): Promise<void> {
       console.log("Computer connected. Run hara computer start to go online.");
       return;
     }
-    const requestedWorkspace = startWorkspace(rest);
+    const start = parseComputerStartOptions(rest);
     const store = ComputerConnectionStore.openExisting();
     const saved = store?.snapshot();
     if (!store || !saved) { console.error("No computer connection. Run hara computer connect first."); process.exitCode = 1; return; }
-    const selection = requestedWorkspace === undefined ? undefined : store.selectWorkspace(requestedWorkspace);
-    const lease = store.acquireRunLease(selection);
+    const selection = start.workspace === undefined ? undefined : store.selectWorkspace(start.workspace);
+    const lease = store.acquireRunLease(selection, start.requestedMaxTier);
     releaseLease = lease;
     const audience = configuredComputerAudience();
     const allowInsecureLoopback = process.env.HARA_ALLOW_INSECURE_LOOPBACK === "1";
@@ -145,11 +139,13 @@ export async function mainComputerCli(args: string[]): Promise<void> {
       workspace = await prepareComputerWorkspaceHost(store, selection, lease);
       abort.signal.throwIfAborted();
       console.log("Local Workspace selected. Remote execution remains disabled.");
+      if (start.requestedMaxTier) console.log("Requested local ceiling: " + start.requestedMaxTier + "; no execution capability is configured.");
     }
     const probeHome = store.probeHome();
     const connector = new ComputerConnector({
       connection: saved.record, allowInsecureLoopback,
       computerAudience: audience,
+      requestedMaxTier: start.requestedMaxTier,
       assertCurrent: () => { store.assertCurrent(saved.text); lease.assertCurrent(); workspace?.assertCurrent(); },
       detectRuntimes: signal => probeComputerRuntimes({ home: probeHome, probeHome, path: process.env.PATH, signal }),
       onState: state => {
