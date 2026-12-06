@@ -30,8 +30,15 @@ export async function cliMcpFixture(t, mode = "list", settings = {}) {
   fs.writeFileSync(command + ".mode.json", JSON.stringify({ mode, ...settings }));
   const workspaceRoot = settings.productionLayout ? join(account, ".hara", "workspaces-v1") : join(root, "workspace");
   fs.mkdirSync(workspaceRoot, { recursive: true, mode: 0o700 });
+  const zeroConnectionCalls = { get: 0, set: 0, remove: 0, provider: 0 };
+  const zeroConnectionVault = Object.fromEntries(["get", "set", "remove"].map(name => [name, () => {
+    zeroConnectionCalls[name]++; throw new Error("Zero-connection native fixture accessed Workspace credentials");
+  }]));
   const serveOptions = { root: workspaceRoot, mode: "workspace",
-    version: "fixture", credentialVault: new MemoryCredentialVault(),
+    version: "fixture", credentialVault: settings.zeroConnection ? zeroConnectionVault : new MemoryCredentialVault(),
+    ...(settings.zeroConnection ? { providerFactory() {
+      zeroConnectionCalls.provider++; throw new Error("Zero-connection native fixture constructed a Host provider");
+    } } : {}),
     runtimeInstallerOptions: { accountHome: () => account, discovery: { home: account, path: dirname(command) + ":/usr/bin:/bin", systemBins: [],
       run: async (_command, args) => args[0] === "-lic" ? null : "codex 1.2.3" } } };
   let handle = await startLocalWorkspaceServe({ host: "127.0.0.1", port: 0 }, serveOptions);
@@ -58,7 +65,7 @@ export async function cliMcpFixture(t, mode = "list", settings = {}) {
     ...(settings.reasoningOptIn ? { liveTraceReasoningSummary: true } : {}) });
   const workspace = await request("workspace.create", { label: "MCP fixture", expectedRevision: init.workspace.revision });
   const scope = { workspaceId: workspace.workspaceId, expectedGeneration: workspace.resourceGeneration };
-  await request("workspace.connection.add", { ...scope, input: { ...SYNTHETIC_CONNECTION }, expectedRevision: 0 });
+  if (!settings.zeroConnection) await request("workspace.connection.add", { ...scope, input: { ...SYNTHETIC_CONNECTION }, expectedRevision: 0 });
   const catalog = await request("workspace.list"); await request("workspace.select", { workspaceId: scope.workspaceId, expectedRevision: catalog.revision });
   let snapshot = await request("workspace.snapshot", { workspaceId: scope.workspaceId, agentId: null });
   const main = snapshot.agents.find(row => row.kind === "main");
@@ -68,7 +75,7 @@ export async function cliMcpFixture(t, mode = "list", settings = {}) {
   await request("workspace.agents.setRuntime", { ...scope, agentId: main.agentId, runtimeId: "codex", configRevision: main.configRevision, agentEpoch: main.agentEpoch });
   const read = () => request("workspace.snapshot", { workspaceId: scope.workspaceId, agentId: main.agentId });
   const meta = () => fs.existsSync(command + ".meta.json") ? JSON.parse(fs.readFileSync(command + ".meta.json")) : null;
-  return { root, account, workspaceRoot, previews, traces, init, project: join(workspaceRoot, "project", scope.workspaceId), command, scope, main, request, read, meta,
+  return { root, account, workspaceRoot, previews, traces, init, zeroConnectionCalls, project: join(workspaceRoot, "project", scope.workspaceId), command, scope, main, request, read, meta,
     native: () => fs.readFileSync(command + ".rpc.jsonl", "utf8").trim().split("\n").map(line => JSON.parse(line)),
     async observer(capabilities) {
       const observer = new WebSocket("ws://127.0.0.1:" + handle.port);

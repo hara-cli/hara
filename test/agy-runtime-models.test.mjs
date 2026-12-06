@@ -15,15 +15,17 @@ import { WorkspaceConnectionStoreV2 } from "../dist/workspace/connections.js";
 import { WorkspaceSessionLease } from "../dist/workspace/session-lease.js";
 import { AgentRuntimeRegistry } from "../dist/agent-runtime/registry.js";
 import { createTaskExecution } from "../dist/session/task.js";
-import { captureWorkspaceProjectIdentity, freezeWorkspaceRunBinding, workspaceAgentBindingHash } from "../dist/workspace/run-binding.js";
+import { captureWorkspaceProjectIdentity, freezeWorkspaceRunBinding, NATIVE_ZERO_CONNECTION_RUNTIMES, runtimeRequiresWorkspaceConnection, workspaceAgentBindingHash } from "../dist/workspace/run-binding.js";
 import {
   attachWorkspaceRuntimeModel,
   bindWorkspaceRunOptions,
+  beginWorkspaceGovernedRun,
   closeWorkspaceRunPermit,
   createWorkspaceRunPermit,
 } from "../dist/workspace/execution.js";
 import { startLocalWorkspaceServe } from "../dist/serve/local-workspace.js";
 import { MemoryCredentialVault } from "../dist/workspace/credential-vault.js";
+import { prepareWorkspaceCompletionConnectionReplacement } from "../dist/workspace/completion-evidence-store.js";
 import { createJsonRpcRequester } from "./helpers/observable-wait.mjs";
 
 function makeFakeAgyBinary(accountHome, { modelsOutput = null } = {}) {
@@ -231,6 +233,15 @@ test("WorkspaceRuntimeModels: agy exposes CLI default before/after confirmation,
   assert.deepEqual(explicitLaunch, { modelId: "default", effort: null, effortSource: "default" });
 });
 
+test("native zero-connection eligibility is an exact, closed whitelist", () => {
+  const native = ["agy", "claude", "codex", "opencode", "gemini", "kimi", "copilot", "cursor", "grok"];
+  assert.deepEqual(NATIVE_ZERO_CONNECTION_RUNTIMES, native);
+  assert.ok(Object.isFrozen(NATIVE_ZERO_CONNECTION_RUNTIMES));
+  for (const id of native) assert.equal(runtimeRequiresWorkspaceConnection(id), false, id);
+  for (const id of ["pi", "hara", "future-native", "AGY", " agy", "agy ", "", null, undefined, false, 0, ["agy"], { id: "agy" }, new String("agy")])
+    assert.equal(runtimeRequiresWorkspaceConnection(id), true);
+});
+
 test("attachWorkspaceRuntimeModel refuses agy because agy runs native ACP directly without Host model transport",
   { skip: process.platform !== "darwin" }, async (t) => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "hara-agy-attach-")));
@@ -317,6 +328,51 @@ test("attachWorkspaceRuntimeModel refuses agy because agy runs native ACP direct
     } finally {
       closeWorkspaceRunPermit(permit);
       lease.release();
+    }
+
+    // Preserve the old non-null native RunBinding format, but null is a native-only
+    // governed authority, never a missing/legacy/Pi/Hara connection or a provider fallback.
+    assert.equal(freezeWorkspaceRunBinding(binding).connection.model, "fixture");
+    const native = freezeWorkspaceRunBinding({ ...binding, connection: null });
+    assert.equal(native.connection, null);
+    assert.throws(() => prepareWorkspaceCompletionConnectionReplacement(storage, native, binding), /authority changed/);
+    assert.throws(() => prepareWorkspaceCompletionConnectionReplacement(storage, binding, native), /authority changed/);
+    for (const runtimeId of ["pi", "hara", "unknown"]) {
+      const agent = { ...native.agent, runtimeId };
+      assert.throws(() => freezeWorkspaceRunBinding({ ...native, agent, agentBindingHash: workspaceAgentBindingHash(agent) }),
+        /Workspace RunBinding/);
+    }
+    assert.throws(() => freezeWorkspaceRunBinding({ ...native, runtimeContract: "hara-governed-pi-v1" }), /Workspace RunBinding/);
+    const { connection: _omitted, ...missing } = native;
+    assert.throws(() => freezeWorkspaceRunBinding(missing), /Workspace RunBinding/);
+    task.workspaceRunBinding = native;
+    const nativeLease = WorkspaceSessionLease.acquire(storage, native.sessionId);
+    let routeReads = 0, calls = 0;
+    const rawProvider = { id: "openai", model: "fixture", async prepareTurn() { calls++; }, async turn() { calls++; } };
+    const input = { binding: native, catalog, resources, storage,
+      connections: { providerForBinding() { routeReads++; throw new Error("Unexpected Host route"); } },
+      lease: nativeLease, cwd: project, signal: ac.signal, toolNames: [],
+      usage: { modelCalls: 0, toolCalls: 0, inputTokens: 0, outputTokens: 0 }, updateUsage() {} };
+    let nativePermit;
+    try {
+      assert.throws(() => createWorkspaceRunPermit({ ...input, provider: rawProvider }), /Host dependencies do not match RunBinding/);
+      nativePermit = createWorkspaceRunPermit(input);
+      // Even code retaining the input object cannot inject a provider after admission.
+      input.provider = rawProvider;
+      const nativeOptions = bindWorkspaceRunOptions(nativePermit, {
+        ctx: { cwd: project, sessionId: native.sessionId, sandbox: "off" },
+        signal: ac.signal, approval: "auto-edit", approvalChannel: true, confirm: async () => false,
+        hooks: false, systemOverride: "Reply concisely", taskIntake: { task, current: () => task },
+      });
+      assert.equal(nativeOptions.provider.id, "agy"); assert.equal(nativeOptions.provider.model, "agy");
+      beginWorkspaceGovernedRun(nativePermit, nativeOptions, "agy");
+      await assert.rejects(nativeOptions.provider.prepareTurn([], ac.signal), /Workspace native runtime cannot call Host HTTP provider/);
+      await assert.rejects(nativeOptions.provider.turn({ system: "", history: [], tools: [], signal: ac.signal, onText() {} }),
+        /Workspace native runtime cannot call Host HTTP provider/);
+      assert.equal(routeReads, 0); assert.equal(calls, 0);
+    } finally {
+      if (nativePermit) closeWorkspaceRunPermit(nativePermit);
+      nativeLease.release();
     }
   });
 

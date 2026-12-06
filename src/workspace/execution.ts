@@ -31,7 +31,7 @@ import type { WorkspaceSessionLease } from "./session-lease.js";
 import { canonical, deepFreeze, exact, plain } from "./local-state.js";
 import { AgentBoundaryContractError } from "./agent-boundaries-contract.js";
 import { workspaceStateHome, type WorkspaceResourceStorage } from "./resource-context.js";
-import { freezeWorkspaceRunBinding, workspaceProjectIdentityCurrent, workspaceRunBindingsEqual, workspaceRunMatchesTask, type WorkspaceProjectIdentity, type WorkspaceRunBinding } from "./run-binding.js";
+import { freezeWorkspaceRunBinding, runtimeRequiresWorkspaceConnection, workspaceProjectIdentityCurrent, workspaceRunBindingsEqual, workspaceRunMatchesTask, type WorkspaceProjectIdentity, type WorkspaceRunBinding } from "./run-binding.js";
 import type { WorkspaceUsage, WorkspaceConversation } from "./conversations.js";
 import { workspaceTaskHistory, workspaceTaskProjection, workspaceWakeData, type WorkspaceContextStats } from "./model-context.js";
 import { historyChars } from "../agent/context-budget.js";
@@ -167,7 +167,7 @@ export function createWorkspaceRunPermit(input: {
   storage: WorkspaceResourceStorage;
   connections: Pick<WorkspaceConnectionStoreV2, "providerForBinding">;
   lease: WorkspaceSessionLease;
-  provider: Provider;
+  provider?: Provider;
   cwd: string;
   /** Only the Host that created this private project namespace may supply this proof. Never RPC input. */
   managedProjectRoot?: string;
@@ -207,6 +207,8 @@ export function createWorkspaceRunPermit(input: {
   updateUsage(value: Readonly<WorkspaceUsage>): void;
 }): WorkspaceRunPermit {
   const binding = freezeWorkspaceRunBinding(input.binding), cwd = realpathSync.native(input.cwd);
+  // A native-only binding captures the ABSENCE of a Host provider, not a mutable fallback.
+  const hostProvider = input.provider;
   const legacyRoot = join(dirname(input.catalog.home), "project", binding.scope.workspaceId);
   const homeRoot = join(legacyRoot, "colleagues", binding.agent.agentId);
   const managedProject = input.managedProjectRoot === legacyRoot && basename(input.catalog.home) === "home"
@@ -219,7 +221,10 @@ export function createWorkspaceRunPermit(input: {
   const project = !binding.project.volumeId && legacyManagedProject && String(binding.project.dev) === String(legacyManagedProject.dev)
     ? { ...binding.project, volumeId: legacyManagedProject.volumeId } : binding.project;
   if (cwd !== binding.project.root || canonical(input.resources.scope) !== canonical(binding.scope) || canonical(input.storage.scope) !== canonical(binding.scope)
-    || input.lease.sessionId !== binding.sessionId || input.provider.model !== binding.connection.model
+    || input.lease.sessionId !== binding.sessionId
+    || (binding.connection === null ? runtimeRequiresWorkspaceConnection(binding.agent.runtimeId)
+      || binding.runtimeContract !== "hara-governed-runtime-v1" || hostProvider !== undefined
+      : !hostProvider || hostProvider.model !== binding.connection.model)
     || new Set(input.toolNames).size !== input.toolNames.length || input.toolNames.some(name => !/^[a-z][a-z0-9_]{0,63}$/.test(name))) {
     throw new Error("Workspace Host dependencies do not match RunBinding");
   }
@@ -247,8 +252,10 @@ export function createWorkspaceRunPermit(input: {
       || row.actorId !== binding.host.actorId || row.policyRevision !== binding.host.policyRevision
       || row.grantId !== binding.host.grantId || row.grantRevision !== binding.host.grantRevision) throw new Error("Workspace Host authority was revoked");
     input.resources.agents.resolveTask(binding.agent);
-    const providerId = input.connections.providerForBinding(binding.connection);
-    if (input.provider.id !== providerId || input.provider.model !== binding.connection.model) throw new Error("Workspace Provider route mismatch");
+    if (binding.connection !== null) {
+      const providerId = input.connections.providerForBinding(binding.connection);
+      if (!hostProvider || hostProvider.id !== providerId || hostProvider.model !== binding.connection.model) throw new Error("Workspace Provider route mismatch");
+    }
     if (state?.options) {
       const opts = state.options, initial = opts.taskIntake?.task, current = opts.taskIntake?.current?.() ?? initial;
       if (!initial || !current || !workspaceRunMatchesTask(initial.workspaceRunBinding, initial)
@@ -260,16 +267,17 @@ export function createWorkspaceRunPermit(input: {
     }
   };
   const provider: Provider = {
-    id: input.provider.id, model: binding.connection.model,
-    supportsToolImages: false, trailingTurnContext: input.provider.trailingTurnContext,
+    id: hostProvider?.id ?? binding.agent.runtimeId, model: binding.connection?.model ?? binding.agent.runtimeId,
+    supportsToolImages: false, trailingTurnContext: hostProvider?.trailingTurnContext,
     async prepareTurn(history, signal) {
       assertLive();
       if (!state.started) throw new Error("Workspace model requires the governed entry");
       if (signal?.aborted) throw new Error("Workspace model preparation cancelled");
       state.boundaryExecution?.beforeModel(state.usage.modelCalls);
       if (state.runtimeModel) return undefined; // Native CLI owns its model transport; never prepare another provider route.
+      if (!hostProvider) throw new Error("Workspace native runtime cannot call Host HTTP provider");
       try {
-        const result = await track(state, Promise.resolve().then(() => { assertLive(); return input.provider.prepareTurn?.(history, signal); }));
+        const result = await track(state, Promise.resolve().then(() => { assertLive(); return hostProvider.prepareTurn?.(history, signal); }));
         assertLive(); return result;
       } catch (error) {
         if (state.modelHistory?.replyReference) throw new Error("Workspace quoted model preparation failed");
@@ -279,6 +287,7 @@ export function createWorkspaceRunPermit(input: {
     async turn(args) {
       assertLive();
       if (!state.started) throw new Error("Workspace model requires the governed entry");
+      if (!state.runtimeModel && !hostProvider) throw new Error("Workspace native runtime cannot call Host HTTP provider");
       const assertQuote = () => {
         const reference = state.modelHistory?.replyReference?.();
         if (reference !== undefined && (state.runtimeModel || binding.agent.runtimeId !== "pi" || binding.agent.permissionTier !== "controlled"
@@ -355,10 +364,11 @@ export function createWorkspaceRunPermit(input: {
         state.rateLimitRetryCheck?.();
         state.rateLimitRetryCheck = undefined;
         if (state.runtimeModel) return state.runtimeModel(guardedArgs);
+        if (!hostProvider) throw new Error("Workspace native runtime cannot call Host HTTP provider");
         try {
           // Retain the safe history in the governor. A fallback provider re-reads this accessor
           // when it builds its own request, so it cannot replay an already revoked result.
-          return await input.provider.turn(state.search ? { ...guardedArgs, get history() {
+          return await hostProvider.turn(state.search ? { ...guardedArgs, get history() {
             return state.search!.project(guardedArgs.history);
           } } : guardedArgs);
         } catch (error) {

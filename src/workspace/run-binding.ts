@@ -8,6 +8,18 @@ import { isScopedRunConnection, type ScopedRunConnection } from "./scoped-connec
 import { parseWorkspaceResourceScope, workspaceResourceScopeKey, type WorkspaceResourceScope } from "./resource-context.js";
 import { canonical, deepFreeze, exact, plain, positive, text, UUID } from "./local-state.js";
 
+export const WORKSPACE_NATIVE_ZERO_CONNECTION_CAPABILITY = "workspace.native-zero-connection.v1";
+export const NATIVE_ZERO_CONNECTION_RUNTIMES = Object.freeze([
+  "agy", "claude", "codex", "opencode", "gemini", "kimi", "copilot", "cursor", "grok",
+] as const);
+
+/** Only these reviewed native CLI runtimes own their transport and login.
+ * Unknown, missing and malformed identifiers must require a Workspace connection. */
+export function runtimeRequiresWorkspaceConnection(runtimeId: unknown): boolean {
+  return typeof runtimeId !== "string"
+    || !(NATIVE_ZERO_CONNECTION_RUNTIMES as readonly string[]).includes(runtimeId);
+}
+
 export interface WorkspaceProjectIdentity {
   root: string;
   dev: PersistentFileId;
@@ -20,7 +32,7 @@ export interface WorkspaceRunBinding {
   scope: WorkspaceResourceScope;
   agent: Readonly<WorkspaceAgentTaskBinding>;
   agentBindingHash: string;
-  connection: Readonly<ScopedRunConnection>;
+  connection: Readonly<ScopedRunConnection> | null;
   runtimeContract: "hara-governed-pi-v1" | "hara-governed-runtime-v1";
   project: WorkspaceProjectIdentity;
   sessionId: string;
@@ -88,7 +100,9 @@ function parse(value: unknown): WorkspaceRunBinding {
   const fail = (): never => { throw new Error("invalid or unsupported Workspace RunBinding; execution refused"); };
   if (!plain(value) || !exact(value, ["schemaVersion", "scope", "agent", "agentBindingHash", "connection", "runtimeContract", "project", "sessionId", "runId", "lineage", "createdAt", "host", "budget"])
     || value.schemaVersion !== 1 || !isWorkspaceAgentTaskBinding(value.agent)
-    || value.agentBindingHash !== workspaceAgentBindingHash(value.agent) || !isScopedRunConnection(value.connection)
+    || value.agentBindingHash !== workspaceAgentBindingHash(value.agent)
+    || !(isScopedRunConnection(value.connection) || (value.connection === null && !runtimeRequiresWorkspaceConnection(value.agent.runtimeId)
+      && value.runtimeContract === "hara-governed-runtime-v1"))
     || !(value.runtimeContract === "hara-governed-runtime-v1" && ["hara", "pi", "codex", "claude", "opencode", "agy", "gemini", "kimi", "copilot", "cursor", "grok"].includes(value.agent.runtimeId)
       || value.runtimeContract === "hara-governed-pi-v1" && value.agent.runtimeId === "pi") || !safeId(value.sessionId) || !safeId(value.runId)
     || !plain(value.lineage) || !exact(value.lineage, ["rootRunId", "parentRunId", "depth"])

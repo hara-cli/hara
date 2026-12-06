@@ -10,16 +10,20 @@ import { parseCron, validDateTimestamp, validTz, type Schedule } from "../cron/s
 import { redactSensitiveText } from "../security/secrets.js";
 import { WorkspaceInheritedSkills } from "./legacy-skills.js";
 import { isScopedRunConnection, type ScopedRunConnection } from "./scoped-connections.js";
+import { isAgentRuntimeId } from "../agent-runtime/bindings.js";
+import { runtimeRequiresWorkspaceConnection } from "./run-binding.js";
 
 export interface WorkspaceSchedule { id: string; name: string; schedule: Schedule; enabled: boolean; workspaceId: string; migrationId: string; source: string; definition: Record<string, unknown> }
 export interface ChatScheduleAnchor { workspaceId: string; conversationId: string; messageId: string; agentId: string; channelId?: string;
-  runtimeId: string; configRevision: number; agentEpoch: number; connection: ScopedRunConnection }
+  runtimeId: string; configRevision: number; agentEpoch: number; connection: ScopedRunConnection | null }
 function validChatAnchor(value: unknown, workspaceId: string): value is ChatScheduleAnchor {
   return plain(value) && value.workspaceId === workspaceId && text(value.conversationId, 256) && typeof value.messageId === "string"
     && UUID.test(value.messageId) && text(value.agentId, 256)
     && (value.channelId === undefined || text(value.channelId, 256)) && text(value.runtimeId, 80)
     && Number.isSafeInteger(value.configRevision) && Number(value.configRevision) > 0
-    && Number.isSafeInteger(value.agentEpoch) && Number(value.agentEpoch) > 0 && isScopedRunConnection(value.connection);
+    && Number.isSafeInteger(value.agentEpoch) && Number(value.agentEpoch) > 0
+    && (isScopedRunConnection(value.connection) || value.connection === null && isAgentRuntimeId(value.runtimeId)
+      && !runtimeRequiresWorkspaceConnection(value.runtimeId));
 }
 export interface WorkspaceArchivePauseReceipt { id: string; agentId: string; createdAt: string; schedules: WorkspaceSchedule[] }
 interface FeatureState { archivePauses: WorkspaceArchivePauseReceipt[]; resourceBinding: WorkspaceResourceBinding; revision: number; schedules: WorkspaceSchedule[]; disabledSkills: string[]; skills: WorkspaceSkillBundle[] }

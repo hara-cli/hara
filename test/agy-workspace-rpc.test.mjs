@@ -8,6 +8,10 @@ import test from "node:test";
 import { WebSocket } from "ws";
 import { startLocalWorkspaceServe } from "../dist/serve/local-workspace.js";
 import { MemoryCredentialVault } from "../dist/workspace/credential-vault.js";
+import { LocalWorkspaceHost } from "../dist/workspace/local-host.js";
+import { WorkspaceSecureConnections } from "../dist/workspace/secure-connections.js";
+import { WorkspaceConversationStore } from "../dist/workspace/conversations.js";
+import { parseChatScheduleTime } from "../dist/workspace/chat-schedule.js";
 import { WorkspaceRuntimeInstaller } from "../dist/workspace/runtime-install.js";
 import { SYNTHETIC_CONNECTION } from "../dist/workspace/synthetic-provider.js";
 import { until } from "./helpers/workspace-cli-mcp.mjs";
@@ -55,7 +59,7 @@ function syntheticAgy(account) {
     await mcp("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "synthetic-agy", version: "1" } });
     await mcp("notifications/initialized", {});
     const tools = (await mcp("tools/list", {})).tools.map(tool => tool.name);
-    const requestMarkers = ['Please reply "PRIVATE_AGY_FIRST', "Hello.", "Send a fixture permission request.", "Show fixture schedules.", "Inspect fixture outside path.", "檢查一下hara的定時任務", "ROOM_AGY_FIRST", "ROOM_AGY_SECOND"];
+    const requestMarkers = ['Please reply "PRIVATE_AGY_FIRST', "Hello.", "Send a fixture permission request.", "Show fixture schedules.", "Inspect fixture outside path.", "檢查一下hara的定時任務", "ROOM_AGY_FIRST", "ROOM_AGY_SECOND", "Create fixture schedule.", "Reply with fixture scheduled completion.", 'Please reply "Native held edit."', 'Please reply "Native held delete."', "Fixture native auth error."];
     const newest = requestMarkers.map(marker => ({ marker, at: Math.max(text.lastIndexOf("User: " + marker), text.lastIndexOf("Current user: " + marker)) }))
       .sort((a, b) => b.at - a.at)[0];
     const current = newest.at >= 0 ? newest.marker : "";
@@ -79,6 +83,56 @@ function syntheticAgy(account) {
       update({ sessionUpdate: "tool_call_update", toolCallId: toolCall.toolCallId, status: result.isError ? "failed" : "completed" });
       return result;
     };
+    if (current === 'Please reply "Native held edit."' || current === 'Please reply "Native held delete."') {
+      const operation = current === 'Please reply "Native held edit."' ? "edit" : "delete";
+      audit({ phase: "holding", operation });
+      const release = join(runtimeHome, "log/release-" + operation), deadline = Date.now() + 12_000;
+      while (!fs.existsSync(release)) {
+        if (Date.now() >= deadline) throw new Error("Synthetic hold expired");
+        await new Promise(resolve => setTimeout(resolve, 30));
+      }
+      const intake = await invoke("task_intake", { intent: "investigate", goal: "Check the fixture schedule after the wait",
+        constraints: ["Read only"], acceptance: ["Observed saved schedule list"], steps: ["Read schedules"] });
+      if (intake.isError) throw new Error("Synthetic held intake refused");
+      const result = await invoke("schedule_list", {});
+      if (result.isError) throw new Error("Synthetic held read refused");
+      const value = JSON.parse(result.content[0].text.split("\n\n<system-reminder>")[0]);
+      await invoke("task_checkpoint", { completion: { state: "verified", checks: [{ acceptance_index: 0,
+        evidence: "Read schedules after the independent connection change", tool_call_ids: [value.receipt.toolCallId] }],
+        final_answer: "Native held " + operation + "." } });
+      finish("Native held " + operation + "."); return;
+    }
+    if (current === "Fixture native auth error.") {
+      audit({ phase: "native-auth-error" });
+      send({ id: frame.id, error: { code: -32000, message: "401 Authentication required" } }); return;
+    }
+    if (current === "Reply with fixture scheduled completion.") {
+      audit({ phase: "scheduled-native" });
+      const intake = await invoke("task_intake", { intent: "investigate", goal: "Read the fixture schedule state",
+        constraints: ["Read only"], acceptance: ["Observed schedule state"], steps: ["Read schedules"] });
+      if (intake.isError) throw new Error("Synthetic scheduled intake refused");
+      const result = await invoke("schedule_list", {});
+      if (result.isError) throw new Error("Synthetic scheduled read refused");
+      const value = JSON.parse(result.content[0].text.split("\n\n<system-reminder>")[0]);
+      await invoke("task_checkpoint", { completion: { state: "verified", checks: [{ acceptance_index: 0,
+        evidence: "Read saved schedule state", tool_call_ids: [value.receipt.toolCallId] }],
+        final_answer: "Synthetic scheduled native completed." } });
+      finish("Synthetic scheduled native completed."); return;
+    }
+    if (current === "Create fixture schedule.") {
+      const intake = await invoke("task_intake", { intent: "change", goal: "Create one fixture schedule",
+        constraints: ["Synthetic fixture only"], acceptance: ["Created the requested single schedule"], steps: ["Create schedule"] });
+      if (intake.isError) throw new Error("Synthetic schedule intake refused");
+      const result = await invoke("schedule_create", { title: "Native scheduled fixture", task: "Reply with fixture scheduled completion.", delay_seconds: 3600 });
+      audit({ phase: "schedule-create", result: result.content[0].text, isError: !!result.isError });
+      const value = JSON.parse(result.content[0].text.split("\n\n<system-reminder>")[0]);
+      if (!result.isError && value.receipt?.toolCallId) {
+        await invoke("task_checkpoint", { completion: { state: "verified", checks: [{ acceptance_index: 0,
+          evidence: "Created requested schedule", tool_call_ids: [value.receipt.toolCallId] }],
+          final_answer: "Synthetic native schedule created." } });
+      }
+      finish("Synthetic native schedule created."); return;
+    }
     if (current.includes("Inspect fixture outside path")) {
       const result = await invoke("workspace_read", { path: join(account, "outside-fixture.txt") });
       audit({ phase: "outside-read", result: result.content[0].text, isError: !!result.isError });
@@ -144,9 +198,32 @@ test("Workspace RPC drives the isolated agy MCP with prompt history, scoped sche
       if (runtimeId === "agy") attestedHomes.push({ accountHome: directories.accountHome, runtimeHome: directories.runtimeHome });
       return directories;
     });
+    // Real Workspace RPC and the real managed MCP; the only native login is this synthetic executable.
+    let host, credentialMutation = false;
+    const calls = { capture: 0, resolve: 0, providerForBinding: 0, markCredentialInvalid: 0, get: 0, set: 0, remove: 0, provider: 0 };
+    const originalStart = LocalWorkspaceHost.prototype.start;
+    t.mock.method(LocalWorkspaceHost.prototype, "start", function (...args) {
+      host = this; return originalStart.apply(this, args);
+    });
+    for (const name of ["capture", "resolve", "providerForBinding", "markCredentialInvalid"]) {
+      const original = WorkspaceSecureConnections.prototype[name];
+      t.mock.method(WorkspaceSecureConnections.prototype, name, function (...args) {
+        calls[name]++; return original.apply(this, args);
+      });
+    }
+    const vault = new MemoryCredentialVault();
+    const credentials = Object.fromEntries(["get", "set", "remove"].map(name => [name, (...args) => {
+      if (!credentialMutation) { calls[name]++; assert.fail("Native execution must not access the Workspace vault"); }
+      return vault[name](...args);
+    }]));
+    const mutateCredentials = async (method, params) => {
+      credentialMutation = true;
+      try { return await rpc(method, params); } finally { credentialMutation = false; }
+    };
     handle = await startLocalWorkspaceServe({ host: "127.0.0.1", port: 0 }, {
       root: workspaceRoot, mode: "workspace", version: "fixture",
-      hostHome: account, discoveryHome: account, legacySourceHome: account, credentialVault: new MemoryCredentialVault(),
+      hostHome: account, discoveryHome: account, legacySourceHome: account, credentialVault: credentials,
+      providerFactory() { calls.provider++; assert.fail("Native execution must not construct a Host provider"); },
       runtimeInstallerOptions: { accountHome: () => account, discovery: {
         home: account, path: dirname(command) + ":/usr/bin:/bin", systemBins: [],
         run: async (candidate, args) => candidate === command && args[0] === "--version" ? "1.5.25" : null,
@@ -158,12 +235,35 @@ test("Workspace RPC drives the isolated agy MCP with prompt history, scoped sche
     const capability = "workspace.runtime-admission-reasons.v1";
     const initialized = await rpc("initialize", { token: handle.token, clientCapabilities: [capability] });
     assert.ok(initialized.capabilities.includes(capability));
+    assert.ok(initialized.capabilities.includes("workspace.native-zero-connection.v1"));
 
     const workspace = await rpc("workspace.create", { label: "Antigravity RPC fixture", expectedRevision: initialized.workspace.revision });
     const scope = { workspaceId: workspace.workspaceId, expectedGeneration: workspace.resourceGeneration };
     const catalog = await rpc("workspace.list", {});
     await rpc("workspace.select", { workspaceId: scope.workspaceId, expectedRevision: catalog.revision });
-    await rpc("workspace.connection.add", { ...scope, input: SYNTHETIC_CONNECTION, expectedRevision: 0 });
+    const mainId = workspace.selectedAgentId;
+    const mainView = () => rpc("workspace.snapshot", { workspaceId: scope.workspaceId, agentId: mainId });
+    const mainAgent = async () => (await mainView()).agents.find(row => row.agentId === mainId);
+    const setMainRuntime = async runtimeId => {
+      const current = await mainAgent();
+      if (current.runtime.id !== runtimeId)
+        await rpc("workspace.agents.setRuntime", { ...scope, agentId: mainId, runtimeId, configRevision: current.configRevision, agentEpoch: current.agentEpoch });
+    };
+    await rpc("workspace.agent.select", { ...scope, agentId: mainId });
+    assert.equal((await mainView()).connections.defaultConnectionId, null);
+    for (const runtimeId of ["pi", "hara"]) {
+      await setMainRuntime(runtimeId);
+      await assert.rejects(rpc("workspace.session.send", { ...scope, agentId: mainId, requestId: randomUUID(),
+        source: "ui", message: "Must reject a missing Workspace connection.", startFresh: true }),
+      /invalid or unavailable scoped model connection/);
+    }
+    assert.equal(calls.capture, 2, "Pi and Hara must each require the real connection");
+    assert.equal(calls.resolve, 0); assert.equal(calls.get, 0); assert.equal(calls.provider, 0);
+    calls.capture = 0;
+    const hostContext = () => host.context(scope.workspaceId);
+    const storedBinding = (id = mainId, channelId) => new WorkspaceConversationStore(hostContext().storage, id, channelId).read().task.workspaceRunBinding;
+    const assertNoHostConnection = () => assert.deepEqual(calls, { capture: 0, resolve: 0, providerForBinding: 0,
+      markCredentialInvalid: 0, get: 0, set: 0, remove: 0, provider: 0 });
     const detected = await rpc("workspace.runtime.detect", scope);
     const agy = detected.options.find(row => row.runtimeId === "agy");
     assert.ok(agy?.fingerprint);
@@ -189,6 +289,7 @@ test("Workspace RPC drives the isolated agy MCP with prompt history, scoped sche
 
     const completed = await run('Please reply "PRIVATE_AGY_FIRST daily@09:00 and @mention and ＠marker."');
     assert.equal(completed.conversation.state, "completed", completed.conversation.blockReason ?? completed.conversation.taskState);
+    assert.equal(storedBinding(agentId).connection, null); assertNoHostConnection();
     assert.equal(completed.conversation.runUsage?.modelCalls ?? completed.conversation.usage.modelCalls, 1);
     assert.ok(completed.conversation.history.some(row => row.role === "assistant" && String(row.text ?? row.content).includes("PRIVATE_AGY_FIRST daily@09:00 and @mention and ＠marker.")));
     const prompts = () => audit().filter(row => row.phase === "prompt");
@@ -249,6 +350,7 @@ test("Workspace RPC drives the isolated agy MCP with prompt history, scoped sche
     const mainFollowup = await until(() => rpc("workspace.snapshot", { workspaceId: scope.workspaceId, agentId: main.agentId }),
       view => view.conversation.runId === mainNext && ["completed", "blocked", "error"].includes(view.conversation.state));
     assert.equal(mainFollowup.conversation.state, "completed", mainFollowup.conversation.blockReason);
+    assert.equal(storedBinding().connection, null); assertNoHostConnection();
     assert.match(prompts().at(-1).text, /檢查一下hara的定時任務/);
     assert.match(prompts().at(-1).text, /Synthetic Antigravity checked saved schedules/);
     assert.doesNotMatch(prompts().at(-1).text, /PRIVATE_AGY_FIRST/);
@@ -281,5 +383,81 @@ test("Workspace RPC drives the isolated agy MCP with prompt history, scoped sche
     assert.doesNotMatch(roomPrompt.text, /PRIVATE_AGY_FIRST|fixture permission request/);
     assert.equal(roomPrompt.tokenInPrompt, false);
     assert.equal(fs.existsSync(roomPrompt.configFile), false);
+    assert.equal(storedBinding(agentId, channelId).connection, null);
+    assertNoHostConnection();
+
+    // A chat-created, zero-connection anchor must retain scheduled (not interactive) admission.
+    await rpc("workspace.agent.select", { ...scope, agentId: mainId });
+    const sendMain = async (message, startFresh = true) => (await rpc("workspace.session.send", {
+      ...scope, agentId: mainId, requestId: randomUUID(), source: "ui", message, ...(startFresh ? { startFresh: true } : {}),
+    })).runId;
+    const settled = id => until(mainView, view => view.conversation.runId === id &&
+      ["completed", "blocked", "error", "paused", "cancelled"].includes(view.conversation.state));
+    const creation = await settled(await sendMain("Create fixture schedule."));
+    assert.equal(creation.conversation.state, "completed", creation.conversation.blockReason);
+    const schedule = audit().findLast(row => row.phase === "schedule-create");
+    assert.ok(schedule && !schedule.isError, "actual Hara MCP schedule_create must succeed");
+    const createdSchedule = governedToolResult(schedule.result);
+    assert.equal(createdSchedule.created, true);
+    const row = hostContext().features.schedules().find(item => item.id === createdSchedule.id);
+    assert.equal(row.source, "chat");
+    assert.equal(row.definition.anchor.connection, null);
+    assert.equal(row.definition.anchor.runtimeId, "agy");
+    assert.throws(() => hostContext().features.createChatSchedule({
+      title: "Invalid Pi anchor", task: "Fixture only", agentId: mainId, time: parseChatScheduleTime({ delay_seconds: 3600 }, Date.now(), "UTC"),
+      anchor: { ...row.definition.anchor, runtimeId: "pi" },
+    }), /Invalid chat schedule/);
+    await rpc("workspace.schedule.run", { ...scope, id: row.id, approved: true });
+    const scheduled = await until(() => rpc("workspace.features.list", scope), view =>
+      view.scheduler.runs.some(item => item.scheduleId === row.id && item.state !== "running"));
+    const executed = scheduled.scheduler.runs.find(item => item.scheduleId === row.id);
+    assert.ok(audit().some(item => item.phase === "scheduled-native"), "the scheduled objective reached the synthetic native program");
+    const scheduleView = await mainView();
+    assert.equal(executed.state, "completed", JSON.stringify({ state: scheduleView.conversation.state,
+      taskState: scheduleView.conversation.taskState, blockReason: scheduleView.conversation.blockReason, result: executed.state, reason: executed.reason }));
+    assert.equal(storedBinding().connection, null);
+    assert.notEqual(storedBinding().budget.mode, "interactive");
+    assertNoHostConnection();
+
+    // Explicit Pi credential mutations are permitted only within the fixture's deliberate management RPCs.
+    // New native runs neither read those credentials nor track those connection generations.
+    await mutateCredentials("workspace.connection.add", { ...scope, input: SYNTHETIC_CONNECTION, expectedRevision: 0 });
+    const connection = (await mainView()).connections.connections[0];
+    assert.ok(connection?.id && connection.keyState === "saved");
+    const runHeld = async operation => {
+      const id = await sendMain('Please reply "Native held ' + operation + '."');
+      await until(audit, rows => rows.some(item => item.phase === "holding" && item.operation === operation));
+      assert.equal(storedBinding().connection, null);
+      const { connections } = await mainView();
+      const saved = connections.connections.find(item => item.id === connection.id);
+      assert.equal(saved.keyState, "saved");
+      if (operation === "edit") await mutateCredentials("workspace.connection.edit", {
+        ...scope, connectionId: saved.id, expectedRevision: connections.revision,
+        input: { ...SYNTHETIC_CONNECTION, apiKey: "fixture-replacement-local-only" },
+      });
+      else await mutateCredentials("workspace.connection.delete", {
+        ...scope, connectionId: saved.id, expectedRevision: connections.revision, approved: true,
+      });
+      assert.equal(host.jobs.get(id)?.signal.aborted, false, "unrelated Pi connection mutation must not cancel a native run");
+      fs.writeFileSync(join(runtimeHome, "log/release-" + operation), "release");
+      const view = await settled(id);
+      assert.equal(view.conversation.state, "completed", JSON.stringify({ blockReason: view.conversation.blockReason,
+        taskState: view.conversation.taskState, state: view.conversation.state, operation }));
+      assert.equal(String(view.conversation.history.at(-1).text ?? view.conversation.history.at(-1).content), "Native held " + operation + ".");
+      assertNoHostConnection();
+    };
+    await runHeld("edit");
+    const authError = await settled(await sendMain("Fixture native auth error."));
+    assert.notEqual(authError.conversation.state, "completed");
+    assert.ok(audit().some(item => item.phase === "native-auth-error"));
+    assert.equal((await mainView()).connections.connections.find(item => item.id === connection.id).keyState, "saved");
+    assertNoHostConnection();
+    // Use the observed native retry window; never bypass it for the next explicit user message.
+    const authFailure = diagnostic(authError);
+    if (Number.isSafeInteger(authFailure.retryAtMs) && authFailure.retryAtMs > Date.now())
+      await new Promise(resolve => setTimeout(resolve, authFailure.retryAtMs - Date.now() + 2));
+    await runHeld("delete");
+    assert.equal((await mainView()).connections.connections.some(item => item.id === connection.id && item.status === "active"), false);
+    assertNoHostConnection();
 
   });

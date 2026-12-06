@@ -72,7 +72,7 @@ import { isScopedRunConnection, WorkspaceConnectionStoreV2, type ScopedConnectio
 import { closedWorkspaceHistory, WorkspaceRecoveryPendingError, WorkspaceConversationStore, type WorkspaceConversation, type WorkspaceUsage } from "./conversations.js";
 import { WorkspaceSessionLease } from "./session-lease.js";
 import { compactWorkspaceRoster, prepareWorkspaceManagementContext } from "./management-context.js";
-import { DEFAULT_WORKSPACE_RUN_BUDGET, INTERACTIVE_WORKSPACE_RUN_BUDGET, captureWorkspaceProjectIdentity, freezeWorkspaceRunBinding, workspaceAgentBindingHash, workspaceProjectIdentityMatches, type WorkspaceRunBinding } from "./run-binding.js";
+import { DEFAULT_WORKSPACE_RUN_BUDGET, INTERACTIVE_WORKSPACE_RUN_BUDGET, captureWorkspaceProjectIdentity, freezeWorkspaceRunBinding, runtimeRequiresWorkspaceConnection, workspaceAgentBindingHash, workspaceProjectIdentityMatches, type WorkspaceRunBinding } from "./run-binding.js";
 import { createWorkspaceRunPermit, bindWorkspaceRunOptions, assertWorkspaceRunAdmission, assertWorkspaceRunContextCurrent, closeWorkspaceRunPermit, reviewWorkspaceQuestionFollowUp, workspaceRunDrainProof, type WorkspaceRunPermit } from "./execution.js";
 import { WorkspaceBudgetAdmissionError, WorkspaceTreeBudget } from "./tree-budget.js";
 import { WorkspaceRequestJournal, type WorkspaceRequestOrigin } from "./request-journal.js";
@@ -87,7 +87,7 @@ import { WorkspaceFolderAccess, type FolderAccessDecision } from "./folder-acces
 import { createWorkspaceSyntheticProvider, SYNTHETIC_CONNECTION } from "./synthetic-provider.js";
 import { canonical, exact, messageBody, plain, positive, text, UUID } from "./local-state.js";
 import type { WorkspaceAgentPersonaInput, WorkspaceAgentView } from "./agents.js";
-import type { AgentRuntimeId } from "../agent-runtime/bindings.js";
+import { isAgentRuntimeId, type AgentRuntimeId } from "../agent-runtime/bindings.js";
 import { WorkspaceRealKeyLane, type ArkAcceptanceSlice } from "./real-key-provider.js";
 import { WorkspaceContextReceipts } from "./context-receipts.js";
 import { WorkspaceContextAudit } from "./context-audit.js";
@@ -717,7 +717,9 @@ export class LocalWorkspaceHost {
       if (row.source !== "chat") return null;
       const anchor = row.definition.anchor;
       if (!plain(anchor) || anchor.workspaceId !== workspaceId || anchor.agentId !== row.definition.agentId || typeof anchor.conversationId !== "string"
-        || typeof anchor.messageId !== "string" || typeof anchor.runtimeId !== "string" || !isScopedRunConnection(anchor.connection)) return "chat_anchor_unavailable";
+        || typeof anchor.messageId !== "string" || typeof anchor.runtimeId !== "string"
+        || !(isScopedRunConnection(anchor.connection) || anchor.connection === null && isAgentRuntimeId(anchor.runtimeId)
+          && !runtimeRequiresWorkspaceConnection(anchor.runtimeId))) return "chat_anchor_unavailable";
       const agent = resources.agents.get(anchor.agentId as string);
       if (!agent || agent.state !== "active") return "chat_agent_missing";
       if (agent.runtime.id !== anchor.runtimeId || agent.configRevision !== anchor.configRevision || agent.agentEpoch !== anchor.agentEpoch) return "chat_runtime_changed";
@@ -727,7 +729,7 @@ export class LocalWorkspaceHost {
         const store = new WorkspaceConversationStore(storage, agent.agentId, channelId);
         if (store.sessionId !== anchor.conversationId || !store.read().requests.some(request => request.requestId === anchor.messageId)) return "chat_conversation_missing";
       } catch { return "chat_conversation_missing"; }
-      try { await this.resolveScheduledConnection(workspaceId, context, anchor.connection); }
+      try { if (anchor.connection !== null) await this.resolveScheduledConnection(workspaceId, context, anchor.connection); }
       catch (error) {
         if (error instanceof ChatScheduleAdmissionError) return error.reason;
         throw error;
@@ -745,7 +747,7 @@ export class LocalWorkspaceHost {
         const channelId = anchor && typeof anchor.channelId === "string" ? anchor.channelId : undefined;
         const accepted = await this.start(`schedule:${workspaceId}`, workspaceId, agentId, task, requestId, false, undefined, undefined,
           { source: "host", channel: "internal", clientId: `schedule:${workspaceId}` }, channelId ? { id: channelId, context: "Scheduled continuation of this conversation." } : undefined,
-          undefined, anchor ? anchor.connection as ScopedRunConnection : undefined);
+          undefined, anchor ? { kind: "chat", connection: anchor.connection as ScopedRunConnection | null } : { kind: "workspace" });
         await this.wait(accepted.runId); const conversation = new WorkspaceConversationStore(storage, agentId, channelId).read();
         this.changed(workspaceId, agentId); if (channelId) this.changed(workspaceId);
         return { runId: accepted.runId, completed: conversation.task?.status === "completed" };
@@ -1888,7 +1890,7 @@ export class LocalWorkspaceHost {
   }
   private abortObsoleteConnectionRuns(workspaceId: string, id: string) {
     let row; try { row = this.context(workspaceId).connections.list().connections.find(item => item.id === id); } catch { /* Fail closed if metadata itself became unavailable. */ }
-    for (const job of this.jobs.values()) if (!job.closed && job.workspaceId === workspaceId && job.binding.connection.connectionId === id
+    for (const job of this.jobs.values()) if (!job.closed && job.workspaceId === workspaceId && job.binding.connection?.connectionId === id
       && (!row || row.status !== "active" || row.revision !== job.binding.connection.connectionRevision || row.credentialGeneration !== job.binding.connection.credentialGeneration)) job.controller.abort();
   }
   async cleanupCredentials(workspaceId: string, id: string | undefined, expected: number, request?: CredentialRequest) {
@@ -2069,7 +2071,9 @@ export class LocalWorkspaceHost {
       if (owner && anchor && anchor.agentEpoch !== owner.agentEpoch) {
         if (anchor.configRevision !== owner.configRevision || anchor.runtimeId !== owner.runtime.id)
           throw new Error("Scheduled colleague configuration changed; review and save the task before enabling");
-        await this.resolveConnection(workspaceId, context, anchor.connection as ScopedRunConnection);
+        if (anchor.connection === null) {
+          if (!isAgentRuntimeId(anchor.runtimeId) || runtimeRequiresWorkspaceConnection(anchor.runtimeId)) throw new Error("Scheduled connection unavailable");
+        } else await this.resolveConnection(workspaceId, context, anchor.connection as ScopedRunConnection);
         const current = context.resources.agents.get(owner.agentId);
         if (!current || current.state !== "active" || current.agentEpoch !== owner.agentEpoch || current.configRevision !== owner.configRevision
           || this.lifecycleChanges.has(JSON.stringify([workspaceId, owner.agentId]))) throw new Error("Scheduled colleague changed; refresh before enabling");
@@ -2447,6 +2451,7 @@ export class LocalWorkspaceHost {
   private providerFailureSnapshot(context: WorkspaceHostContext, value: WorkspaceConversation, reports: RuntimeStageReport[]): {
     providerOutcome?: WorkspaceProviderOutcome; providerRequestRejection?: { kind: "subscription_or_billing"; httpStatus: 400 };
   } {
+    if (value.task?.workspaceRunBinding?.connection === null) return {};
     const attempt = value.attempt;
     if (attempt?.state !== "blocked") return {};
     const report = reports.find(row => row.runId === attempt.runId && row.attemptId === attempt.attemptId);
@@ -2547,7 +2552,7 @@ export class LocalWorkspaceHost {
     catch (error) { return { allowed: false, reason: error instanceof WorkspaceBudgetAdmissionError ? error.reason : "budget_unavailable" }; }
   }
   private resumeProviderFailure(context: WorkspaceHostContext, value: WorkspaceConversation, channelId?: string) {
-    const binding = value.task?.workspaceRunBinding; if (!binding) return null;
+    const binding = value.task?.workspaceRunBinding; if (!binding?.connection) return null;
     try { return new WorkspaceProviderRecovery(context.storage, value.agentId, channelId, binding).reason(binding.runId)
       ?? legacyWorkspaceProviderFailure(value.task?.checkpoint?.blockReason); }
     catch { return "connection_recovery_unavailable" as const; }
@@ -2570,6 +2575,7 @@ export class LocalWorkspaceHost {
   }
   private async waitForRateLimit(job: LocalJob, outcome: WorkspaceProviderOutcome, observedAt: number, replaySafe: boolean) {
     const { connection, agent } = job.binding;
+    if (!connection) throw new Error("Workspace native runtime has no Host rate-limit route");
     const usage = this.usageCache.read({ workspaceId: job.workspaceId, agentId: job.agentId, runtimeId: agent.runtimeId, connectionId: connection.connectionId,
       connectionRevision: connection.connectionRevision, credentialGeneration: connection.credentialGeneration }, observedAt).view;
     const resetAt = workspaceRateLimitResetTime(observedAt, outcome.retryAfterMs, usage.fresh && usage.availability === "exhausted" ? usage.resetAt : null);
@@ -2610,7 +2616,7 @@ export class LocalWorkspaceHost {
   }
   private connectionRecovery(context: WorkspaceHostContext, value: WorkspaceConversation, outcome: WorkspaceProviderOutcome | undefined) {
     const task = value.task, binding = task?.workspaceRunBinding;
-    if (!binding || binding.lineage.depth !== 0 || !["pi", "hara"].includes(binding.agent.runtimeId)
+    if (!task || !binding?.connection || binding.lineage.depth !== 0 || !runtimeRequiresWorkspaceConnection(binding.agent.runtimeId)
       || (task.status !== "blocked" && task.status !== "paused") || task.lastOutcome !== "error" || value.attempt?.state !== "blocked"
       || value.recoveryRestriction || this.pendingUserQuestion(context, value)) return;
     const reason = this.resumeProviderFailure(context, value);
@@ -3315,7 +3321,7 @@ export class LocalWorkspaceHost {
   }
   async start(clientId: string, workspaceId: string, agentId: string, message: string, requestId: string, resume = false, parent?: LocalJob, parentSignal?: AbortSignal,
     origin: WorkspaceRequestOrigin = { source: "host", channel: "internal", clientId }, channel?: { id: string; context: string }, questionId?: string,
-    scheduledConnection?: ScopedRunConnection, timing?: { receivedAt: number; client?: MessageTimingInput },
+    scheduledAnchor?: { kind: "chat"; connection: ScopedRunConnection | null } | { kind: "workspace" }, timing?: { receivedAt: number; client?: MessageTimingInput },
     commandExecution?: { control: WorkspaceAgentCommandControl; intake: AgentCommandIntake }, assertTransport?: () => void, startFresh = false,
     decision?: WorkspaceQuestionDecision, connectionReplacement?: WorkspaceConnectionResumeInput, followUpQuestionId?: string, replyInput?: ReplySendInput) {
     if (this.closing || this.updateLease || !messageBody(message) || !UUID.test(requestId)) throw new Error("invalid Workspace message or closing/updating Host");
@@ -3323,7 +3329,7 @@ export class LocalWorkspaceHost {
     const originalSelection = this.clients.get(clientId), selectionEpoch = originalSelection?.epoch;
     if (replyInput && (!this.supportsReplyTo() || !this.replyToClients.has(clientId) || !assertTransport
       || resume || startFresh || parent || parentSignal || channel || questionId || decision || connectionReplacement || followUpQuestionId
-      || scheduledConnection || commandExecution || origin.source !== "ui" || origin.channel !== "rpc"
+      || scheduledAnchor || commandExecution || origin.source !== "ui" || origin.channel !== "rpc"
       || originalSelection?.workspaceId !== workspaceId || originalSelection.agentId !== agentId || originalSelection.channelId
       || replyInput.target.sessionId !== agentId.slice(3))) throw new WorkspaceReplyUnavailableError();
     const previewSubscription = this.previewClients.get(clientId);
@@ -3332,13 +3338,13 @@ export class LocalWorkspaceHost {
     if (followUpQuestionId) {
       assertTransport?.();
       if (!UUID.test(followUpQuestionId) || requestId === followUpQuestionId || !assertTransport || !resume || questionId || decision || connectionReplacement || startFresh
-        || channel || parent || parentSignal || scheduledConnection || commandExecution || origin.source !== "ui" || origin.channel !== "rpc"
+        || channel || parent || parentSignal || scheduledAnchor || commandExecution || origin.source !== "ui" || origin.channel !== "rpc"
         || originalSelection?.workspaceId !== workspaceId || originalSelection.agentId !== agentId || originalSelection.channelId)
         throw new Error("Workspace question follow-up belongs to another view");
     }
     const replacementSelection = connectionReplacement ? this.clients.get(clientId) : undefined;
     if (connectionReplacement && (this.options.mode !== "workspace" || connectionReplacement.approved !== true
-      || !resume || questionId || decision || channel || parent || parentSignal || commandExecution || scheduledConnection || startFresh
+      || !resume || questionId || decision || channel || parent || parentSignal || commandExecution || scheduledAnchor || startFresh
       || origin.source !== "ui" || origin.channel !== "rpc" || replacementSelection?.workspaceId !== workspaceId
       || replacementSelection.agentId !== agentId || replacementSelection.channelId || !assertTransport))
       throw new Error("Connection replacement requires approval in the current private Workspace conversation");
@@ -3354,7 +3360,7 @@ export class LocalWorkspaceHost {
     const commandFacts = commandExecution && agentCommandIntakeFacts(commandExecution.intake, commandExecution.control);
     if (commandFacts && (!this.options.boundaryCommandControl || commandFacts.workspaceId !== workspaceId || commandFacts.command.agentId !== agentId
       || commandFacts.command.operation.action !== "task.dispatch" || resume || parent || parentSignal
-      || (channel ? !this.options.boundaryRouting || commandFacts.routingChannelId !== channel.id || channel.context !== "" : commandFacts.routingChannelId !== undefined) || questionId || scheduledConnection)) {
+      || (channel ? !this.options.boundaryRouting || commandFacts.routingChannelId !== channel.id || channel.context !== "" : commandFacts.routingChannelId !== undefined) || questionId || scheduledAnchor)) {
       throw new AgentBoundaryContractError("RUNTIME_UNSUPPORTED", "control.entry");
     }
     if (!commandExecution && this.agentCommandProtectionActive(workspaceId)) throw new AgentBoundaryContractError("AUTHORITY_UNVERIFIED", "control.commandRequired");
@@ -3376,7 +3382,7 @@ export class LocalWorkspaceHost {
     if (process.platform === "win32" && !["pi", "hara"].includes(agent.runtime.id)) throw new NativeEngineUnsupportedError();
     if (channel && !this.localChannels(workspaceId).get(channel.id).memberIds.includes(agentId)) throw new Error("Agent is not a member of this local channel");
     if (parent && (parent.workspaceId !== workspaceId || parent.binding.lineage.depth !== 0)) throw new Error("delegation is limited to one same-Workspace hop");
-    if (startFresh && (resume || questionId || commandExecution || parent || channel || scheduledConnection || origin.source === "automatic_retry")) {
+    if (startFresh && (resume || questionId || commandExecution || parent || channel || scheduledAnchor || origin.source === "automatic_retry")) {
       throw new Error("Fresh Workspace tasks require a new private user message");
     }
     const bareContinue = /^(?:\/continue|continue|resume|go on|继续|繼續|继续原任务|繼續原任務)[.!。！]?$/iu.test(message.trim());
@@ -3442,6 +3448,7 @@ export class LocalWorkspaceHost {
           throw new Error("Workspace provider failure or conversation changed; refresh before confirming");
         previousConnectionBinding = value.task!.workspaceRunBinding!;
         const original = previousConnectionBinding.connection;
+        if (!original) throw new Error("Workspace connection replacement requires an original connection");
         if (connectionReplacement.connectionId === original.connectionId
           && connectionReplacement.expectedCredentialGeneration === original.credentialGeneration
           && connectionReplacement.expectedConnectionRevision === original.connectionRevision)
@@ -3449,7 +3456,7 @@ export class LocalWorkspaceHost {
         replacement = context.connections.capture(connectionReplacement.connectionId);
       }
       const matchRecovery = canRecognizeContinue && value.recoveryRestriction
-        && origin.channel !== "internal" && !parent && !scheduledConnection;
+        && origin.channel !== "internal" && !parent && !scheduledAnchor;
       const standaloneContinue = bareContinue || Boolean(matchRecovery && requestsRecoveryContinuation(message, "standalone"));
       if (matchRecovery && !questionId && !isContinue && (standaloneContinue || requestsRecoveryContinuation(message))) {
         isContinue = true;
@@ -3475,7 +3482,7 @@ export class LocalWorkspaceHost {
         throw new Error("Workspace ordinary question is unavailable for a follow-up");
       const retainedQuestion = savedInteraction?.retainedQuestion();
       const obsoleteLookup = retainedQuestion?.reason === "lookup_missing" ? retainedQuestion : null;
-      const paused = resume && !channel && !parent && !scheduledConnection && origin.source !== "automatic_retry"
+      const paused = resume && !channel && !parent && !scheduledAnchor && origin.source !== "automatic_retry"
         && value.task?.status === "paused" && savedInteraction?.isDismissed()
         ? retainedQuestion : null;
       if (!startFresh && pendingQuestion && questionId !== pendingQuestion.id && !followUpQuestion) {
@@ -3626,11 +3633,14 @@ export class LocalWorkspaceHost {
           if (!prepared.ok) throw new Error(prepared.reason); task = prepared.task;
         }
         task.workspaceRunBinding = freezeWorkspaceRunBinding({ schemaVersion: 1, scope: row.scope, agent: task.workspaceAgentBinding!,
-          agentBindingHash: workspaceAgentBindingHash(task.workspaceAgentBinding!), connection: scheduledConnection ?? context.connections.capture(), runtimeContract: "hara-governed-runtime-v1",
+          agentBindingHash: workspaceAgentBindingHash(task.workspaceAgentBinding!),
+          connection: scheduledAnchor?.kind === "chat" ? scheduledAnchor.connection
+            : runtimeRequiresWorkspaceConnection(task.workspaceAgentBinding!.runtimeId) ? context.connections.capture() : null,
+          runtimeContract: "hara-governed-runtime-v1",
           project: captureWorkspaceProjectIdentity(this.runProject(context, agent, value)), sessionId: store.sessionId, runId: randomUUID(),
           lineage: parent ? { rootRunId: parent.binding.lineage.rootRunId ?? parent.id, parentRunId: parent.id, depth: 1 } : { rootRunId: null, parentRunId: null, depth: 0 },
           createdAt: new Date().toISOString(), host: { hostId: host.hostId, hostEpoch: host.hostEpoch, grantId: row.grantId, grantRevision: row.grantRevision, actorId: row.actorId, policyRevision: row.policyRevision },
-          budget: parent ? { ...(parent.binding.budget.mode === "interactive" ? DEFAULT_WORKSPACE_RUN_BUDGET : parent.binding.budget) } : { ...(!this.realKey && !scheduledConnection && origin.source === "ui" && origin.channel === "rpc"
+          budget: parent ? { ...(parent.binding.budget.mode === "interactive" ? DEFAULT_WORKSPACE_RUN_BUDGET : parent.binding.budget) } : { ...(!this.realKey && !scheduledAnchor && origin.source === "ui" && origin.channel === "rpc"
             ? INTERACTIVE_WORKSPACE_RUN_BUDGET : DEFAULT_WORKSPACE_RUN_BUDGET),
             // Live-provider acceptance deliberately keeps its independent 80k/5-minute envelope.
             // The ordinary 128k default must not expand that explicit test-spend boundary.
@@ -3674,30 +3684,39 @@ export class LocalWorkspaceHost {
       };
       // The legacy Lab path stays synchronous through publication. Workspace credentials are
       // resolved under the frozen lease and re-fenced before even constructing a provider.
-      const admissionCredentialCall = context.connections instanceof WorkspaceSecureConnections
-        ? this.credentialCall(workspaceId, context, { assertCurrent: checkAdmission }) : undefined;
-      const connection = scheduledConnection ? await this.resolveScheduledConnection(workspaceId, context, binding.connection, admissionCredentialCall)
-        : context.connections instanceof WorkspaceSecureConnections
-          ? await context.connections.resolve(binding.connection, admissionCredentialCall)
-          : context.connections.resolve(binding.connection);
-      if (admissionCredentialCall || followUpQuestion || replyInput) checkAdmission();
-      if (replyInput && (binding.agent.runtimeId !== "pi" || binding.agent.permissionTier !== "controlled"
-        || !this.replyProviderSupported(connection.provider, connection.baseURL))) throw new WorkspaceReplyUnavailableError();
-      if (previousConnectionBinding) prepareWorkspaceCompletionConnectionReplacement(context.storage, previousConnectionBinding, binding, completionRecovery);
-      const providerConnection = connectionForObjective(connection, binding.connection, task.objective);
+      let connection: ScopedConnection | undefined;
+      let providerConnection: Readonly<ScopedRunConnection> | undefined;
+      let provider: Provider | undefined;
       let search: WorkspaceSearchSession | undefined;
-      const workspaceProxy = this.options.mode === "workspace" && !this.options.providerFactory
-        && (binding.agent.runtimeId === "pi" || binding.agent.runtimeId === "hara") ? context.runtimes.proxy.read() : undefined;
-      if (workspaceProxy?.readOnly) throw new Error("Workspace model proxy requires recovery");
-      const selectedProvider = this.realKey ? this.realKey.createProvider(connection, providerConnection)
-        : (this.options.providerFactory ?? (this.options.mode === "workspace" ? (saved, frozen) => createWorkspaceProvider(saved, frozen, {
-          assertCurrent() { assertWorkspaceRunContextCurrent(job!.permit!); search?.checkProviderSend(); },
-          proxyUrl: workspaceProxy?.proxyUrl,
-        }) : createWorkspaceSyntheticProvider))(connection, providerConnection,
-          { agent, objective: task.objective, colleagues: () => { const all = context.resources.agents.list().agents;
-            return commandFacts?.routingChannelId ? all.filter(row => this.localChannels(workspaceId).routingAudience(commandFacts.routingChannelId!).memberIds.includes(row.agentId)) : all; } });
-      const recovery = new WorkspaceProviderRecovery(context.storage, agentId, channel?.id, binding);
-      const provider = recovery.observe(selectedProvider, binding.runId);
+      if (binding.connection !== null) {
+        const admissionCredentialCall = context.connections instanceof WorkspaceSecureConnections
+          ? this.credentialCall(workspaceId, context, { assertCurrent: checkAdmission }) : undefined;
+        connection = scheduledAnchor?.kind === "chat" ? await this.resolveScheduledConnection(workspaceId, context, binding.connection, admissionCredentialCall)
+          : context.connections instanceof WorkspaceSecureConnections
+            ? await context.connections.resolve(binding.connection, admissionCredentialCall)
+            : context.connections.resolve(binding.connection);
+        if (admissionCredentialCall || followUpQuestion || replyInput) checkAdmission();
+        if (replyInput && (binding.agent.runtimeId !== "pi" || binding.agent.permissionTier !== "controlled"
+          || !this.replyProviderSupported(connection.provider, connection.baseURL))) throw new WorkspaceReplyUnavailableError();
+        if (previousConnectionBinding) prepareWorkspaceCompletionConnectionReplacement(context.storage, previousConnectionBinding, binding, completionRecovery);
+        providerConnection = connectionForObjective(connection, binding.connection, task.objective);
+        const workspaceProxy = this.options.mode === "workspace" && !this.options.providerFactory
+          && runtimeRequiresWorkspaceConnection(binding.agent.runtimeId) ? context.runtimes.proxy.read() : undefined;
+        if (workspaceProxy?.readOnly) throw new Error("Workspace model proxy requires recovery");
+        const selectedProvider = this.realKey ? this.realKey.createProvider(connection, providerConnection)
+          : (this.options.providerFactory ?? (this.options.mode === "workspace" ? (saved, frozen) => createWorkspaceProvider(saved, frozen, {
+            assertCurrent() { assertWorkspaceRunContextCurrent(job!.permit!); search?.checkProviderSend(); },
+            proxyUrl: workspaceProxy?.proxyUrl,
+          }) : createWorkspaceSyntheticProvider))(connection, providerConnection,
+            { agent, objective: task.objective, colleagues: () => { const all = context.resources.agents.list().agents;
+              return commandFacts?.routingChannelId ? all.filter(row => this.localChannels(workspaceId).routingAudience(commandFacts.routingChannelId!).memberIds.includes(row.agentId)) : all; } });
+        const recovery = new WorkspaceProviderRecovery(context.storage, agentId, channel?.id, binding);
+        provider = recovery.observe(selectedProvider, binding.runId);
+      } else {
+        if (replyInput) throw new WorkspaceReplyUnavailableError();
+        if (previousConnectionBinding) throw new Error("Workspace connection replacement requires a saved connection");
+        checkAdmission();
+      }
       // Ordinary C3 prepares dependencies before acceptance. C6 first binds the exclusive claim;
       // any later dependency failure uses the original C4 pre-issuance settlement, never another owner.
       const directRequest = (origin.source === "ui" && origin.channel === "rpc") || (origin.source === "cli" && origin.channel === "cli");
@@ -3710,7 +3729,7 @@ export class LocalWorkspaceHost {
       // A new task in a human's private conversation sees a bounded view of the same conversation
       // (see recentConversationEligible for each exclusion and its reason).
       const recentEligible = !startFresh && recentConversationEligible({ resume, questionAnswer: Boolean(answeredQuestionId), channel: Boolean(channel),
-        routed: Boolean(commandFacts?.routingChannelId), delegated: Boolean(parent || parentSignal), scheduled: Boolean(scheduledConnection),
+        routed: Boolean(commandFacts?.routingChannelId), delegated: Boolean(parent || parentSignal), scheduled: Boolean(scheduledAnchor),
         origin: origin.source, runtimeId: binding.agent.runtimeId });
       // An explicit Pi/Claude native-session reset is a hard boundary for this view, as for the engine.
       const resetStart = recentEligible && resettableNativeRuntime(binding.agent.runtimeId)
@@ -3732,15 +3751,15 @@ export class LocalWorkspaceHost {
       acceptCommand();
       if (replacement) checkAdmission();
       const modelHistoryStart = value.history.length;
-      const replyAdmission = assertReplyAdmission?.(connection.apiKey);
+      const replyAdmission = assertReplyAdmission?.(connection?.apiKey);
       const replySource = replyAdmission?.authority ?? (!resume && !questionId && !decision && !followUpQuestionId && !channel
-        && !parent && !parentSignal && !scheduledConnection && !commandExecution && origin.source === "ui" && origin.channel === "rpc"
+        && !parent && !parentSignal && !scheduledAnchor && !commandExecution && origin.source === "ui" && origin.channel === "rpc"
         && this.replyToClients.has(clientId) && originalSelection?.workspaceId === workspaceId && originalSelection.agentId === agentId
         && !originalSelection.channelId && this.clients.get(clientId) === originalSelection && this.supportsReplyTo()
         && binding.agent.runtimeId === "pi" && binding.agent.permissionTier === "controlled"
-        && this.replyProviderSupported(connection.provider, connection.baseURL) ? this.replyAuthority(context, agentId) : undefined);
+        && connection && this.replyProviderSupported(connection.provider, connection.baseURL) ? this.replyAuthority(context, agentId) : undefined);
       const replyWrite: ReplyWrite | undefined = replySource ? {
-        sources: replySourceHasKnownKey({ role: "user", content: message }, connection.apiKey) ? [] : [{ ordinal: modelHistoryStart, authority: replySource }],
+        sources: replySourceHasKnownKey({ role: "user", content: message }, connection?.apiKey) ? [] : [{ ordinal: modelHistoryStart, authority: replySource }],
         ...(replyInput && replyAdmission ? { reply: { target: replyInput.target, ordinal: modelHistoryStart, requestId,
           authority: replyAdmission.authority, boundary: replyAdmission.boundary } } : {}),
       } : undefined;
@@ -3775,7 +3794,7 @@ export class LocalWorkspaceHost {
           if (current.attempt?.attemptId !== lease!.attemptId || current.attempt.runId !== binding.runId || current.attempt.state !== "running")
             throw new WorkspaceReplyUnavailableError();
           const boundary = this.replyBoundary(context, current);
-          const reference = index.accepted(current, replyInput.target, modelHistoryStart, requestId, replyAdmission.authority, boundary, connection.apiKey);
+          const reference = index.accepted(current, replyInput.target, modelHistoryStart, requestId, replyAdmission.authority, boundary, connection?.apiKey);
           assertAcceptedAuthority();
           if (this.replyBoundary(context, current) !== boundary) throw new WorkspaceReplyUnavailableError();
           return workspaceReplyPrompt(reference);
@@ -3797,31 +3816,31 @@ export class LocalWorkspaceHost {
       }
       job = { id: binding.runId, workspaceId, agentId, clientId, selectionEpoch, context, store, value, lease, controller, ...(channel ? { channelId: channel.id } : {}),
         signal: parent ? AbortSignal.any([controller.signal, parent.signal, ...(parentSignal ? [parentSignal] : [])]) : controller.signal, binding, promise: Promise.resolve(), closed: false };
-      if (replySource) job.replySource = { authority: replySource, historyStart: modelHistoryStart, apiKey: connection.apiKey };
+      if (replySource) job.replySource = { authority: replySource, historyStart: modelHistoryStart, apiKey: connection?.apiKey };
       if (acceptedReply) job.replyReference = () => {
         try { return acceptedReply(); }
         catch { controller.abort(); throw new WorkspaceReplyUnavailableError(); }
       };
       if (followUpQuestion) job.questionFollowUp = { questionId: followUpQuestion.id, afterMessageId: requestId, assertTransport: assertTransport! };
       const owned = job, tree = new WorkspaceTreeBudget(context.storage, binding.lineage.rootRunId ?? binding.runId, binding.budget, binding.lineage.depth === 1);
-      const liveContentView = !parent && !parentSignal && !scheduledConnection && !commandExecution && !this.realKey
+      const liveContentView = !parent && !parentSignal && !scheduledAnchor && !commandExecution && !this.realKey
         && origin.source === "ui" && origin.channel === "rpc" && this.liveTraceViewCurrent(owned);
       const selected = this.clients.get(clientId);
-      if (!parent && !parentSignal && !scheduledConnection && !commandExecution && !channel && !followUpQuestion && !this.realKey
+      if (!parent && !parentSignal && !scheduledAnchor && !commandExecution && !channel && !followUpQuestion && !this.realKey
         && origin.source === "ui" && origin.channel === "rpc" && this.chatWorkClients.has(clientId)
         && context.storage.scope.authority.kind === "local" && selected?.workspaceId === workspaceId && selected.agentId === agentId
         && !selected.channelId && selected.epoch === selectionEpoch && this.supportsChatWork()) {
         try {
           const commandIntent = this.chatWorkClients.get(clientId)?.commands && binding.agent.runtimeId === "codex"
             ? { message: !resume && !isContinue && !questionId && !decision ? message : undefined } : undefined;
-          owned.chatWork = { collector: new WorkspaceChatWorkCollector(binding.project, connection.apiKey, commandIntent), historyStart: value.history.length,
+          owned.chatWork = { collector: new WorkspaceChatWorkCollector(binding.project, connection?.apiKey, commandIntent), historyStart: value.history.length,
             grantRevision: context.folderGrants?.workGrantScope(agentId).revision };
         } catch { /* The work card is optional. A damaged grant store never installs a content collector. */ }
       }
-      if (!parent && !parentSignal && !scheduledConnection && !commandExecution && !followUpQuestion && !this.realKey
+      if (!parent && !parentSignal && !scheduledAnchor && !commandExecution && !followUpQuestion && !this.realKey
         && origin.source === "ui" && origin.channel === "rpc" && agent.kind === "main"
         && (this.liveSubtasksClients.has(clientId) || !channel && this.chatWorkClients.get(clientId)?.subtasks)) {
-        owned.subtasks = new WorkSubtaskCollector([connection.apiKey]);
+        owned.subtasks = new WorkSubtaskCollector(connection?.apiKey ? [connection.apiKey] : []);
         owned.subtasksHistoryStart = value.history.length;
       }
       if (liveContentView && (binding.agent.runtimeId === "codex" || binding.agent.runtimeId === "pi")
@@ -3832,7 +3851,7 @@ export class LocalWorkspaceHost {
       const observedProject = needsLegacyProject ? captureWorkspaceProjectIdentity(binding.project.root) : binding.project;
       const legacyProjectDev = needsLegacyProject && observedProject.volumeId ? context.homes.legacyDeviceForProject(agentId, observedProject) : undefined;
       owned.messageTiming = messageTiming; owned.requestId = requestId;
-      if (!parent && !channel && !scheduledConnection && origin.channel === "rpc"
+      if (!parent && !channel && !scheduledAnchor && origin.channel === "rpc"
         && (origin.source === "ui" || origin.source === "legacy_rpc" || origin.source === "cli")) {
         owned.folderUserMessage = { id: requestId, text: message };
       }
@@ -3849,9 +3868,9 @@ export class LocalWorkspaceHost {
           resourceGeneration: context.storage.run(() => currentWorkspaceResourceBinding()!.generation),
           agentId, sessionId: store.sessionId, runId: binding.runId, attemptId: lease.attemptId, historyStart: modelHistoryStart },
         { id: binding.agent.runtimeId, version: null, loginSource: "unknown",
-          model: binding.agent.runtimeId === "pi" ? binding.connection.model : null,
-          effort: binding.agent.runtimeId === "pi" ? providerConnection.reasoning : null,
-          ...(binding.agent.runtimeId === "pi" ? { effortSource: binding.connection.reasoning && binding.connection.reasoning !== "auto" ? "user" as const : "auto" as const } : {}) },
+          model: binding.agent.runtimeId === "pi" ? binding.connection?.model ?? null : null,
+          effort: binding.agent.runtimeId === "pi" ? providerConnection?.reasoning ?? null : null,
+          ...(binding.agent.runtimeId === "pi" ? { effortSource: binding.connection?.reasoning && binding.connection.reasoning !== "auto" ? "user" as const : "auto" as const } : {}) },
         { provenance: { startedAt: value.attempt!.startedAt, coreInstanceId: this.runtimeStageCoreInstance } });
         this.saveRuntimeStages(owned, true);
       } catch { /* No diagnostic initialization may change a durably accepted execution. */ }
@@ -3861,19 +3880,19 @@ export class LocalWorkspaceHost {
       const configuration = context.resources.agents.resolveTask(binding.agent);
       const tools = followUpQuestion ? [] : (commandExecution ? localWorkspaceFileTools(binding.project.root, () => { assertWorkspaceRunAdmission(owned.permit, owned.options!, binding.agent.runtimeId); },
         { legacyProject: context.project, ownHome: context.homes.path(agentId), beginWrite: () => beginWorkspaceHostWrite(context.project), onWrite: () => invalidateWorkspaceNativeEvidenceForHostWrite(context.project) },
-        undefined, context.runtimes.requiresControlledNativeRead(binding.agent.runtimeId, binding.agent.permissionTier ?? "controlled")) : this.jobTools(owned, agent, folderAccessNotice, connection.apiKey))
+        undefined, context.runtimes.requiresControlledNativeRead(binding.agent.runtimeId, binding.agent.permissionTier ?? "controlled")) : this.jobTools(owned, agent, folderAccessNotice, connection?.apiKey))
         .filter(tool => tool.name !== WORKSPACE_SEARCH_TOOL
         && (!(recoveryRestriction || readOnlyRetry) || RECOVERY_READ_TOOLS.has(tool.name) && tool.kind === "read" && !tool.classify && tool.trustBoundary !== "external")
         && (!commandExecution || isWorkspaceScopedFileTool(tool))
         && legacyPolicyAllowsTool(configuration.toolPolicy, tool.name, tool.kind));
       if (this.workspaceSearch.available && this.options.mode === "workspace" && binding.agent.runtimeId === "pi"
-        && (binding.agent.permissionTier ?? "controlled") === "controlled" && !this.realKey && !connection.credentialFile
-        && !channel && !parent && !parentSignal && !scheduledConnection && !commandExecution && !followUpQuestion
+        && (binding.agent.permissionTier ?? "controlled") === "controlled" && !this.realKey && connection && !connection.credentialFile
+        && !channel && !parent && !parentSignal && !scheduledAnchor && !commandExecution && !followUpQuestion
         && !resume && !recoveryRestriction && !readOnlyRetry && origin.source === "ui" && origin.channel === "rpc"
         && tools.some(tool => tool.name === "workspace_read" && isWorkspaceScopedFileTool(tool))
         && legacyPolicyAllowsTool(configuration.toolPolicy, WORKSPACE_SEARCH_TOOL, "read")) {
         search = new WorkspaceSearchSession(this.workspaceSearch, {
-          project: binding.project, managedRoot: true, sharedLegacyRoot: binding.project.root === context.project, apiKey: connection.apiKey,
+          project: binding.project, managedRoot: true, sharedLegacyRoot: binding.project.root === context.project, apiKey: connection?.apiKey,
           assertCurrent: () => {
             if (!this.privateChatAttached(owned) || this.jobs.get(owned.id) !== owned) throw new Error("Workspace search view changed");
             assertWorkspaceRunAdmission(owned.permit, owned.options!, "pi");
@@ -3896,7 +3915,7 @@ export class LocalWorkspaceHost {
           usedTokens: () => { const usage = tree.read().usage; return usage.inputTokens + usage.outputTokens; }, replyReference: owned.replyReference },
         observeContext: observation => { owned.lease.assertCurrent(); audit.append(observation); },
         assertClaudeAuthView: this.options.mode === "workspace" && binding.agent.runtimeId === "claude"
-          && !channel && !parent && !parentSignal && !scheduledConnection && !commandExecution && !this.realKey
+          && !channel && !parent && !parentSignal && !scheduledAnchor && !commandExecution && !this.realKey
           && origin.source === "ui" && origin.channel === "rpc" && this.privateChatAttached(owned) ? () => {
             if (!this.privateChatAttached(owned)) throw new Error("Claude private conversation view changed");
             assertTransport?.();
@@ -3913,7 +3932,7 @@ export class LocalWorkspaceHost {
             throw new Error("Workspace structured pause is unavailable");
           new WorkspacePausedCloseoutStore(context.storage, store.sessionId).record({ ...closeout, runId: owned.id, attemptId: owned.lease.attemptId });
         } : undefined,
-        onRateLimit: !parent && !channel && !scheduledConnection && !commandExecution && !this.realKey && binding.budget.mode === "interactive"
+        onRateLimit: binding.connection !== null && !parent && !channel && !scheduledAnchor && !commandExecution && !this.realKey && binding.budget.mode === "interactive"
           && origin.source === "ui" && origin.channel === "rpc" ? (outcome, observedAt, replaySafe) => this.waitForRateLimit(owned, outcome, observedAt, replaySafe) : undefined,
         runtimeStages: owned.runtimeStages, chatWork: owned.chatWork?.collector, messageTiming: owned.messageTiming,
         onNativeRisks: events => {
@@ -3984,10 +4003,10 @@ export class LocalWorkspaceHost {
           return decision.approved;
         }, quiet: true, hooks: false, extraTools: tools,
         ...(previewSubscription ? { onAssistantPreview: publishPreview } : {}),
-        ...(previewSubscription && binding.agent.runtimeId === "pi" && this.options.mode === "workspace" && connection.apiKey
+        ...(previewSubscription && binding.agent.runtimeId === "pi" && this.options.mode === "workspace" && connection?.apiKey
           ? { createPiReplyPreview: (additionalSecrets: readonly (string | undefined)[] = []) => {
             if (activePiPreview || owned.previewSeq || !canPreview()) return;
-            const knownSecrets = [connection.apiKey, ...additionalSecrets].filter((secret): secret is string => Boolean(secret));
+            const knownSecrets = [connection?.apiKey, ...additionalSecrets].filter((secret): secret is string => Boolean(secret));
             const preview = createPiReplyPreview({ knownSecrets, isCurrent: canPreview, emit: text => {
               owned.messageTiming?.mark("T5");
               publishPreview({ nativeTurnId: owned.lease.attemptId, itemId: "pi-reply", text });
@@ -4294,7 +4313,7 @@ export class LocalWorkspaceHost {
     }
   }
   private noteCredentialFailure(job: LocalJob, error: unknown) {
-    if (job.binding.agent.runtimeId === "claude") return; // Claude uses its native login and never owns the Workspace connection key.
+    if (!job.binding.connection || !runtimeRequiresWorkspaceConnection(job.binding.agent.runtimeId)) return;
     if (job.context.connections instanceof WorkspaceSecureConnections && /\b401\b|authentication_error|invalid.api.key/i.test(String(error))) {
       try { job.context.connections.markCredentialInvalid(job.binding.connection); } catch { /* Preserve uncertain metadata; no probe or retry. */ }
     }

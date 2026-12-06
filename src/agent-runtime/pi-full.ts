@@ -62,6 +62,8 @@ function newPiWorkspaceNativePolicy(permit: NonNullable<RunOpts["workspaceRun"]>
 export async function runFullProtectedPi(history: NeutralMsg[], options: RunOpts, installer: WorkspaceRuntimeInstaller): Promise<RunOutcome> {
   const permit = options.workspaceRun;
   if (!permit) return { status: "error", error: "Pi protected mode requires a trusted Workspace permit" };
+  const connection = permit.binding.connection;
+  if (!connection) return { status: "error", error: "Pi protected mode requires a bound Workspace connection" };
   const assertCurrent = () => assertWorkspaceRunAdmission(permit, options, "pi");
   assertCurrent();
   // Do not launch native writes against a branch which has not yet received the common C-lite N1 contract.
@@ -99,7 +101,7 @@ export async function runFullProtectedPi(history: NeutralMsg[], options: RunOpts
         assertCurrent();
         const context = await installer.prepareBuiltinPi(native.signal); assertCurrent();
         const standing = activeArgs!.systemParts?.filter(part => part.stability !== "turn").map(part => part.content).join("\n\n") || activeArgs!.system;
-        const standingHash = createHash("sha256").update(canonical([standing, permit.binding.agent.configRevision, permit.binding.connection.model])).digest("hex");
+        const standingHash = createHash("sha256").update(canonical([standing, permit.binding.agent.configRevision, connection.model])).digest("hex");
         sessionStore = new PiNativeSessionStore(workspaceRuntimeStorage(permit), permit.binding, history, standingHash);
         const root = sessionStore.root, agentDir = join(root, "agent");
         for (const name of ["auth.json", "models.json", "models-store.json"]) writeConfig(root, name, {});
@@ -108,7 +110,7 @@ export async function runFullProtectedPi(history: NeutralMsg[], options: RunOpts
         const storage = workspaceRuntimeStorage(permit);
         const continuationStore = storage.run(() => createCodingContinuationStore(workspaceStateHome(), {
           workerId: "pi-native-" + permit.binding.agent.agentId, providerSessionId: "ext_pi_" + createHash("sha256").update(permit.binding.runId).digest("hex").slice(0, 24),
-          cwd: options.ctx.cwd, providerId: options.provider.id, model: permit.binding.connection.model,
+          cwd: options.ctx.cwd, providerId: options.provider.id, model: connection.model,
           connectionRuntimeKey: createHash("sha256").update(canonical(permit.binding.connection)).digest("hex"),
         }));
         gateway = await createCodingHostBridge({ continuationStore: { load: key => storage.run(() => continuationStore.load(key)),
@@ -142,7 +144,7 @@ export async function runFullProtectedPi(history: NeutralMsg[], options: RunOpts
           PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1", HARA_UPDATE_CHECK: "0", NO_COLOR: "1", NODE_DISABLE_COMPILE_CACHE: "1",
           PATH: dirname(launch.command) + ":/usr/bin:/bin:/usr/sbin:/sbin", XDG_CONFIG_HOME: join(root, "home/.config"), XDG_CACHE_HOME: join(root, "home/.cache"),
           XDG_DATA_HOME: join(root, "home/.local/share") };
-        safe(() => stages?.setRuntime({ id: "pi", version: "1.5.0", loginSource: "isolated", model: permit.binding.connection.model }));
+        safe(() => stages?.setRuntime({ id: "pi", version: "1.5.0", loginSource: "isolated", model: connection.model }));
         endSpawn = safe(() => stages?.beginEvent("spawn")); endCold = safe(() => stages?.beginEvent("cold_start", { source: "native_event" }));
         rpc = new PiRpcProcess({ ...launch, env, configuration: config, cwd: options.ctx.cwd, boundary: processBoundary(policy, launch, env, options.ctx.cwd),
           timeoutMs: permit.binding.budget.timeoutMs, governedPrompt: permit.binding.budget.mode === "interactive", signal: native.signal, onAccepted: () => sessionStore!.accepted(),

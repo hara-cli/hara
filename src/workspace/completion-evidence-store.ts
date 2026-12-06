@@ -37,6 +37,7 @@ function completionEvidenceState(storage: WorkspaceResourceStorage, input: Works
 
 function completionBinding(storage: WorkspaceResourceStorage, input: WorkspaceRunBinding) {
   const current = freezeWorkspaceRunBinding(input);
+  if (current.connection === null) return current;
   const connection = new WorkspaceProviderRecovery(storage, current.agent.agentId, undefined, current).completionConnection();
   return connection ? freezeWorkspaceRunBinding({ ...current, connection }) : current;
 }
@@ -49,6 +50,7 @@ export function prepareWorkspaceCompletionConnectionReplacement(storage: Workspa
   if (!workspaceRunBindingsEqual({ ...previous, connection: next.connection }, next))
     throw new Error("Workspace completion authority changed during connection replacement");
   const original = completionBinding(storage, previous);
+  if (!original.connection || !next.connection) throw new Error("Workspace completion authority changed during connection replacement");
   const { snapshot } = completionEvidenceState(storage, original).read();
   if (snapshot.agentBoundaryAuthority || snapshot.effects?.some(effect => effect.state !== "completed")
     || snapshot.observations.some(observation => observation.mutating && (!observation.receipt || observation.ambiguous)))
