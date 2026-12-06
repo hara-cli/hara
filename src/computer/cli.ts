@@ -1,13 +1,18 @@
-import { ComputerConnectionStore } from "./connection.js";
+import { ComputerConnectionStore, verifyComputerConnection, type ComputerRunLease } from "./connection.js";
 import { authorizeComputer } from "./authorize.js";
 import { ComputerConnector, probeComputerRuntimes } from "./connector.js";
 import { computerCredentialAudience, computerHttpOrigin, computerRegion, type ComputerPlatform } from "./protocol.js";
 import { launchBrowserUrl } from "../tools/open-browser.js";
+import { readComputerStatus } from "./status.js";
+import { prepareComputerWorkspaceHost } from "./workspace-host.js";
 
 function usage() {
   console.log("hara computer connect [--account-origin <url>] [--label <name>]");
-  console.log("hara computer start");
-  console.log("Connect requires your explicit browser approval. Start establishes the C0 device connection; local task execution is not yet enabled.");
+  console.log("hara computer start [--workspace <absolute-directory>]");
+  console.log("hara computer status");
+  console.log("hara computer disconnect");
+  console.log("Connect requires your explicit browser approval. Start optionally selects an isolated local Workspace; remote task execution is not enabled.");
+  console.log("Status reports local metadata only. Disconnect removes local enrollment; revoke the device in the web console as well.");
 }
 
 const errors: Record<string, string> = {
@@ -19,6 +24,13 @@ const errors: Record<string, string> = {
   COMPUTER_AUTH_EXPIRED: "The approval window expired. Run hara computer connect again.",
   COMPUTER_AUTH_STATE_CONFLICT: "The approval is no longer valid. Run hara computer connect again.",
   COMPUTER_CANCELLED: "The computer connection request was cancelled.",
+  COMPUTER_WORKSPACE_INVALID: "Select an existing, canonical, locally owned project directory, not a home, system root, link, private state or credential directory.",
+  COMPUTER_WORKSPACE_CHANGED: "The selected Workspace identity changed. Stop and explicitly select it again.",
+  COMPUTER_WORKSPACE_UNAVAILABLE: "The isolated Workspace could not be prepared. No remote task was started.",
+  COMPUTER_WORKSPACE_EXIT_UNCONFIRMED: "The isolated Workspace did not confirm cleanup. Its start lease is preserved.",
+  COMPUTER_LEASE_CHANGED: "The computer lease changed. No replacement operation was started.",
+  COMPUTER_CONNECTION_CHANGED: "Computer enrollment changed during the operation. Check the current local status.",
+  COMPUTER_ARGUMENTS_INVALID: "Invalid computer command arguments. Run hara computer --help.",
 };
 
 function platform(): ComputerPlatform {
@@ -62,23 +74,47 @@ function connectOptions(args: string[]) {
     issuer: process.env.HARA_ACCOUNT_AUTH_ISSUER, audience: configuredComputerAudience() };
 }
 
+function startWorkspace(args: string[]): string | undefined {
+  if (!args.length) return;
+  if (args.length !== 2 || args[0] !== "--workspace" || !args[1] || args[1].startsWith("--")) {
+    throw new Error("COMPUTER_ARGUMENTS_INVALID");
+  }
+  return args[1];
+}
+
 export async function mainComputerCli(args: string[]): Promise<void> {
   if (!args.length || args.includes("--help") || args.includes("-h")) { usage(); return; }
   const [command, ...rest] = args;
-  if (command !== "connect" && command !== "start" || command === "start" && rest.length) {
+  if (!command || !["connect", "start", "status", "disconnect"].includes(command) || (command === "status" || command === "disconnect") && rest.length) {
     usage(); process.exitCode = 1; return;
   }
   const abort = new AbortController();
   const onSignal = () => abort.abort();
   process.once("SIGINT", onSignal);
   process.once("SIGTERM", onSignal);
-  let releaseLease: (() => void) | undefined;
+  let releaseLease: ComputerRunLease | undefined;
+  let workspace: Awaited<ReturnType<typeof prepareComputerWorkspaceHost>> | undefined;
   try {
+    if (command === "status") {
+      console.log(JSON.stringify(await readComputerStatus({
+        store: ComputerConnectionStore.openExisting(), audience: configuredComputerAudience(),
+        allowInsecureLoopback: process.env.HARA_ALLOW_INSECURE_LOOPBACK === "1", signal: abort.signal,
+      }), null, 2));
+      return;
+    }
+    if (command === "disconnect") {
+      const store = ComputerConnectionStore.openExisting();
+      const removed = store?.disconnect() ?? false;
+      console.log(removed ? "Local computer enrollment removed." : "No local computer enrollment.");
+      console.log("Revoke this computer in the web console as well. No remote revocation was requested.");
+      return;
+    }
     if (command === "connect") {
       const options = connectOptions(rest);
       const store = new ComputerConnectionStore();
+      releaseLease = store.acquireRunLease();
       await authorizeComputer({
-        ...options, store, signal: abort.signal,
+        ...options, store, signal: abort.signal, assertLease: releaseLease.assertCurrent,
         showCode: display => {
           // Deliberate local UI: the short-lived code is shown once for
           // browser approval, never in the URL or the private state file.
@@ -92,15 +128,29 @@ export async function mainComputerCli(args: string[]): Promise<void> {
       console.log("Computer connected. Run hara computer start to go online.");
       return;
     }
-    const store = new ComputerConnectionStore();
-    const saved = store.snapshot();
-    if (!saved) { console.error("No computer connection. Run hara computer connect first."); process.exitCode = 1; return; }
-    releaseLease = store.acquireRunLease();
+    const requestedWorkspace = startWorkspace(rest);
+    const store = ComputerConnectionStore.openExisting();
+    const saved = store?.snapshot();
+    if (!store || !saved) { console.error("No computer connection. Run hara computer connect first."); process.exitCode = 1; return; }
+    const selection = requestedWorkspace === undefined ? undefined : store.selectWorkspace(requestedWorkspace);
+    const lease = store.acquireRunLease(selection);
+    releaseLease = lease;
+    const audience = configuredComputerAudience();
+    const allowInsecureLoopback = process.env.HARA_ALLOW_INSECURE_LOOPBACK === "1";
+    await verifyComputerConnection(saved.record, allowInsecureLoopback, audience);
+    abort.signal.throwIfAborted();
+    store.assertCurrent(saved.text);
+    lease.assertCurrent();
+    if (selection) {
+      workspace = await prepareComputerWorkspaceHost(store, selection, lease);
+      abort.signal.throwIfAborted();
+      console.log("Local Workspace selected. Remote execution remains disabled.");
+    }
     const probeHome = store.probeHome();
     const connector = new ComputerConnector({
-      connection: saved.record, allowInsecureLoopback: process.env.HARA_ALLOW_INSECURE_LOOPBACK === "1",
-      computerAudience: configuredComputerAudience(),
-      assertCurrent: () => store.assertCurrent(saved.text),
+      connection: saved.record, allowInsecureLoopback,
+      computerAudience: audience,
+      assertCurrent: () => { store.assertCurrent(saved.text); lease.assertCurrent(); workspace?.assertCurrent(); },
       detectRuntimes: signal => probeComputerRuntimes({ home: probeHome, probeHome, path: process.env.PATH, signal }),
       onState: state => {
         if (state === "online") console.log("Computer online.");
@@ -110,7 +160,9 @@ export async function mainComputerCli(args: string[]): Promise<void> {
     });
     const result = await connector.run(abort.signal);
     if (result.state === "reconnect_required") {
-      console.error("Computer authorization is no longer usable; run hara computer connect again.");
+      console.error(result.reason === "connection_changed"
+        ? "Local enrollment or Workspace selection changed. Check computer status and explicitly select again."
+        : "Computer authorization is no longer usable; run hara computer connect again.");
       process.exitCode = 1;
     } else if (result.state === "failed") {
       if (result.reason === "exit_unconfirmed") releaseLease = undefined; // an uncertain socket must not admit a successor
@@ -119,9 +171,16 @@ export async function mainComputerCli(args: string[]): Promise<void> {
     }
   } catch (error) {
     const code = error instanceof Error ? error.message : "";
+    if (code === "COMPUTER_WORKSPACE_EXIT_UNCONFIRMED") releaseLease = undefined;
     console.error(abort.signal.aborted ? errors.COMPUTER_CANCELLED : errors[code] ?? "Computer operation failed safely; check the local configuration or reconnect.");
     if (!abort.signal.aborted) process.exitCode = 1;
   } finally {
+    try { await workspace?.close(); }
+    catch {
+      releaseLease = undefined;
+      console.error(errors.COMPUTER_WORKSPACE_EXIT_UNCONFIRMED);
+      process.exitCode = 1;
+    }
     releaseLease?.();
     process.removeListener("SIGINT", onSignal);
     process.removeListener("SIGTERM", onSignal);

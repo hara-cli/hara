@@ -1,15 +1,16 @@
-import { lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, realpathSync, rmSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { createLocalJWKSet, jwtVerify } from "jose";
 import { z } from "zod";
 import {
-  assertPrivateStateDirectory, ensurePrivateStateSubdirectory,
-  readPrivateStateFileSnapshotSync, writePrivateStateFileSync, writePrivateStateBytesOnceSync, removePrivateStateFile,
-  type PrivateStateFileBinding,
+  assertPrivateStateDirectory, writePrivateStateFileSync, writePrivateStateBytesOnceSync, removePrivateStateFile,
+  type PrivateStateFileBinding, type PrivateStateFileSnapshot,
 } from "../security/private-state.js";
 import { effectiveHomeDir } from "../runtime.js";
 import { base64url, computerCredentialAudience, computerHttpOrigin, computerPlatform, computerRegion, hashHex, readComputerPrivateKey, sha256, uuid } from "./protocol.js";
+import { assertComputerWorkspaceCurrent, computerWorkspaceSelection, selectComputerWorkspace,
+  type ComputerWorkspaceSelection } from "./workspace-binding.js";
 
 const signingJwk = z.object({
   kty: z.literal("EC"), crv: z.literal("P-256"), x: base64url(43, 43), y: base64url(43, 43),
@@ -89,16 +90,33 @@ export async function verifyComputerConnection(value: unknown, allowInsecureLoop
 function assertOwnerDirectory(folder: string) {
   const info = lstatSync(folder);
   if (!info.isDirectory() || info.isSymbolicLink() || info.uid !== process.getuid?.() || (info.mode & 0o777) !== 0o700
+    || !Number.isSafeInteger(info.dev) || !Number.isSafeInteger(info.ino)
     || realpathSync.native(folder) !== folder) throw new Error("COMPUTER_PRIVATE_STORE_UNAVAILABLE");
   return info;
 }
 
-function assertOwnerFile(filename: string) {
-  const info = lstatSync(filename);
-  if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.uid !== process.getuid?.()
-    || (info.mode & 0o777) !== 0o600 || info.size > 32_768) throw new Error("COMPUTER_PRIVATE_STORE_UNAVAILABLE");
-  return info;
+function missing(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException)?.code === "ENOENT";
 }
+
+function connectionHome(home: string): string {
+  // chmod's synthetic Windows mode is not a protective ACL.
+  if (process.platform === "win32" || !isAbsolute(home) || home.length > 4096 || home.includes("\0")) {
+    throw new Error("COMPUTER_PRIVATE_STORE_UNAVAILABLE");
+  }
+  const requested = resolve(home);
+  return join(realpathSync.native(dirname(requested)), basename(requested));
+}
+
+const leaseSchema = z.object({
+  pid: z.number().int().positive().safe(), nonce: uuid,
+  workspace: computerWorkspaceSelection.optional(),
+}).strict();
+export type ComputerRunLease = (() => void) & { assertCurrent(): void };
+export type ComputerLeaseStatus = Readonly<{
+  lease: "absent" | "present_unverified";
+  workspace: "none" | "selected" | "changed";
+}>;
 
 /** Private state is selected by the local CLI, never by Cloud data. Keep the
  * exact HARA_HOME namespace; no import of existing profile/config/credentials. */
@@ -107,50 +125,85 @@ export class ComputerConnectionStore {
   private readonly root: string;
   private readonly rootIdentity: { dev: number; ino: number };
   private readonly directory: string;
+  private readonly leases = new WeakMap<ComputerRunLease, ComputerWorkspaceSelection | null>();
 
-  constructor(home = process.env.HARA_HOME ?? join(effectiveHomeDir(), ".hara")) {
-    // chmod's synthetic Windows mode is not a protective ACL. Do not put a
-    // device private key in a Windows file until its private ACL is verified.
-    if (process.platform === "win32" || !isAbsolute(home) || home.length > 4096 || home.includes("\0")) {
-      throw new Error("COMPUTER_PRIVATE_STORE_UNAVAILABLE");
-    }
+  constructor(home = process.env.HARA_HOME ?? join(effectiveHomeDir(), ".hara"), create = true) {
     try {
-      const requested = resolve(home);
-      const root = join(realpathSync.native(dirname(requested)), basename(requested));
-      try { mkdirSync(root, { mode: 0o700 }); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+      const root = connectionHome(home);
+      if (create) try { mkdirSync(root, { mode: 0o700 }); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
       const rootIdentity = assertOwnerDirectory(root);
       this.root = root;
       this.rootIdentity = { dev: rootIdentity.dev, ino: rootIdentity.ino };
       this.directory = join(root, "computer");
-      try { mkdirSync(this.directory, { mode: 0o700 }); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
-      assertOwnerDirectory(this.directory);
+      if (create) try { mkdirSync(this.directory, { mode: 0o700 }); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+      const directory = assertOwnerDirectory(this.directory);
       this.binding = {
-        directory: ensurePrivateStateSubdirectory(root, ["computer"]),
+        directory: { path: this.directory, dev: directory.dev, ino: directory.ino },
         path: join(this.directory, "connection.json"),
       };
       this.assertDirectory();
     } catch { throw new Error("COMPUTER_PRIVATE_STORE_UNAVAILABLE"); }
   }
 
+  /** Status/disconnect must not create or tighten a namespace merely to
+   * discover whether it exists. Malformed or inaccessible is not absent. */
+  static openExisting(home = process.env.HARA_HOME ?? join(effectiveHomeDir(), ".hara")): ComputerConnectionStore | null {
+    try {
+      const root = connectionHome(home);
+      try { assertOwnerDirectory(root); assertOwnerDirectory(join(root, "computer")); }
+      catch (error) { if (missing(error)) return null; throw error; }
+      return new ComputerConnectionStore(root, false);
+    } catch (error) {
+      if (missing(error)) return null;
+      throw new Error("COMPUTER_PRIVATE_STORE_UNAVAILABLE");
+    }
+  }
+
   private assertDirectory(): void {
     const root = assertOwnerDirectory(this.root);
     if (root.dev !== this.rootIdentity.dev || root.ino !== this.rootIdentity.ino) throw new Error("COMPUTER_PRIVATE_STORE_UNAVAILABLE");
+    assertOwnerDirectory(this.directory);
     assertPrivateStateDirectory(this.binding.directory);
+  }
+
+  // Strictly observational, including when permissions drift. Unlike the
+  // migrating private-state reader this never repairs a file's mode.
+  private readOwnedFile(path: string, limit: number): PrivateStateFileSnapshot<bigint> | null {
+    this.assertDirectory();
+    let before;
+    try { before = lstatSync(path, { bigint: true }); }
+    catch (error) { if (missing(error)) { this.assertDirectory(); return null; } throw error; }
+    const valid = (info: typeof before) => info.isFile() && !info.isSymbolicLink()
+      && info.uid === BigInt(process.getuid!()) && info.nlink === 1n
+      && (info.mode & 0o777n) === 0o600n && info.size <= BigInt(limit);
+    const same = (info: typeof before) => valid(info) && info.dev === before.dev && info.ino === before.ino
+      && info.size === before.size && info.mtimeNs === before.mtimeNs && info.ctimeNs === before.ctimeNs;
+    if (!valid(before)) throw new Error("COMPUTER_PRIVATE_STORE_UNAVAILABLE");
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      if (!same(fstatSync(fd, { bigint: true }))) throw new Error("COMPUTER_PRIVATE_STORE_UNAVAILABLE");
+      const bytes = Buffer.alloc(limit + 1);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const count = readSync(fd, bytes, offset, bytes.length - offset, null);
+        if (count === 0) break;
+        offset += count;
+      }
+      if (BigInt(offset) !== before.size || !same(fstatSync(fd, { bigint: true }))
+        || !same(lstatSync(path, { bigint: true }))) throw new Error("COMPUTER_PRIVATE_STORE_UNAVAILABLE");
+      this.assertDirectory();
+      return { text: new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, offset)),
+        dev: before.dev, ino: before.ino, mode: 0o600, nlink: 1, size: offset,
+        mtimeMs: before.mtimeMs, ctimeMs: before.ctimeMs, mtimeNs: before.mtimeNs, ctimeNs: before.ctimeNs };
+    } finally { closeSync(fd); }
   }
 
   /** Keep CAS bytes private; an expired connection can be replaced only after
    * a new explicit browser approval. Unexpected or malformed data fails closed. */
   snapshot(): { text: string; record: ComputerConnection } | null {
     try {
-      this.assertDirectory();
-      let before;
-      try { before = assertOwnerFile(this.binding.path); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
-      const saved = readPrivateStateFileSnapshotSync(this.binding.path, 32_768);
-      const after = assertOwnerFile(this.binding.path);
-      this.assertDirectory();
-      if (!saved || before.dev !== after.dev || before.ino !== after.ino || before.dev !== saved.dev || before.ino !== saved.ino
-        || before.ctimeMs !== after.ctimeMs || before.mtimeMs !== after.mtimeMs) throw new Error();
+      const saved = this.readOwnedFile(this.binding.path, 32_768);
+      if (!saved) return null;
       return { text: saved.text, record: connectionSchema.parse(JSON.parse(saved.text)) };
     } catch { throw new Error("COMPUTER_PRIVATE_STORE_UNAVAILABLE"); }
   }
@@ -172,24 +225,102 @@ export class ComputerConnectionStore {
     if (this.snapshot()?.text !== text) throw new Error("COMPUTER_CONNECTION_CHANGED");
   }
 
-  acquireRunLease(): () => void {
+  selectWorkspace(path: string): ComputerWorkspaceSelection {
+    this.assertDirectory();
+    return selectComputerWorkspace(path, this.root);
+  }
+
+  assertWorkspaceCurrent(selection: ComputerWorkspaceSelection): void {
+    this.assertDirectory();
+    assertComputerWorkspaceCurrent(selection, this.root);
+  }
+
+  leaseStatus(): ComputerLeaseStatus {
+    try {
+      const existing = this.readOwnedFile(join(this.directory, "start.lock"), 8192);
+      if (!existing) return { lease: "absent", workspace: "none" };
+      const lease = leaseSchema.parse(JSON.parse(existing.text));
+      let workspace: ComputerLeaseStatus["workspace"] = "none";
+      if (lease.workspace) {
+        try { this.assertWorkspaceCurrent(lease.workspace); workspace = "selected"; }
+        catch { workspace = "changed"; }
+      }
+      // A private lease also survives a crash or uncertain exit. Its
+      // presence is never evidence that the computer is online.
+      return { lease: "present_unverified", workspace };
+    } catch { throw new Error("COMPUTER_PRIVATE_STORE_UNAVAILABLE"); }
+  }
+
+  acquireRunLease(workspace?: ComputerWorkspaceSelection): ComputerRunLease {
     const path = join(this.directory, "start.lock");
-    const text = JSON.stringify({ pid: process.pid, nonce: randomUUID() });
+    const text = JSON.stringify(leaseSchema.parse({ pid: process.pid, nonce: randomUUID(), ...(workspace ? { workspace } : {}) }));
+    if (workspace) this.assertWorkspaceCurrent(workspace);
     try {
       this.assertDirectory();
       writePrivateStateBytesOnceSync({ directory: this.binding.directory, path }, Buffer.from(text), {
         assertCurrent: () => this.assertDirectory(),
       });
-      assertOwnerFile(path);
-      const own = readPrivateStateFileSnapshotSync(path, 1024);
+      const own = this.readOwnedFile(path, 8192);
       if (!own || own.text !== text) throw new Error();
-      return () => {
+      const assertCurrent = () => {
+        const current = this.readOwnedFile(path, 8192);
+        if (!current || current.text !== own.text || current.dev !== own.dev || current.ino !== own.ino
+          || current.ctimeNs !== own.ctimeNs || current.mtimeNs !== own.mtimeNs) {
+          throw new Error("COMPUTER_LEASE_CHANGED");
+        }
+        if (workspace) this.assertWorkspaceCurrent(workspace);
+      };
+      const release = () => {
+        this.leases.delete(lease);
         try {
           this.assertDirectory();
           removePrivateStateFile(path, own, this.binding.directory);
         } catch { /* preserve an uncertain or replaced lock, never remove a successor */ }
       };
+      const lease = Object.assign(release, { assertCurrent });
+      this.leases.set(lease, workspace ?? null);
+      return lease;
     } catch { throw new Error("COMPUTER_ALREADY_RUNNING"); }
+  }
+
+  /** Delete only the exact local Computer credential/config file. No network
+   * revocation, legacy imports, profile cleanup, or removal of other state. */
+  disconnect(): boolean {
+    const lease = this.acquireRunLease();
+    let removalStarted = false, removalConfirmed = false;
+    try {
+      const existing = this.readOwnedFile(this.binding.path, 32_768);
+      if (!existing) return false;
+      lease.assertCurrent();
+      removalStarted = true;
+      removePrivateStateFile(this.binding.path, existing, this.binding.directory);
+      if (this.readOwnedFile(this.binding.path, 32_768)) throw new Error();
+      removalConfirmed = true;
+      return true;
+    } catch { throw new Error("COMPUTER_PRIVATE_STORE_UNAVAILABLE"); }
+    finally { if (!removalStarted || removalConfirmed) lease(); }
+  }
+
+  /** A private, per-start Host namespace, never the selected project or its
+   * HOME. Retire only after the isolated Host has confirmed close. */
+  openWorkspaceState(selection: ComputerWorkspaceSelection, lease: ComputerRunLease): {
+    root: string; assertCurrent(): void; retire(): void;
+  } {
+    if (this.leases.get(lease) !== selection) throw new Error("COMPUTER_WORKSPACE_INVALID");
+    this.assertWorkspaceCurrent(selection);
+    lease.assertCurrent();
+    const root = mkdtempSync(join(this.directory, "workspace-session-"));
+    const identity = assertOwnerDirectory(root);
+    const assertIdentity = () => {
+      this.assertDirectory();
+      const current = assertOwnerDirectory(root);
+      if (current.dev !== identity.dev || current.ino !== identity.ino) throw new Error("COMPUTER_WORKSPACE_CHANGED");
+    };
+    return {
+      root,
+      assertCurrent: () => { assertIdentity(); lease.assertCurrent(); this.assertWorkspaceCurrent(selection); },
+      retire: () => { assertIdentity(); rmSync(root, { recursive: true }); },
+    };
   }
 
   probeHome(): string {

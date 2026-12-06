@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash, createPublicKey, generateKeyPairSync, randomBytes, randomUUID, verify } from "node:crypto";
-import { chmod, link, lstat, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import test from "node:test";
@@ -16,6 +16,8 @@ import {
 import { ComputerConnectionStore, verifyComputerConnection } from "../dist/computer/connection.js";
 import { authorizeComputer } from "../dist/computer/authorize.js";
 import { ComputerConnector, computerReconnectDelay, probeComputerRuntimes } from "../dist/computer/connector.js";
+import { readComputerStatus } from "../dist/computer/status.js";
+import { prepareComputerWorkspaceHost } from "../dist/computer/workspace-host.js";
 
 const fixtureIssuer = "https://account.example.test";
 const audience = "hara-computer";
@@ -147,6 +149,197 @@ test("private connection is one owner-only file, CAS and run lease reject drift"
   await assert.rejects(verifyComputerConnection({ ...record, realmId: randomUUID() }, true), /COMPUTER_CREDENTIAL_INVALID/);
   await assert.rejects(verifyComputerConnection({ ...record, collabOrigin: "https://nonloopback.example.test" }, true), /COMPUTER_CREDENTIAL_INVALID/);
   await assert.rejects(verifyComputerConnection(record, false), /COMPUTER_CREDENTIAL_INVALID/);
+});
+
+test("C1 local Workspace choice rejects homes, protected roots, symlink components, private state, and a replaced directory", { skip: process.platform === "win32" }, async t => {
+  const root = await realpath(await fixture(t)), home = join(root, "state"), project = join(root, "project");
+  const store = new ComputerConnectionStore(home);
+  await mkdir(project, { mode: 0o700 });
+  await mkdir(join(project, "nested"), { mode: 0o700 });
+  await mkdir(join(root, ".ssh"), { mode: 0o700 });
+  await mkdir(join(root, ".hara"), { mode: 0o700 });
+  await symlink(project, join(root, "alias"));
+  await writeFile(join(root, "file"), "fixture");
+  const invalid = ["/", "/System", "/usr", userInfo().homedir, process.env.HOME, home, join(home, "computer"), root,
+    join(root, ".ssh"), join(root, ".hara"), join(root, "alias"), join(root, "alias", "nested"),
+    join(root, "missing"), join(root, "file"), "./project", project + "/../project"];
+  for (const path of invalid) assert.throws(() => store.selectWorkspace(path), /COMPUTER_WORKSPACE_INVALID/);
+  await chmod(project, 0o777);
+  assert.throws(() => store.selectWorkspace(project), /COMPUTER_WORKSPACE_INVALID/);
+  await chmod(project, 0o700);
+  const scope = store.selectWorkspace(project);
+  assert.equal(scope.path, project);
+  assert.equal(scope.ino, String((await lstat(project, { bigint: true })).ino));
+  const lease = store.acquireRunLease(scope);
+  assert.deepEqual(store.leaseStatus(), { lease: "present_unverified", workspace: "selected" });
+  await rename(project, join(root, "previous-project"));
+  await mkdir(project, { mode: 0o700 });
+  assert.throws(() => lease.assertCurrent(), /COMPUTER_WORKSPACE_CHANGED/);
+  assert.deepEqual(store.leaseStatus(), { lease: "present_unverified", workspace: "changed" });
+  lease();
+  assert.deepEqual(store.leaseStatus(), { lease: "absent", workspace: "none" });
+});
+
+test("C1 prepares a real isolated LocalWorkspaceHost and retires only its owned transient root, without reading or changing the project", { skip: process.platform === "win32" }, async t => {
+  const root = await realpath(await fixture(t)), home = join(root, "state"), project = join(root, "project");
+  await mkdir(project, { mode: 0o700 });
+  await writeFile(join(project, "README.md"), "PRIVATE_PROJECT_SENTINEL");
+  const store = new ComputerConnectionStore(home), scope = store.selectWorkspace(project), lease = store.acquireRunLease(scope);
+  const prepared = await prepareComputerWorkspaceHost(store, scope, lease);
+  try {
+    prepared.assertCurrent();
+    const entries = (await readdir(join(home, "computer"))).filter(name => name.startsWith("workspace-session-"));
+    assert.equal(entries.length, 1);
+    const stateRoot = join(home, "computer", entries[0]);
+    assert.equal((await lstat(stateRoot)).mode & 0o777, 0o700);
+    const marker = JSON.parse(await readFile(join(stateRoot, ".hara", "workspace-root-v1.json"), "utf8"));
+    assert.equal(marker.kind, "hara-workspace");
+    assert.deepEqual(await readdir(project), ["README.md"]);
+    assert.equal(await readFile(join(project, "README.md"), "utf8"), "PRIVATE_PROJECT_SENTINEL");
+    assert.equal(store.snapshot(), null);
+  } finally { await prepared.close(); lease(); }
+  assert.deepEqual(await readdir(join(home, "computer")), []);
+  assert.deepEqual(await readdir(project), ["README.md"]);
+});
+
+test("C1 status projects only offline enrollment and four metadata rows; no credential, path, PID, or readiness claim", { skip: process.platform === "win32" }, async t => {
+  const root = await realpath(await fixture(t)), home = join(root, "state"), project = join(root, "project");
+  const unknown = await readComputerStatus({ store: ComputerConnectionStore.openExisting(home), audience, allowInsecureLoopback: true,
+    signal: new AbortController().signal, detectRuntimes: async () => [] });
+  assert.equal(unknown.credential, "missing");
+  assert.equal(unknown.runtimes.length, 4);
+  assert.ok(unknown.runtimes.every(row => row.state === "unverified"));
+  await assert.rejects(lstat(home), { code: "ENOENT" });
+  await mkdir(project, { mode: 0o700 });
+  const store = new ComputerConnectionStore(home);
+  const record = await connection(await signing(), "http://127.0.0.1:7300", { label: "PRIVATE_LABEL_SENTINEL" });
+  store.save(record, null);
+  const filename = join(home, "computer", "connection.json");
+  const before = await lstat(filename, { bigint: true });
+  const selected = store.selectWorkspace(project), release = store.acquireRunLease(selected);
+  try {
+    const output = await readComputerStatus({ store: ComputerConnectionStore.openExisting(home), audience, allowInsecureLoopback: true,
+      signal: new AbortController().signal, detectRuntimes: async () => nativeRows.map(row => row.runtimeId === "agy"
+        ? { ...row, version: "PRIVATE_VERSION_SENTINEL" } : row) });
+    assert.equal(output.deviceId, record.deviceId);
+    assert.equal(output.realmId, record.realmId);
+    assert.equal(output.region, "CN");
+    assert.equal(output.credential, "verified");
+    assert.equal(output.online, "unverified");
+    assert.equal(output.lease, "present_unverified");
+    assert.equal(output.workspace, "selected");
+    assert.equal(output.execution, "not_enabled");
+    assert.equal(output.runtimes.length, 4);
+    assert.equal(output.runtimes.find(row => row.runtimeId === "agy").version, null);
+    assert.ok(output.runtimes.every(row => row.authentication === "unverified"));
+    for (const value of [record.deviceCredential, record.privateKeyPkcs8, record.publicKeySpki, record.label, project, home, "PRIVATE_VERSION_SENTINEL"]) {
+      assert.ok(!JSON.stringify(output).includes(value));
+    }
+    const after = await lstat(filename, { bigint: true });
+    assert.equal(after.ino, before.ino); assert.equal(after.ctimeNs, before.ctimeNs); assert.equal(after.mtimeNs, before.mtimeNs);
+  } finally { release(); }
+  const output = await readComputerStatus({ store, audience, allowInsecureLoopback: false, signal: new AbortController().signal, detectRuntimes: async () => [] });
+  assert.equal(output.credential, "unverified");
+});
+
+test("C1 status refuses a stale enrollment after the asynchronous metadata scan", { skip: process.platform === "win32" }, async t => {
+  const home = await realpath(await fixture(t)), store = new ComputerConnectionStore(home);
+  const record = await connection(await signing(), "http://127.0.0.1:7300");
+  store.save(record, null);
+  const previous = store.snapshot().text;
+  const successor = await connection(await signing(), "http://127.0.0.1:7300");
+  await assert.rejects(readComputerStatus({ store, audience, allowInsecureLoopback: true,
+    signal: new AbortController().signal, detectRuntimes: async () => {
+      store.save(successor, previous);
+      return nativeRows;
+    } }), /COMPUTER_CONNECTION_CHANGED/);
+  assert.deepEqual(store.snapshot().record, successor);
+});
+
+test("C1 disconnect is offline, idempotent, and refuses an outstanding lease, altered permissions, hard links and symlinks", { skip: process.platform === "win32" }, async t => {
+  const root = await realpath(await fixture(t)), home = join(root, "state");
+  const store = new ComputerConnectionStore(home);
+  const record = await connection(await signing(), "http://127.0.0.1:7300");
+  store.save(record, null);
+  const target = join(home, "computer", "connection.json"), other = join(root, "unrelated");
+  const bytes = await readFile(target);
+  await writeFile(other, "preserve");
+  const lease = store.acquireRunLease();
+  assert.throws(() => store.disconnect(), /COMPUTER_ALREADY_RUNNING/);
+  assert.deepEqual(await readFile(target), bytes);
+  lease();
+  await chmod(target, 0o644);
+  assert.throws(() => store.snapshot(), /COMPUTER_PRIVATE_STORE_UNAVAILABLE/);
+  assert.throws(() => store.disconnect(), /COMPUTER_PRIVATE_STORE_UNAVAILABLE/);
+  assert.equal((await lstat(target)).mode & 0o777, 0o644);
+  await chmod(target, 0o600);
+  const alias = join(root, "alias");
+  await link(target, alias);
+  assert.throws(() => store.disconnect(), /COMPUTER_PRIVATE_STORE_UNAVAILABLE/);
+  assert.deepEqual(await readFile(alias), bytes);
+  await unlink(alias);
+  await rename(target, alias);
+  await symlink(alias, target);
+  assert.throws(() => store.disconnect(), /COMPUTER_PRIVATE_STORE_UNAVAILABLE/);
+  assert.deepEqual(await readFile(alias), bytes);
+  await unlink(target);
+  await rename(alias, target);
+  assert.equal(store.disconnect(), true);
+  assert.equal(store.snapshot(), null);
+  assert.equal(store.disconnect(), false);
+  assert.equal(await readFile(other, "utf8"), "preserve");
+  assert.deepEqual(store.leaseStatus(), { lease: "absent", workspace: "none" });
+});
+
+test("C1 status and disconnect do not repair or create a private store; real CLI disconnect prints a remote-revocation reminder", { skip: process.platform === "win32" }, async t => {
+  const root = await realpath(await fixture(t)), home = join(root, "state");
+  const childEnv = { PATH: process.env.PATH, HOME: root, HARA_HOME: home, HARA_ALLOW_INSECURE_LOOPBACK: "1" };
+  const run = args => execFileSync(process.execPath, ["runtime-bootstrap.cjs", "computer", ...args], { env: childEnv, encoding: "utf8" });
+  const help = run(["--help"]);
+  assert.match(help, /start \[--workspace <absolute-directory>\]/);
+  assert.match(help, /computer status/);
+  assert.match(help, /computer disconnect/);
+  assert.match(run(["disconnect"]), /No local computer enrollment/);
+  await assert.rejects(lstat(home), { code: "ENOENT" });
+  const store = new ComputerConnectionStore(home);
+  await chmod(join(home, "computer"), 0o755);
+  assert.throws(() => ComputerConnectionStore.openExisting(home), /COMPUTER_PRIVATE_STORE_UNAVAILABLE/);
+  assert.equal((await lstat(join(home, "computer"))).mode & 0o777, 0o755);
+  await chmod(join(home, "computer"), 0o700);
+  const record = await connection(await signing(), "http://127.0.0.1:7300");
+  store.save(record, null);
+  let badStart;
+  try { run(["start", "--workspace", root]); }
+  catch (error) { badStart = error; }
+  assert.equal(badStart?.status, 1);
+  assert.match(badStart.stderr, /Select an existing, canonical/);
+  assert.ok(!badStart.stderr.includes(root));
+  assert.deepEqual(await readdir(join(home, "computer")), ["connection.json"]);
+  const output = run(["disconnect"]);
+  assert.match(output, /Local computer enrollment removed/);
+  assert.match(output, /Revoke this computer in the web console/);
+  assert.ok(!output.includes(record.deviceCredential));
+  assert.ok(!output.includes(record.privateKeyPkcs8));
+  assert.equal(store.snapshot(), null);
+});
+
+test("C1 enrollment lease is checked before creating an Account authorization", { skip: process.platform === "win32" }, async t => {
+  const home = await realpath(await fixture(t)), store = new ComputerConnectionStore(home);
+  const old = store.acquireRunLease();
+  old();
+  const successor = store.acquireRunLease();
+  let network = 0;
+  try {
+    await assert.rejects(authorizeComputer({ store, accountOrigin: "http://127.0.0.1:7200",
+      webOrigin: "http://127.0.0.1:5174", region: "CN", label: "Fixture", platform: "macos", audience,
+      allowInsecureLoopback: true, signal: new AbortController().signal, assertLease: old.assertCurrent,
+      showCode: () => assert.fail("display was reached"), openBrowser: async () => assert.fail("browser was reached"),
+      fetchImplementation: async () => { network++; assert.fail("network was reached"); } }), /COMPUTER_LEASE_CHANGED/);
+    assert.equal(network, 0);
+    assert.equal(store.snapshot(), null);
+    old(); // cannot remove the successor lease
+    successor.assertCurrent();
+  } finally { successor(); }
 });
 
 test("connect uses one create/exchange, explicit browser approval, P-256 status proofs, and fixed JWKS", { timeout: 10_000, skip: process.platform === "win32" }, async t => {
@@ -337,6 +530,72 @@ test("mock WSS: domain-bound hello, pinned Dispatch JWKS, safe failure, heartbea
       safeMessage: "Computer dispatch signature was rejected." });
   assert.equal(JSON.stringify(frames).includes("DO_NOT_EXECUTE_SYNTHETIC"), false);
   assert.equal(JSON.stringify(frames).includes(valid.audienceFloor.signedToken), false);
+});
+
+test("C1 mock WSS: an explicit local Host selection is not an execution grant; valid repeated dispatch, cancel and approval cannot actuate it",
+  { timeout: 12_000, skip: process.platform === "win32" }, async t => {
+  const root = await realpath(await fixture(t)), home = join(root, "state"), project = join(root, "project");
+  await mkdir(project, { mode: 0o700 });
+  await writeFile(join(project, "README.md"), "PRIVATE_PROJECT_SENTINEL");
+  const account = await signing(), dispatch = await signing("fixture-collab-dispatch-c1");
+  const { wss, origin } = await mockWs(t, () => ({ keys: [dispatch.jwk] }));
+  const record = await connection(account, origin), computerId = randomUUID();
+  const store = new ComputerConnectionStore(home);
+  store.save(record, null);
+  const saved = store.snapshot(), scope = store.selectWorkspace(project), lease = store.acquireRunLease(scope);
+  const host = await prepareComputerWorkspaceHost(store, scope, lease);
+  const frame = { ...header, type: "turn.dispatch", turnRunId: randomUUID(), realmId: record.realmId,
+    channelId: randomUUID(), channelKind: "DM", triggerMessageId: randomUUID(), agentId: randomUUID(),
+    runtimeId: "agy", model: "default", permissionTier: "CONTROLLED", actorPrincipalId: "human:fixture",
+    audienceFloor: { realmId: record.realmId, principalIds: ["human:fixture"], signedToken: "" },
+    prompt: "UNADMITTED_REMOTE_TEXT", recentMessages: [{ content: "UNADMITTED_HISTORY" }] };
+  const now = Math.floor(Date.now() / 1000);
+  frame.audienceFloor.signedToken = await new SignJWT({
+    hara_region: record.region, realm_id: record.realmId, channel_id: frame.channelId, channel_kind: frame.channelKind,
+    computer_id: computerId, actor_principal_id: frame.actorPrincipalId, permission_tier: frame.permissionTier,
+    audience_principals_sha256: hash(frame.audienceFloor.principalIds.join("\n")),
+  }).setProtectedHeader({ alg: "ES256", typ: "hara-audience-floor+jwt", kid: dispatch.jwk.kid })
+    .setIssuer(origin).setAudience("hara-computer-turn").setSubject(frame.agentId).setJti(frame.turnRunId)
+    .setIssuedAt(now).setExpirationTime(now + 300).sign(dispatch.privateKey);
+  const approval = { ...header, type: "approval.resolved", approvalId: randomUUID(), turnRunId: frame.turnRunId,
+    decision: "APPROVE", decidedByPrincipalId: frame.actorPrincipalId, decidedAt: new Date().toISOString(), signature: "" };
+  approval.signature = await new SignJWT({
+    hara_region: record.region, realm_id: record.realmId, computer_id: computerId,
+    turn_run_id: approval.turnRunId, approval_id: approval.approvalId, decision: approval.decision, decided_at: approval.decidedAt,
+  }).setProtectedHeader({ alg: "ES256", typ: "hara-approval-decision+jwt", kid: dispatch.jwk.kid })
+    .setIssuer(origin).setAudience("hara-computer-approval").setSubject(approval.decidedByPrincipalId).setJti(approval.approvalId)
+    .setIssuedAt(now).setExpirationTime(now + 300).sign(dispatch.privateKey);
+  const outputs = [];
+  let sent = false, denied = 0;
+  wss.on("connection", (ws, req) => acceptHello(ws, req, record, account, outgoing => {
+    outputs.push(outgoing);
+    if (outgoing.type === "computer.heartbeat" && !sent) {
+      sent = true;
+      ws.send(JSON.stringify(frame));
+    } else if (outgoing.type === "turn.failed" && outgoing.turnRunId === frame.turnRunId) {
+      if (++denied === 1) {
+        ws.send(JSON.stringify(approval));
+        ws.send(JSON.stringify(approval));
+        ws.send(JSON.stringify({ ...header, type: "turn.cancel", turnRunId: frame.turnRunId, requestedByPrincipalId: frame.actorPrincipalId }));
+        ws.send(JSON.stringify(frame));
+      } else ws.close(4403, "fixture complete");
+    }
+  }, computerId));
+  try {
+    const connector = new ComputerConnector({ connection: record, allowInsecureLoopback: true, environment: env,
+      assertCurrent: () => { store.assertCurrent(saved.text); host.assertCurrent(); },
+      detectRuntimes: async () => nativeRows, heartbeatMs: 25 });
+    assert.deepEqual(await connector.run(new AbortController().signal), { state: "reconnect_required", reason: "device_revoked" });
+    assert.equal(denied, 2);
+    const receipts = outputs.filter(row => row.type.startsWith("turn."));
+    assert.ok(receipts.every(row => row.type === "turn.failed" && row.errorCode === "COMPUTER_EXECUTION_NOT_CONFIGURED"));
+    assert.ok(outputs.filter(row => row.type === "computer.heartbeat").every(row => row.activeTurnRunIds.length === 0));
+    for (const sentinel of ["PRIVATE_PROJECT_SENTINEL", "UNADMITTED_REMOTE_TEXT", "UNADMITTED_HISTORY", project, approval.signature, frame.audienceFloor.signedToken]) {
+      assert.ok(!JSON.stringify(outputs).includes(sentinel));
+    }
+    assert.deepEqual(await readdir(project), ["README.md"]);
+    assert.equal(await readFile(join(project, "README.md"), "utf8"), "PRIVATE_PROJECT_SENTINEL");
+  } finally { await host.close(); lease(); }
 });
 
 test("mock WSS: network close backs off; 4401 prohibits reconnection", { timeout: 8_000 }, async t => {

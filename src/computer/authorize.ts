@@ -38,6 +38,8 @@ export interface ComputerAuthorizationOptions {
   signal: AbortSignal;
   showCode: (display: { code: string; verificationUrl: string; thumbprint: string; expiresAt: number }) => void;
   openBrowser: (url: string, signal: AbortSignal) => Promise<void>;
+  /** CLI-owned exclusion against a simultaneous start/disconnect. */
+  assertLease?: () => void;
   fetchImplementation?: typeof fetch;
   pollDelayMs?: number;
 }
@@ -92,6 +94,7 @@ export async function authorizeComputer(options: ComputerAuthorizationOptions): 
     || (!local && !web.startsWith("https:"))) throw new Error("COMPUTER_ORIGIN_INVALID");
   const region = computerRegion.parse(options.region), platform = computerPlatform.parse(options.platform);
   const label = z.string().min(1).max(120).refine(v => v.trim() === v && !/[\u0000-\u001f\u007f]/u.test(v)).parse(redactOutboundPayload(options.label));
+  options.assertLease?.();
   const previous = options.store.snapshot()?.text ?? null;
   const pair = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   const publicKeySpki = pair.publicKey.export({ format: "der", type: "spki" }).toString("base64url");
@@ -102,14 +105,17 @@ export async function authorizeComputer(options: ComputerAuthorizationOptions): 
   const proof = (action: "create" | "status" | "exchange", id: string, secret: string) =>
     p256Signature(computerAuthorizationProofPayload(action, region, id, secret, publicKeyThumbprint), pair.privateKey);
   const fetcher = options.fetchImplementation ?? fetch;
-  const post = (route: string, body: Record<string, unknown>, idem?: string, timeout?: number) =>
-    jsonHttp(fetcher, new URL("/v1/computer-authorizations" + route, account), options.signal, body, idem, timeout);
+  const post = (route: string, body: Record<string, unknown>, idem?: string, timeout?: number) => {
+    options.assertLease?.();
+    return jsonHttp(fetcher, new URL("/v1/computer-authorizations" + route, account), options.signal, body, idem, timeout);
+  };
   const started = performance.now();
   const challenge = challengeSchema.parse(await post("", {
     label, platform, publicKeySpki, pollSecretHash, proofSignature: proof("create", "new", pollSecretHash),
   }, randomUUID()));
   const remaining = () => Math.min(300_000 - (performance.now() - started), challenge.expiresAt - Date.now());
   if (remaining() <= 0 || challenge.expiresAt > Date.now() + 305_000) throw new Error("COMPUTER_AUTH_EXPIRED");
+  options.assertLease?.();
   const verificationUrl = new URL(challenge.verifyPath, web).toString();
   options.showCode({ code: challenge.userCode, verificationUrl, thumbprint: publicKeyThumbprint, expiresAt: challenge.expiresAt });
   try { await options.openBrowser(verificationUrl, options.signal); } catch {
@@ -156,6 +162,7 @@ export async function authorizeComputer(options: ComputerAuthorizationOptions): 
     publicKeySpki, publicKeyThumbprint, privateKeyPkcs8, issuer, audience, verificationKey,
   }, options.allowInsecureLoopback, audience);
   options.signal.throwIfAborted();
+  options.assertLease?.();
   options.store.save(connection, previous);
   return connection;
 }
