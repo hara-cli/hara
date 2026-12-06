@@ -1,0 +1,277 @@
+import { setTimeout as sleep } from "node:timers/promises";
+import { WebSocket, type RawData } from "ws";
+import { HARA_RUNTIME_VERSION } from "../version.js";
+import { runtimeDistribution } from "../runtime-distribution.js";
+import { detectInstalledRuntimes, type DetectionOptions } from "../workspace/runtime-detect.js";
+import { runtimeRequiresWorkspaceConnection } from "../workspace/run-binding.js";
+import { verifyComputerConnection, type ComputerConnection } from "./connection.js";
+import {
+  COMPUTER_FRAME_BYTES, COMPUTER_HANDSHAKE_MS, COMPUTER_HEARTBEAT_MS,
+  computerHello, computerInboundFrame, computerOutboundFrame, computerWsProofPayload,
+  computerWsUrl, helloMetadata, p256Signature, readComputerPrivateKey, redactOutboundPayload,
+  runtimeRows, type ComputerOutboundFrame, type ComputerRuntime,
+} from "./protocol.js";
+
+const nativeIds = ["agy", "claude", "codex"] as const;
+
+/** Same fingerprinted, isolated --version discovery as the Step 1 installer.
+ * No new source registration, model request, Keychain or login state mutation.
+ * A detected installation is NOT authentication/readiness evidence. */
+export async function probeComputerRuntimes(options: DetectionOptions): Promise<ComputerRuntime[]> {
+  const found = await detectInstalledRuntimes({
+    ...options, runtimeIds: nativeIds, partial: { roundMs: 10_000 },
+  });
+  const rows: ComputerRuntime[] = [];
+  for (const id of nativeIds) {
+    const runtime = found.find(candidate => candidate.runtimeId === id);
+    if (!runtime || runtimeRequiresWorkspaceConnection(id)) continue;
+    rows.push({ runtimeId: id === "claude" ? "claude-code" : id,
+      ready: false, version: runtime.version, authMode: "host-login", models: [] });
+  }
+  rows.push({ runtimeId: "pi", ready: false, version: runtimeDistribution.piSdkVersion,
+    authMode: runtimeRequiresWorkspaceConnection("pi") ? "api-key" : "none", models: [] });
+  return runtimeRows.parse(rows);
+}
+
+export function computerReconnectDelay(failures: number, random = Math.random): number {
+  const base = Math.min(30_000, 1000 * 2 ** Math.min(5, Math.max(0, Math.floor(failures))));
+  // +0–20% jitter, hard cap remains 30s.
+  return Math.min(30_000, Math.round(base * (1 + Math.max(0, Math.min(1, random())) * 0.2)));
+}
+
+export type ComputerConnectorResult =
+  | { state: "stopped" }
+  | { state: "reconnect_required"; reason: "credential_rejected" | "device_revoked" | "connection_changed" }
+  | { state: "failed"; reason: "protocol_rejected" | "exit_unconfirmed" | "server_closed" };
+
+export interface ComputerConnectorOptions {
+  connection: ComputerConnection;
+  allowInsecureLoopback: boolean;
+  detectRuntimes: (signal: AbortSignal) => Promise<ComputerRuntime[]>;
+  /** Bind startup and later sends to the same private on-disk generation. */
+  assertCurrent?: () => void;
+  onState?: (state: "connecting" | "online" | "retrying" | "dispatch_not_admitted") => void;
+  environment?: NodeJS.ProcessEnv;
+  /** Local test seams, never supplied by a cloud frame. */
+  wait?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
+  random?: () => number;
+  handshakeMs?: number;
+  heartbeatMs?: number;
+  refreshMs?: number;
+}
+
+type SessionResult = ComputerConnectorResult | { state: "retry"; stable: boolean };
+
+function frameText(data: RawData): string {
+  const bytes = Array.isArray(data) ? Buffer.concat(data) : Buffer.isBuffer(data) ? data : Buffer.from(data);
+  if (bytes.length > COMPUTER_FRAME_BYTES) throw new Error("COMPUTER_FRAME_TOO_LARGE");
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+}
+
+/** A single outbound client, not a listener or remote shell. Every C0 control
+ * frame is checked, but C0 has no local execution/approval capability. */
+export class ComputerConnector {
+  private running = false;
+  constructor(private readonly options: ComputerConnectorOptions) {}
+
+  private notice(state: Parameters<NonNullable<ComputerConnectorOptions["onState"]>>[0]): void {
+    try { this.options.onState?.(state); } catch { /* display is not authority */ }
+  }
+
+  async run(signal: AbortSignal): Promise<ComputerConnectorResult> {
+    if (this.running) throw new Error("COMPUTER_ALREADY_RUNNING");
+    this.running = true;
+    try {
+      if (signal.aborted) return { state: "stopped" };
+      let record: ComputerConnection;
+      try { record = await verifyComputerConnection(this.options.connection, this.options.allowInsecureLoopback); }
+      catch { return { state: "reconnect_required", reason: "credential_rejected" }; }
+      const started = performance.now();
+      let failures = 0;
+      while (!signal.aborted) {
+        if (record.expiresAt <= Date.now()) return { state: "reconnect_required", reason: "credential_rejected" };
+        try { this.options.assertCurrent?.(); } catch { return { state: "reconnect_required", reason: "connection_changed" }; }
+        let runtimes: ComputerRuntime[];
+        try { runtimes = runtimeRows.parse(await this.options.detectRuntimes(signal)); }
+        catch { runtimes = []; }
+        if (signal.aborted) return { state: "stopped" };
+        try { this.options.assertCurrent?.(); } catch { return { state: "reconnect_required", reason: "connection_changed" }; }
+        if (record.expiresAt <= Date.now()) return { state: "reconnect_required", reason: "credential_rejected" };
+        this.notice("connecting");
+        const outcome = await this.session(record, runtimes, started, signal);
+        if (outcome.state !== "retry") return outcome;
+        if (signal.aborted) return { state: "stopped" };
+        if (outcome.stable) failures = 0;
+        const delay = Math.min(computerReconnectDelay(failures++, this.options.random), Math.max(1, record.expiresAt - Date.now()));
+        this.notice("retrying");
+        try {
+          await (this.options.wait ?? ((ms, sig) => sleep(ms, undefined, { signal: sig })))(delay, signal);
+        } catch {
+          if (!signal.aborted) return { state: "failed", reason: "exit_unconfirmed" };
+        }
+      }
+      return { state: "stopped" };
+    } finally { this.running = false; }
+  }
+
+  private session(record: ComputerConnection, initialRuntimes: ComputerRuntime[], started: number,
+    signal: AbortSignal): Promise<SessionResult> {
+    return new Promise(resolve => {
+      const key = readComputerPrivateKey(record.privateKeyPkcs8, record.publicKeySpki);
+      const destination = computerWsUrl(record.collabOrigin, this.options.allowInsecureLoopback);
+      let socket: WebSocket;
+      try {
+        socket = new WebSocket(destination, {
+          maxPayload: COMPUTER_FRAME_BYTES, perMessageDeflate: false, followRedirects: false,
+          handshakeTimeout: this.options.handshakeMs ?? COMPUTER_HANDSHAKE_MS,
+          rejectUnauthorized: true,
+        });
+      } catch { resolve({ state: "retry", stable: false }); return; }
+      const privateValues = [record.deviceCredential, record.privateKeyPkcs8];
+      const redact = (value: unknown) => redactOutboundPayload(value, this.options.environment, privateValues);
+      const sessionAbort = new AbortController();
+      let stage: "challenge" | "welcome" | "online" | "closed" = "challenge";
+      let terminal: SessionResult | null = null;
+      let onlineAt: number | undefined;
+      let handshake: ReturnType<typeof setTimeout> | undefined, expiry: ReturnType<typeof setTimeout> | undefined;
+      let heartbeat: ReturnType<typeof setInterval> | undefined, refresh: ReturnType<typeof setInterval> | undefined;
+      let closer: ReturnType<typeof setTimeout> | undefined;
+      let runtimes = initialRuntimes;
+      let refreshInFlight: Promise<void> | undefined;
+      let finishing = false;
+      const stoppedResult = () => ({ state: "stopped" as const });
+      const retryResult = () => ({ state: "retry" as const, stable: onlineAt !== undefined && performance.now() - onlineAt >= COMPUTER_HEARTBEAT_MS });
+      function current(): boolean {
+        return !finishing && stage !== "closed" && !sessionAbort.signal.aborted && socket.readyState === WebSocket.OPEN;
+      }
+      const finish = (result: SessionResult) => {
+        if (finishing) return;
+        finishing = true; stage = "closed";
+        sessionAbort.abort();
+        clearTimeout(handshake); clearTimeout(expiry); clearTimeout(closer);
+        clearInterval(heartbeat); clearInterval(refresh);
+        signal.removeEventListener("abort", abort);
+        // Do not start a new discovery or socket while this connection's
+        // bounded metadata probe is still unwinding.
+        void (refreshInFlight ?? Promise.resolve()).catch(() => undefined).then(() => resolve(result));
+      };
+      const end = (result: SessionResult) => {
+        if (finishing) return;
+        terminal ??= result;
+        sessionAbort.abort();
+        if (socket.readyState === WebSocket.CLOSED) { finish(terminal); return; }
+        try { socket.terminate(); } catch { /* close event or terminal stop below */ }
+        if (!closer) closer = setTimeout(() => finish({ state: "failed", reason: "exit_unconfirmed" }), 3000);
+      };
+      const abort = () => end(stoppedResult());
+      const assertGeneration = () => {
+        try { this.options.assertCurrent?.(); }
+        catch { end({ state: "reconnect_required", reason: "connection_changed" }); return false; }
+        if (record.expiresAt <= Date.now()) { end({ state: "reconnect_required", reason: "credential_rejected" }); return false; }
+        return true;
+      };
+      const send = (frame: unknown) => {
+        if (!current() || !assertGeneration()) return;
+        const bytes = JSON.stringify(frame);
+        if (Buffer.byteLength(bytes, "utf8") > COMPUTER_FRAME_BYTES) throw new Error("COMPUTER_FRAME_TOO_LARGE");
+        if (socket.bufferedAmount + Buffer.byteLength(bytes, "utf8") > COMPUTER_FRAME_BYTES) {
+          end(retryResult()); return;
+        }
+        socket.send(bytes, error => { if (error && !finishing) end(retryResult()); });
+      };
+      const sendApplication = (frame: ComputerOutboundFrame) => {
+        const projected = computerOutboundFrame.parse(redact(frame));
+        // Redaction is never permitted to retarget a correlated response.
+        if ("turnRunId" in frame && (!("turnRunId" in projected) || projected.turnRunId !== frame.turnRunId)) {
+          throw new Error("COMPUTER_OUTBOUND_INVALID");
+        }
+        send(projected);
+      };
+      const beat = () => {
+        try {
+          sendApplication({ protocolVersion: 1, type: "computer.heartbeat", activeTurnRunIds: [],
+            uptimeMs: Math.max(0, Math.floor(performance.now() - started)) });
+        } catch { end({ state: "failed", reason: "protocol_rejected" }); }
+      };
+      const refreshCapabilities = () => {
+        if (refreshInFlight || !current() || !assertGeneration()) return;
+        refreshInFlight = (async () => {
+          try {
+            const next = runtimeRows.parse(await this.options.detectRuntimes(sessionAbort.signal));
+            if (!current() || !assertGeneration() || JSON.stringify(runtimes) === JSON.stringify(next)) return;
+            sendApplication({ protocolVersion: 1, type: "computer.capabilities", detectedRuntimes: next, workspaceLabels: [] });
+            runtimes = next;
+          } catch { /* no stale/unverified expansion of capabilities */ }
+        })().finally(() => { refreshInFlight = undefined; });
+      };
+      socket.on("error", (error: Error) => {
+        if (finishing || terminal) return;
+        const code = (error as NodeJS.ErrnoException).code;
+        // Parser/size/UTF-8 errors are bad frames, not network outages.
+        end(typeof code === "string" && code.startsWith("WS_ERR_")
+          ? { state: "failed", reason: "protocol_rejected" } : retryResult());
+      });
+      socket.on("unexpected-response", (request, response) => {
+        // An HTTP auth rejection is equivalent to a terminal handshake
+        // rejection; never send credentials to a redirected URL.
+        const denied = response.statusCode === 401 || response.statusCode === 403;
+        terminal ??= denied ? { state: "reconnect_required", reason: "credential_rejected" } : retryResult();
+        response.resume();
+        end(terminal);
+        request.destroy();
+      });
+      socket.once("open", () => {
+        if (signal.aborted) { abort(); return; }
+        if (!assertGeneration()) return;
+        handshake = setTimeout(() => end(retryResult()), this.options.handshakeMs ?? COMPUTER_HANDSHAKE_MS);
+        expiry = setTimeout(() => end({ state: "reconnect_required", reason: "credential_rejected" }), Math.max(1, record.expiresAt - Date.now()));
+      });
+      socket.on("message", (raw: RawData, binary: boolean) => {
+        if (!current()) return;
+        try {
+          if (binary) throw new Error();
+          const frame = computerInboundFrame.parse(JSON.parse(frameText(raw)));
+          if (stage === "challenge" && frame.type === "computer.challenge") {
+            const metadata = helloMetadata.parse(redact({
+              clientVersion: HARA_RUNTIME_VERSION, label: record.label, platform: record.platform, detectedRuntimes: runtimes,
+            }));
+            const proofSignature = p256Signature(computerWsProofPayload(record.deviceId, record.realmId, frame.challengeNonce), key);
+            stage = "welcome";
+            send(computerHello.parse({ protocolVersion: 1, type: "computer.hello", ...metadata,
+              deviceCredential: record.deviceCredential, proofSignature }));
+          } else if (stage === "welcome" && frame.type === "computer.welcome") {
+            stage = "online"; onlineAt = performance.now(); clearTimeout(handshake);
+            this.notice("online");
+            if (frame.pendingTurns.length) this.notice("dispatch_not_admitted");
+            // Allow the server to settle the welcome transaction before
+            // the first heartbeat; the wire interval is always 25 seconds.
+            heartbeat = setInterval(beat, this.options.heartbeatMs ?? COMPUTER_HEARTBEAT_MS);
+            refresh = setInterval(refreshCapabilities, this.options.refreshMs ?? 120_000);
+          } else if (stage === "online" && frame.type === "turn.dispatch") {
+            if (frame.realmId !== record.realmId || frame.audienceFloor.realmId !== record.realmId) throw new Error();
+            this.notice("dispatch_not_admitted");
+            // No local Workspace/agent ownership binding or verified audience
+            // has been commissioned in C0. An identical dispatch on reconnect
+            // receives the same failure; no model, process or tool is started.
+            sendApplication({ protocolVersion: 1, type: "turn.failed", turnRunId: frame.turnRunId,
+              errorCode: "COMPUTER_EXECUTION_NOT_CONFIGURED", safeMessage: "Local execution is not configured for this computer." });
+          } else if (stage === "online" && (frame.type === "turn.cancel" || frame.type === "approval.resolved")) {
+            // C0 cannot have an active or awaiting-approval run. No action
+            // may be taken on an unbound cancel/approval.
+            return;
+          } else throw new Error();
+        } catch { end({ state: "failed", reason: "protocol_rejected" }); }
+      });
+      socket.once("close", (code: number) => {
+        if (code === 4401) finish({ state: "reconnect_required", reason: "credential_rejected" });
+        else if (code === 4403) finish({ state: "reconnect_required", reason: "device_revoked" });
+        else if (terminal) finish(terminal);
+        else if (signal.aborted) finish(stoppedResult());
+        else if ([1001, 1005, 1006, 1011].includes(code)) finish(retryResult());
+        else finish({ state: "failed", reason: code === 1000 ? "server_closed" : "protocol_rejected" });
+      });
+      signal.addEventListener("abort", abort, { once: true });
+      if (signal.aborted) abort();
+    });
+  }
+}

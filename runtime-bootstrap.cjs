@@ -75,7 +75,11 @@ function main() {
     // Keeping import() inside a string prevents legacy parsers from seeing unsupported ESM syntax. This
     // branch is reached only on the supported Node floor (or Bun when used as a script runtime).
     var load = Function("specifier", "return import(specifier)");
-    var entry = require("url").pathToFileURL(require("path").join(__dirname, "dist", "index.js")).href;
+    // The computer command has its own private device state and must go
+    // through the early CLI dispatcher (including its scoped-legacy guard).
+    // Keep every pre-existing npm command on the original entry point.
+    var entryName = process.argv[2] === "computer" ? "cli.js" : "index.js";
+    var entry = require("url").pathToFileURL(require("path").join(__dirname, "dist", entryName)).href;
     load(entry).catch(failStart);
   } catch (error) {
     failStart(error);

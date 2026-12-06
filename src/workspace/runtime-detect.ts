@@ -11,7 +11,9 @@ export interface CopilotVersionProbe extends Omit<DetectedRuntime, "runtimeId" |
   /** Host-owned, single-use metadata retry; never grants registration or execution authority. */
   retry(signal: AbortSignal): Promise<DetectedRuntime | null>;
 }
-export interface DetectionOptions { home: string; probeHome?: string; shell?: string; path?: string; timeoutMs?: number;
+export interface DetectionOptions { home: string;
+  /** Optional closed subset for a metadata-only caller; Workspace discovery retains the default list. */
+  runtimeIds?: readonly OptionalRuntimeId[]; probeHome?: string; shell?: string; path?: string; timeoutMs?: number;
   run?: (command: string, args: string[], env: NodeJS.ProcessEnv, timeout: number, control?: RuntimeCommandControl) => Promise<string | null>;
   signal?: AbortSignal;
   /** The owning installer already has a retry; rescan every other runtime normally. */
@@ -21,7 +23,7 @@ export interface DetectionOptions { home: string; probeHome?: string; shell?: st
    * Without partial results the whole round refuses to confirm absence. */
   partial?: { roundMs?: number; onIncomplete?: (runtimeId: OptionalRuntimeId) => void };
   systemBins?: string[] }
-const ids: OptionalRuntimeId[] = ["opencode", "codex", "claude", "agy", "gemini", "kimi", "copilot", "cursor", "grok"];
+const allRuntimeIds: OptionalRuntimeId[] = ["opencode", "codex", "claude", "agy", "gemini", "kimi", "copilot", "cursor", "grok"];
 const commands = (id: OptionalRuntimeId): string[] => id === "cursor" ? ["cursor-agent", "agent"] : [id];
 export const LOGIN_RUNTIME_PATH_COMMAND = 'printf "__HARA_RUNTIME_PATH__%s\\n" "$PATH"';
 const fingerprints = new Map<string, { identity: string; value: { realPath: string; fingerprint: string } }>();
@@ -93,6 +95,8 @@ export function runtimeProbeEnvironment(options: Pick<DetectionOptions, "home" |
 export const KIMI_LEGACY_MESSAGE = "Legacy kimi-cli is no longer maintained; install official @moonshot-ai/kimi-code (旧版已停止维护，请换新版)";
 /** Explicit local metadata check only. Never invokes npx, install, update, fetch or an installer. */
 export async function detectInstalledRuntimes(options: DetectionOptions): Promise<DetectedRuntime[]> {
+  const ids = options.runtimeIds === undefined ? allRuntimeIds : [...new Set(options.runtimeIds)];
+  if (ids.some(id => !allRuntimeIds.includes(id))) throw new Error("Invalid runtime discovery subset");
   if (!safePath(options.home)) throw new Error("Invalid explicit runtime discovery Home");
   const probeHome = options.probeHome ?? options.home;
   if (!safePath(probeHome)) throw new Error("Invalid isolated runtime version-probe Home");

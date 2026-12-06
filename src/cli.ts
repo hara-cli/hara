@@ -21,6 +21,13 @@ if (runtimeError) {
   });
 } else if (process.argv[2] === "--runtime-manifest") {
   void import("./runtime-distribution.js").then(({ runtimeDistribution }) => process.stdout.write(JSON.stringify(runtimeDistribution) + "\n"));
+} else if (process.argv[2] === "computer") {
+  // A separate local device identity; do not enter global profile startup or
+  // import a Workspace/provider credential to establish Cloud transport.
+  void import("./computer/cli.js").then(module => module.mainComputerCli(process.argv.slice(3))).catch(() => {
+    process.stderr.write("hara computer: request failed; no legacy fallback was started.\n");
+    process.exitCode = 1;
+  });
 } else if (process.argv[2] === "workspace-dev" || process.argv[2] === "workspace") {
   // Route before portable/legacy profile startup. The explicit fixture root is the sole state owner.
   void import("./workspace/local-cli.js").then(module => module.mainLocalWorkspaceCli(process.argv.slice(3), process.argv[2] === "workspace" ? "workspace" : undefined)).catch(() => {
