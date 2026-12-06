@@ -55,7 +55,7 @@ function syntheticAgy(account) {
     await mcp("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "synthetic-agy", version: "1" } });
     await mcp("notifications/initialized", {});
     const tools = (await mcp("tools/list", {})).tools.map(tool => tool.name);
-    const requestMarkers = ['Please reply "PRIVATE_AGY_FIRST', "Hello.", "Send a fixture permission request.", "Show fixture schedules.", "檢查一下hara的定時任務", "ROOM_AGY_FIRST", "ROOM_AGY_SECOND"];
+    const requestMarkers = ['Please reply "PRIVATE_AGY_FIRST', "Hello.", "Send a fixture permission request.", "Show fixture schedules.", "Inspect fixture outside path.", "檢查一下hara的定時任務", "ROOM_AGY_FIRST", "ROOM_AGY_SECOND"];
     const newest = requestMarkers.map(marker => ({ marker, at: Math.max(text.lastIndexOf("User: " + marker), text.lastIndexOf("Current user: " + marker)) }))
       .sort((a, b) => b.at - a.at)[0];
     const current = newest.at >= 0 ? newest.marker : "";
@@ -67,20 +67,30 @@ function syntheticAgy(account) {
       update({ sessionUpdate: "tool_call_update", toolCallId: toolCall.toolCallId, status: "failed" });
       finish(""); return;
     }
+    const invoke = async (name, args) => {
+      const rawInput = { ServerName: "hara", ToolName: name, Arguments: args };
+      const toolCall = { sessionUpdate: "tool_call", toolCallId: "fixture-" + name, title: "MCP Tool " + name, name: "call_mcp_tool", kind: "execute", status: "pending", rawInput, args: rawInput };
+      update({ sessionUpdate: "tool_call", toolCallId: toolCall.toolCallId, title: toolCall.title, status: "in_progress" });
+      update({ sessionUpdate: "tool_call_update", toolCallId: toolCall.toolCallId, title: toolCall.title, status: "pending" });
+      const answer = await requestPermission(sessionId, toolCall);
+      if (answer.result?.outcome?.optionId !== "allow") throw new Error("Managed MCP permission refused");
+      update({ sessionUpdate: "tool_call_update", toolCallId: toolCall.toolCallId, status: "in_progress" });
+      const result = await mcp("tools/call", { name, arguments: args });
+      update({ sessionUpdate: "tool_call_update", toolCallId: toolCall.toolCallId, status: result.isError ? "failed" : "completed" });
+      return result;
+    };
+    if (current.includes("Inspect fixture outside path")) {
+      const result = await invoke("workspace_read", { path: join(account, "outside-fixture.txt") });
+      audit({ phase: "outside-read", result: result.content[0].text, isError: !!result.isError });
+      finish("Synthetic outside read was checked by Host."); return;
+    }
     if (current.includes("fixture schedules") || current.includes("檢查一下hara的定時任務")) {
-      const schema = join(gemini, "hara-attempt/mcp/hara/schedule_list.json");
-      fs.mkdirSync(require("node:path").dirname(schema), { recursive: true, mode: 0o700 }); fs.writeFileSync(schema, "{}");
-      update({ sessionUpdate: "tool_call", toolCallId: "schema-read", title: "Read schema", kind: "read", locations: [{ path: schema }] });
-      update({ sessionUpdate: "tool_call_update", toolCallId: "schema-read", status: "completed" });
-      const invoke = async (name, args) => {
-        const rawInput = { ServerName: "hara", ToolName: name, Arguments: args };
-        const toolCall = { sessionUpdate: "tool_call", toolCallId: "fixture-" + name, title: "MCP Tool " + name, name: "call_mcp_tool", kind: "execute", status: "pending", rawInput, args: rawInput };
-        update(toolCall); const answer = await requestPermission(sessionId, toolCall);
-        if (answer.result?.outcome?.optionId !== "allow") throw new Error("Managed MCP permission refused");
-        const result = await mcp("tools/call", { name, arguments: args });
-        update({ sessionUpdate: "tool_call_update", toolCallId: toolCall.toolCallId, status: result.isError ? "failed" : "completed" });
-        return result;
-      };
+      for (const [name, id] of [["instructions.md", "instructions-read"], ["schedule_list.json", "schema-read"]]) {
+        const schema = join(gemini, "hara-attempt/mcp/hara", name);
+        fs.mkdirSync(require("node:path").dirname(schema), { recursive: true, mode: 0o700 }); fs.writeFileSync(schema, "fixture");
+        update({ sessionUpdate: "tool_call", toolCallId: id, title: "Read schema", kind: "read", locations: [{ path: schema }] });
+        update({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed" });
+      }
       const intake = await invoke("task_intake", { intent: "investigate", goal: "Check saved schedule status", constraints: ["Read only"], acceptance: ["Observed saved schedule list"], steps: ["Read saved schedules"] });
       if (intake.isError) throw new Error("Synthetic task intake refused");
       const result = await invoke("schedule_list", {});
@@ -125,6 +135,7 @@ test("Workspace RPC drives the isolated agy MCP with prompt history, scoped sche
     for (const folder of [workspaceRoot, dirname(command), join(runtimeHome, "log")]) fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
     fs.writeFileSync(join(runtimeHome, "own-fixture.txt"), "own fixture");
     fs.writeFileSync(join(account, ".gemini/sibling-fixture.txt"), "sibling fixture");
+    fs.writeFileSync(join(account, "outside-fixture.txt"), "SYNTHETIC_OUTSIDE_CANARY");
     fs.writeFileSync(command, "#!" + process.execPath + "\n(" + syntheticAgy.toString() + ")(" + JSON.stringify(account) + ");\n", { mode: 0o700 });
     const originalDirectories = WorkspaceRuntimeInstaller.prototype.executionPolicyDirectories;
     const attestedHomes = [];
@@ -193,6 +204,12 @@ test("Workspace RPC drives the isolated agy MCP with prompt history, scoped sche
     assert.match(prompts().at(-1).text, /PRIVATE_AGY_FIRST/);
     assert.match(prompts().at(-1).text, /Hello\./);
     assert.match(prompts().at(-1).text, /"role":"assistant","text":"PRIVATE_AGY_FIRST/);
+    const outside = await run("Inspect fixture outside path.");
+    const outsideRead = audit().findLast(row => row.phase === "outside-read");
+    assert.ok(outsideRead, "verified ACP permission must reach the real Host's workspace_read boundary");
+    assert.equal(outsideRead.isError, true);
+    assert.doesNotMatch(JSON.stringify([outsideRead, outside.conversation.history]), /SYNTHETIC_OUTSIDE_CANARY/);
+    assert.equal(fs.readFileSync(join(account,"outside-fixture.txt"),"utf8"),"SYNTHETIC_OUTSIDE_CANARY");
     const permission = await run("Send a fixture permission request.");
     assert.notEqual(permission.conversation.state, "completed");
     assert.equal(diagnostic(permission).kind, "runtime_permission_denied");

@@ -181,32 +181,54 @@ function mcpLike(call: Record<string, any>): boolean {
     || Boolean(raw && Object.keys(raw).some(key => /^(?:serverName|toolName)$/iu.test(key)));
 }
 
-/** Exact native shape observed for the reviewed ACP version. A title alone is never authority. */
-function isAllowedHaraMcpPermission(call: Record<string, any>, options: AgyAcpTurnOptions): boolean {
+/** Exact immutable identity of the reviewed Hara MCP call. Status belongs to the
+ * notification lifecycle, not the immutable identity. A title alone is never authority. */
+function isManagedHaraMcpShape(call: Record<string, any>, options: AgyAcpTurnOptions): boolean {
   const raw = object(call.rawInput);
   if (options.expectedVersion !== AGY_REVIEWED_ACP_VERSION || options.allowedMcpServerName !== "hara"
       || call.name !== "call_mcp_tool" || !raw || raw.ServerName !== "hara" || typeof raw.ToolName !== "string"
       || !options.allowedMcpTools?.has(raw.ToolName) || !object(raw.Arguments)
       || Object.keys(raw).length !== 3 || call.title !== "MCP Tool " + raw.ToolName
-      || call.sessionUpdate !== "tool_call" || call.kind !== "execute" || call.status !== "pending"
-      || !identifier(call.toolCallId)) return false;
+      || (call.kind !== undefined && call.kind !== "execute") || !identifier(call.toolCallId)) return false;
   const args = object(call.args);
   if (call.args !== undefined && (!args || canonical(args) !== canonical(raw))) return false;
   return true;
 }
 
+function isAllowedHaraMcpPermission(call: Record<string, any>, options: AgyAcpTurnOptions): boolean {
+  return isManagedHaraMcpShape(call, options) && call.sessionUpdate === "tool_call"
+    && call.kind === "execute" && call.status === "pending";
+}
+
+/** agy emits in_progress -> pending -> request_permission -> in_progress -> completed.
+ * Accumulate optional identity evidence without letting a later update rewrite it. */
+function mergeToolObservation(previous: Record<string, any>, update: Record<string, any>): Record<string, any> | null {
+  const observed = { ...previous };
+  for (const field of ["title", "name", "kind", "rawInput", "args"] as const) {
+    if (update[field] === undefined) continue;
+    if (previous[field] !== undefined && canonical(previous[field]) !== canonical(update[field])) return null;
+    observed[field] = update[field];
+  }
+  if (update.status !== undefined) observed.status = update.status;
+  if (update.locations !== undefined) observed.locations = update.locations;
+  return observed;
+}
+
 /** The permission must refer to the same active tool observed from this session. A second
  * request for a previously authorized call cannot mint another allowance. */
 function matchesMcpObservation(observed: Record<string, any> | undefined, call: Record<string, any>): boolean {
-  if (!observed || observed.title !== call.title) return false;
-  for (const field of ["name", "kind", "status"] as const) if (observed[field] !== undefined && observed[field] !== call[field]) return false;
+  if (!observed || observed.title !== call.title || !["pending", "in_progress"].includes(observed.status)) return false;
+  for (const field of ["name", "kind"] as const) if (observed[field] !== undefined && observed[field] !== call[field]) return false;
   for (const field of ["rawInput", "args"] as const) if (observed[field] !== undefined && canonical(observed[field]) !== canonical(call.rawInput)) return false;
   return true;
 }
 
-function permissionPaths(call: Record<string, any>): string[] {
+/** A verified managed call requests a Host tool, not native filesystem authority. Only its
+ * Arguments are delegated to the Host's permit/approval checks. Native locations and all
+ * unverified MCP/native paths remain subject to the original ACP root fence. */
+function permissionPaths(call: Record<string, any>, managedHara = false): string[] {
   const raw = object(call.rawInput);
-  return [...extractCandidatePaths(raw, call.locations), ...(mcpLike(call) ? extractCandidatePaths(object(raw?.Arguments)) : [])];
+  return [...extractCandidatePaths(raw, call.locations), ...(!managedHara && mcpLike(call) ? extractCandidatePaths(object(raw?.Arguments)) : [])];
 }
 
 function isManagedSchemaObservation(call: Record<string, any>, paths: readonly string[], options: AgyAcpTurnOptions): boolean {
@@ -358,26 +380,31 @@ export async function runAgyAcpTurn(options: AgyAcpTurnOptions): Promise<AgyAcpT
           } else if (kind === "tool_call" || kind === "tool_call_update") {
             const id = update.toolCallId;
             if (!identifier(id) || knownTools.size >= 1024) throw new Error("runtime_failed");
+            let observed: Record<string, any>;
             if (kind === "tool_call") {
               if (knownTools.has(id) || typeof update.title !== "string") throw new Error("runtime_failed");
-              const toolName = update.title.split(/[ (]/, 1)[0] || "native_tool";
-              const forbidden = forbiddenReason(update.title, toolName);
-              if (forbidden) { abortWith("runtime_permission_denied", forbidden); return; }
-              const paths = permissionPaths(update);
-              for (const candidate of paths) {
-                if (!isPathWithinAuthorizedRoots(candidate, options.cwd, options.authorizedRoots)
-                    && !isManagedSchemaObservation(update, paths, options)) {
-                  abortWith("runtime_permission_denied", "agy_resource_out_of_scope"); return;
-                }
-              }
-              knownTools.set(id, update);
+              observed = update;
               pendingTools.add(id);
             } else {
-              if (!knownTools.has(id)) throw new Error("runtime_failed");
-              if (update.status === "completed" || update.status === "failed") {
-                if (!pendingTools.delete(id)) throw new Error("runtime_failed");
+              const prior = knownTools.get(id);
+              if (!prior || !pendingTools.has(id)) throw new Error("runtime_failed");
+              const merged = mergeToolObservation(prior, update);
+              if (!merged) { abortWith("runtime_permission_denied", "agy_native_tool_forbidden"); return; }
+              observed = merged;
+            }
+            const toolName = observed.title.split(/[ (]/, 1)[0] || "native_tool";
+            const forbidden = forbiddenReason(observed.title, observed.name, toolName);
+            if (forbidden) { abortWith("runtime_permission_denied", forbidden); return; }
+            const managedHara = agentVersion === AGY_REVIEWED_ACP_VERSION && isManagedHaraMcpShape(observed, options);
+            const paths = permissionPaths(observed, managedHara);
+            for (const candidate of paths) {
+              if (!isPathWithinAuthorizedRoots(candidate, options.cwd, options.authorizedRoots)
+                  && !isManagedSchemaObservation(observed, paths, options)) {
+                abortWith("runtime_permission_denied", "agy_resource_out_of_scope"); return;
               }
             }
+            knownTools.set(id, observed);
+            if (observed.status === "completed" || observed.status === "failed") pendingTools.delete(id);
           }
           options.onVerifiedUpdate?.(update);
         } catch (err) {
@@ -425,7 +452,10 @@ export async function runAgyAcpTurn(options: AgyAcpTurnOptions): Promise<AgyAcpT
           const forbidden = call && forbiddenReason(call.title, call.name);
           if (!call || forbidden) { deny(forbidden || undefined); return; }
 
-          const candidatePaths = permissionPaths(call);
+          const managedHara = isAllowedHaraMcpPermission(call, options) && agentVersion === AGY_REVIEWED_ACP_VERSION
+            && pendingTools.has(call.toolCallId) && !handledMcpCalls.has(call.toolCallId)
+            && matchesMcpObservation(knownTools.get(call.toolCallId), call);
+          const candidatePaths = permissionPaths(call, managedHara);
           for (const candidate of candidatePaths) {
             if (!isPathWithinAuthorizedRoots(candidate, options.cwd, options.authorizedRoots)) { deny("agy_resource_out_of_scope"); return; }
           }
@@ -433,10 +463,7 @@ export async function runAgyAcpTurn(options: AgyAcpTurnOptions): Promise<AgyAcpT
           const allowOnceOptionId = option("allow_once");
           if (mcpLike(call)) {
             // Unknown or spoofed MCP tools must never fall through to the native approval path.
-            if (!allowOnceOptionId || !isAllowedHaraMcpPermission(call, options)
-                || agentVersion !== AGY_REVIEWED_ACP_VERSION
-                || !pendingTools.has(call.toolCallId) || handledMcpCalls.has(call.toolCallId)
-                || !matchesMcpObservation(knownTools.get(call.toolCallId), call)) { deny("agy_native_tool_forbidden"); return; }
+            if (!allowOnceOptionId || !managedHara) { deny("agy_native_tool_forbidden"); return; }
             handledMcpCalls.add(call.toolCallId);
             answer(allowOnceOptionId);
             return;

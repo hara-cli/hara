@@ -133,12 +133,20 @@ rl.on("line", async (line) => {
       }
       const rawInput = { ServerName: scenario.server ?? "hara", ToolName: scenario.tool ?? "schedule_list", Arguments: scenario.arguments ?? {} };
       const toolCall = { sessionUpdate: "tool_call", toolCallId: "managed", name: scenario.nativeName ?? "call_mcp_tool",
-        title: "MCP Tool " + rawInput.ToolName, kind: "execute", status: "pending", rawInput, args: rawInput };
-      if (!scenario.unobserved) update({ ...toolCall, ...(scenario.observedTitle ? { title: scenario.observedTitle } : {}) });
+        title: "MCP Tool " + rawInput.ToolName, kind: "execute", status: "pending", rawInput, args: rawInput,
+        ...(scenario.locations ? { locations: scenario.locations } : {}) };
+      if (!scenario.unobserved) {
+        // The real ACP 1.5.25 notification starts in_progress, before requesting permission.
+        const title = scenario.observedTitle ?? toolCall.title;
+        update({ ...(scenario.fullObservation ? toolCall : { sessionUpdate: "tool_call", toolCallId: "managed" }), title, status: "in_progress" });
+        if (!scenario.skipPending) update({ sessionUpdate: "tool_call_update", toolCallId: "managed", title,
+          status: scenario.terminalBeforePermission ? "completed" : "pending", ...scenario.updateFields });
+      }
       const choices = [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }];
       const perm = await callClient("session/request_permission", { sessionId: sid, toolCall, options: choices });
       if (perm?.result?.outcome?.optionId !== "allow") { done(""); return; }
       if (scenario.repeat) await callClient("session/request_permission", { sessionId: sid, toolCall, options: choices });
+      update({ sessionUpdate: "tool_call_update", toolCallId: "managed", status: "in_progress" });
       update({ sessionUpdate: "tool_call_update", toolCallId: "managed", status: "completed" });
       done("Managed tool finished.");
       return;
@@ -147,7 +155,8 @@ rl.on("line", async (line) => {
       for (let i = 0; i < 65; i++) {
         const rawInput = { ServerName: "hara", ToolName: "schedule_list", Arguments: {} };
         const toolCall = { sessionUpdate: "tool_call", toolCallId: "limit-" + i, title: "MCP Tool schedule_list", name: "call_mcp_tool", kind: "execute", status: "pending", rawInput, args: rawInput };
-        update(toolCall);
+        update({ sessionUpdate: "tool_call", toolCallId: toolCall.toolCallId, title: toolCall.title, status: "in_progress" });
+        update({ sessionUpdate: "tool_call_update", toolCallId: toolCall.toolCallId, status: "pending" });
         const perm = await callClient("session/request_permission", { sessionId: sid, toolCall, options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }] });
         if (perm?.result?.outcome?.optionId !== "allow") { done(""); return; }
         update({ sessionUpdate: "tool_call_update", toolCallId: toolCall.toolCallId, status: "completed" });
@@ -602,16 +611,41 @@ for (const tier of ["controlled", "full-protected"]) test(`reviewed ACP allows o
 for (const [reason, scenario] of Object.entries({
   foreign_server: { server: "other" }, wrong_case: { server: "Hara" }, unknown_tool: { tool: "unknown" },
   title_only: { nativeName: "view_file" }, wrong_observation: { observedTitle: "File" }, unobserved: { unobserved: true },
-  outside_root: { arguments: { path: "/non-workspace-fixture" } }, repeat: { repeat: true },
+  terminal_before_permission: { terminalBeforePermission: true }, repeat: { repeat: true },
+  changed_title: { fullObservation: true, updateFields: { title: "MCP Tool other" } },
+  changed_name: { fullObservation: true, updateFields: { name: "view_file" } },
+  changed_kind: { fullObservation: true, updateFields: { kind: "read" } },
+  changed_raw: { fullObservation: true, updateFields: { rawInput: { ServerName: "other", ToolName: "schedule_list", Arguments: {} } } },
+  changed_args: { fullObservation: true, updateFields: { args: { ServerName: "hara", ToolName: "schedule_list", Arguments: { path: "changed" } } } },
 })) test(`managed MCP refuses ${reason}`, withTempWorkspace(async ({base,projectDir}) => {
   const {run} = managed(base, projectDir, { mode: "managed_mcp", ...scenario });
   const result = await run;
   assert.equal(result.ok, false);
-  assert.equal(result.admissionReason, reason === "outside_root" ? "agy_resource_out_of_scope" : "agy_native_tool_forbidden");
+  assert.equal(result.admissionReason, "agy_native_tool_forbidden");
 }));
-test("reviewed schema observation is exact-path only and does not grant a native read", withTempWorkspace(async ({base,projectDir}) => {
+for (const fullObservation of [false, true]) test(`only verified Hara folder-request Arguments reach Host governance (${fullObservation ? "full" : "minimal"} observation)`, withTempWorkspace(async ({base,projectDir}) => {
+  const {fixture,run} = managed(base, projectDir, { mode: "managed_mcp", tool: "workspace_folder_request",
+    arguments: { path: "/non-workspace-fixture" }, fullObservation }, { allowedMcpTools: new Set(["workspace_folder_request"]) });
+  assert.equal((await run).ok, true);
+  assert.equal(JSON.parse(readFileSync(fixture.auditFile, "utf8")).clientReplies[0].result.outcome.optionId, "allow");
+}));
+test("the same observed in_progress MCP call may request permission before its pending update", withTempWorkspace(async ({base,projectDir}) => {
+  const {run} = managed(base, projectDir, { mode: "managed_mcp", skipPending: true });
+  assert.equal((await run).ok,true);
+}));
+for (const [label, scenario] of Object.entries({
+  foreign_arguments: { server: "foreign", arguments: { path: "/non-workspace-fixture" } },
+  unlisted_arguments: { tool: "not_listed", arguments: { path: "/non-workspace-fixture" } },
+  spoofed_arguments: { nativeName: "view_file", arguments: { path: "/non-workspace-fixture" } },
+  managed_native_location: { locations: [{ path: "/non-workspace-fixture" }] },
+  late_native_location: { updateFields: { locations: [{ path: "/non-workspace-fixture" }] } },
+})) test(`MCP native root fence still refuses ${label}`, withTempWorkspace(async ({base,projectDir}) => {
+  const {run} = managed(base, projectDir, { mode: "managed_mcp", ...scenario });
+  assert.equal((await run).admissionReason, "agy_resource_out_of_scope");
+}));
+for (const schemaName of ["schedule_list.json", "instructions.md"]) test(`reviewed ${schemaName} observation is exact-path only and never a native read grant`, withTempWorkspace(async ({base,projectDir}) => {
   const { realpathSync } = await import("node:fs");
-  const schema = join(realpathSync(base), "schedule_list.json"); writeFileSync(schema, "{}");
+  const schema = join(realpathSync(base), schemaName); writeFileSync(schema, "fixture");
   const passed = managed(base, projectDir, { mode: "managed_mcp", schemaPath: schema }, { managedSchemaPaths: new Set([schema]) });
   assert.equal((await passed.run).ok, true);
   const denied = managed(base, projectDir, { mode: "managed_mcp", schemaPath: schema + ".other" }, { managedSchemaPaths: new Set([schema]) });

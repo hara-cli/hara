@@ -141,7 +141,8 @@ export function agyCliDriver(installer: WorkspaceRuntimeInstaller, models?: Work
           delete env[WORKSPACE_MCP_TOKEN_ENV];
           const launch = policy.wrap({ command: resolved.command,
             args: [...AGY_ACP_ARGS, "--gemini-dir", gemini, "--app-data-dir", "hara-attempt"], env });
-          const managedSchemaPaths = new Set([...toolNames].map(name => join(gemini, "hara-attempt", "mcp", "hara", name + ".json")));
+          const managedSchemaRoot = join(gemini, "hara-attempt", "mcp", "hara");
+          const managedSchemaPaths = new Set([join(managedSchemaRoot, "instructions.md"), ...[...toolNames].map(name => join(managedSchemaRoot, name + ".json"))]);
           if (hostSeed) seedRecord = hostSeed.ledger.begin(hostSeed.source, { runtimeId: "agy", method: "host-seed",
             sourceKey: hostSeed.sourceKey, tokens: hostSeed.tokens, requests: 0, summary: hostSeed.summary, historyBoundary: hostSeed.historyBoundary });
           assertCurrent(); installer.assertPreparedBoundCurrent("agy", resolved);
