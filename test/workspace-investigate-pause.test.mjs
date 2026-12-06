@@ -13,7 +13,7 @@ const reply = (text, toolUses = []) => ({ text, toolUses, stop: toolUses.length 
 const call = (id, name, input = {}) => ({ id, name, input });
 const longReply = "请直接回答“就绪”。这是无需工具的简单问候，请不要调用任何工具，回复后结束。";
 const claudeQuery = "请只使用一次 Hara 的 agent_list 工具并简要列出当前 Workspace 同事。此任务是只读查询，工具回执后即结束。";
-async function fixture(t, objective, turns) {
+async function fixture(t, objective, turns, origin) {
   const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "hara-investigate-pause-")));
   let rounds = 0;
   const host = new LocalWorkspaceHost(root, { credentialVault: new MemoryCredentialVault(),
@@ -28,7 +28,7 @@ async function fixture(t, objective, turns) {
   // Exercise the real Host/governor/tool receipts with an in-process synthetic provider.
   host.context(ws.workspaceId).resources.agents.setPermissionTier(agent.agentId, "controlled", agent.configRevision, agent.agentEpoch);
   host.select("tester", ws.workspaceId, host.list().revision);
-  const accepted = await host.start("tester", ws.workspaceId, ws.selectedAgentId, objective, randomUUID());
+  const accepted = await host.start("tester", ws.workspaceId, ws.selectedAgentId, objective, randomUUID(), false, undefined, undefined, origin);
   return { host, ws, root, project: join(root, "project", ws.workspaceId), rounds: () => rounds,
     read: () => host.snapshot(ws.workspaceId, ws.selectedAgentId, "tester"),
     wait: () => host.wait(accepted.runId) };
@@ -156,3 +156,66 @@ test("investigate still pauses on missing reads, outstanding work, failed tools 
   trace.observe("workspace_read", "failed", "read", { id: "failed", name: "workspace_read", content: "Error: unavailable", isError: true }, false);
   assert.equal(trace.evidence(task, false, false, false, answer), null);
 });
+
+test("the R3 contextual conversation completes all three Pi turns in the same private conversation without bookkeeping", async t => {
+  const messages = [
+    "在這次合成專案裡，約定代號 ORBIT-42。請只回覆收到。",
+    "依剛才的代號，列兩點待辦：1 核對數量、2 整理摘要。請不要執行。",
+    "請說出剛才約定的代號和第 2 點待辦。",
+  ];
+  const answers = ["收到", "1. 核對數量；2. 整理摘要", "ORBIT-42；整理摘要"];
+  const origin = { source: "ui", channel: "rpc", clientId: "tester" };
+  const f = await fixture(t, messages[0], [
+    reply(answers[0]),
+    args => { assert.match(JSON.stringify(args.history), /ORBIT-42/); return reply(answers[1]); },
+    args => { assert.match(JSON.stringify(args.history), /ORBIT-42/); assert.match(JSON.stringify(args.history), /整理摘要/); return reply(answers[2]); },
+  ], origin);
+  await f.wait();
+  const session = f.read().conversation.sessionId, assertComplete = index => {
+    const view = f.read().conversation;
+    assert.equal(view.sessionId, session);
+    assert.equal(view.state, "completed");
+    assert.equal(view.taskState, "completed");
+    assert.equal(view.completion?.state, "verified");
+    assert.match(view.completion.evidence.join("\n"), /conversational-answer result_sha256=/);
+    assert.equal(view.runUsage?.toolCalls ?? view.usage.toolCalls, 0);
+    assert.equal(f.rounds(), index + 1);
+    const last = view.history.filter(row => row.role === "assistant").at(-1);
+    assert.equal(last.text ?? last.content, answers[index]);
+  };
+  assertComplete(0);
+  for (const index of [1, 2]) {
+    const accepted = await f.host.start("tester", f.ws.workspaceId, f.ws.selectedAgentId, messages[index], randomUUID(),
+      false, undefined, undefined, origin);
+    await f.host.wait(accepted.runId);
+    assertComplete(index);
+  }
+});
+
+test("the actual schedule_list read can close Pi without task_intake or task_checkpoint", async t => {
+  const f = await fixture(t, "檢查一下hara的定時任務，有沒有正常的工作", [
+    reply("", [call("schedule-read", "schedule_list")]),
+    reply("此工作空間沒有已保存的排程。"),
+  ]);
+  await f.wait();
+  const view = f.read().conversation;
+  assert.equal(f.rounds(), 2);
+  assert.equal(view.state, "completed");
+  assert.equal(view.taskState, "completed");
+  assert.equal(view.completion?.state, "verified");
+  assert.match(view.completion.evidence.join("\n"), /schedule_list tool_call_id=schedule-read result_sha256=/);
+  const toolResults = view.history.flatMap(row => row.role === "tool" ? row.results : []);
+  assert.deepEqual(toolResults.map(result => result.name), ["schedule_list"]);
+});
+
+for (const objective of ["同事有誰", "排程有哪些"]) {
+  test("zero-tool Pi Workspace fact claim remains unfinished: " + objective, async t => {
+    const f = await fixture(t, objective, [reply("已核對，結果一切正常。")]);
+    await f.wait();
+    const view = f.read().conversation;
+    assert.equal(f.rounds(), 1);
+    assert.equal(view.state, "blocked");
+    assert.equal(view.taskState, "paused");
+    assert.equal(view.completion, null);
+  });
+}

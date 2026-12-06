@@ -93,7 +93,7 @@ test("a read-only answer that attempts a later write returns to the full intent 
 });
 
 test("the engine allowlist excludes state-changing tools despite read-like classifications", () => {
-  assert.deepEqual([...READONLY_ANSWER_TOOLS].sort(), ["agent_get", "agent_list", "channel_sync", "workspace_context_lookup",
+  assert.deepEqual([...READONLY_ANSWER_TOOLS].sort(), ["agent_get", "agent_list", "channel_sync", "schedule_list", "workspace_context_lookup",
     "workspace_memory_search", "workspace_read", "workspace_receipt_read", "workspace_skill", "workspace_verify"].sort());
   assert.equal(readOnlyAnswerObjective("列出同事"), true);
   assert.equal(readOnlyAnswerObjective("创建同事并列出同事"), false);
@@ -167,4 +167,53 @@ test("complete 12k receipt pages resolve read-only references without granting c
   trace.observe("workspace_receipt_read", "page", "state", { id: "page", name: "workspace_receipt_read", content: JSON.stringify(page) }, false);
   assert.equal(trace.evidence(task, false, false, false).length, 2);
   trace.observeModelView("<workspace-compact-summary>reference only", []); assert.equal(trace.evidence(task, false, false, false), null);
+});
+
+test("ordinary tool-free conversation can close without fabricating an external fact or action receipt", () => {
+  const trace = new ReadOnlyAnswerTrace();
+  for (const [objective, answer] of [
+    ["在這次合成專案裡，約定代號 ORBIT-42。請只回覆收到。", "收到"],
+    ["依剛才的代號，列兩點待辦：1 核對數量、2 整理摘要。請不要執行。", "1. 核對數量；2. 整理摘要"],
+    ["請說出剛才約定的代號和第 2 點待辦。", "ORBIT-42；整理摘要"],
+    ["draft an email, do not send", "Dear colleague, thank you."],
+    ["不更改檔案", "了解，不會更改檔案。"],
+    ["Explain why the sky is blue", "Scattering of sunlight."],
+  ]) {
+    const task = { status: "running", objective, brief: { intent: "investigate" } };
+    const proof = { answer, noTools: true };
+    assert.match(trace.evidence(task, false, false, false, proof)?.[0] ?? "", /^conversational-answer result_sha256=[a-f0-9]{64}$/);
+    assert.equal(trace.evidence(task, false, false, false, { ...proof, noTools: false }), null);
+    for (const flags of [[true,false,false], [false,true,false], [false,false,true]])
+      assert.equal(trace.evidence(task, ...flags, proof), null);
+    for (const nonAnswer of ["", "***", "...", "12345"]) assert.equal(trace.evidence(task, false, false, false, { answer: nonAnswer, noTools: true }), null);
+    assert.equal(trace.evidence({ ...task, steering: [{ content: "new instruction" }] }, false, false, false, proof), null);
+  }
+  for (const objective of [
+    "請修改 README", "把明天 9 點的排程取消", "不要刪 a.txt，請寫入 b.txt",
+    "同事有誰", "排程有哪些", "有幾位同事", "介紹自己並列出同事",
+    "檢查一下hara的定時任務，有沒有正常的工作", "check whether the scheduled tasks last ran",
+    "工作區有哪些技能", "README 有什麼內容？", "run tests",
+  ]) {
+    const task = { status: "running", objective, brief: { intent: "answer" } };
+    assert.equal(trace.evidence(task, false, false, false, { answer: "Already completed.", noTools: true }), null, objective);
+  }
+});
+
+test("schedule_list closes a real read trace without authorizing schedule mutations", () => {
+  const task = { status: "running", objective: "檢查一下hara的定時任務，有沒有正常的工作", brief: { intent: "investigate" } };
+  const proof = { answer: "目前唯一本機排程尚未執行。", noTools: false };
+  const result = { id: "schedule-read", name: "schedule_list", content: '{"schedules":[]}' };
+  const trace = new ReadOnlyAnswerTrace();
+  assert.equal(trace.evidence(task, false, false, false, { ...proof, noTools: true }), null);
+  trace.observe("schedule_list", result.id, "read", result, false);
+  assert.match(trace.evidence(task, false, false, false, proof)?.[0] ?? "", /^schedule_list tool_call_id=schedule-read result_sha256=[a-f0-9]{64}$/);
+  assert.equal(trace.evidence({ ...task, objective: "把明天 9 點的排程取消", brief: { intent: "answer" } }, false, false, false, proof), null);
+  for (const [name, effect, failed, denied] of [
+    ["schedule_list", "write", false, false], ["schedule_list", "read", true, false],
+    ["schedule_list", "read", false, true], ["schedule_create", "read", false, false], ["schedule_cancel", "state", false, false],
+  ]) {
+    const wrong = new ReadOnlyAnswerTrace();
+    wrong.observe(name, result.id, effect, { ...result, name, isError: failed }, denied);
+    assert.equal(wrong.evidence(task, false, false, false, proof), null, name);
+  }
 });

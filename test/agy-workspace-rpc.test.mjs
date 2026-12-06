@@ -59,11 +59,22 @@ function syntheticAgy(account) {
     await mcp("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "synthetic-agy", version: "1" } });
     await mcp("notifications/initialized", {});
     const tools = (await mcp("tools/list", {})).tools.map(tool => tool.name);
-    const requestMarkers = ['Please reply "PRIVATE_AGY_FIRST', "Hello.", "Send a fixture permission request.", "Show fixture schedules.", "Inspect fixture outside path.", "檢查一下hara的定時任務", "ROOM_AGY_FIRST", "ROOM_AGY_SECOND", "Create fixture schedule.", "Reply with fixture scheduled completion.", 'Please reply "Native held edit."', 'Please reply "Native held delete."', "Fixture native auth error."];
+    const gp1 = [
+      "在這次合成專案裡，約定代號 ORBIT-42。請只回覆收到。",
+      "依剛才的代號，列兩點待辦：1 核對數量、2 整理摘要。請不要執行。",
+      "請說出剛才約定的代號和第 2 點待辦。",
+    ];
+    const requestMarkers = ['Please reply "PRIVATE_AGY_FIRST', "Hello.", "Send a fixture permission request.", "Show fixture schedules.", "Inspect fixture outside path.", "檢查一下hara的定時任務", "ROOM_AGY_FIRST", "ROOM_AGY_SECOND", "Create fixture schedule.", "Reply with fixture scheduled completion.", 'Please reply "Native held edit."', 'Please reply "Native held delete."', "Fixture native auth error.", ...gp1];
     const newest = requestMarkers.map(marker => ({ marker, at: Math.max(text.lastIndexOf("User: " + marker), text.lastIndexOf("Current user: " + marker)) }))
       .sort((a, b) => b.at - a.at)[0];
     const current = newest.at >= 0 ? newest.marker : "";
     audit({ phase: "prompt", text, tools, configFile, endpoint: serverUrl, tokenInPrompt: text.includes(headers.Authorization.slice(7)) });
+    const gp1Index = gp1.indexOf(current);
+    if (gp1Index !== -1) {
+      if (gp1Index > 0 && (!text.includes("ORBIT-42") || !text.includes("收到"))) throw new Error("Fixture context was lost");
+      if (gp1Index === 2 && !text.includes("整理摘要")) throw new Error("Fixture second answer was lost");
+      finish(["收到", "1. 核對數量；2. 整理摘要", "ORBIT-42；整理摘要"][gp1Index]); return;
+    }
     if (current.includes("fixture permission request")) {
       const toolCall = { sessionUpdate: "tool_call", toolCallId: "fixture-read", title: "File", rawInput: { path: "fixture.txt" } };
       update(toolCall); const answer = await requestPermission(sessionId, toolCall);
@@ -145,12 +156,17 @@ function syntheticAgy(account) {
         update({ sessionUpdate: "tool_call", toolCallId: id, title: "Read schema", kind: "read", locations: [{ path: schema }] });
         update({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed" });
       }
-      const intake = await invoke("task_intake", { intent: "investigate", goal: "Check saved schedule status", constraints: ["Read only"], acceptance: ["Observed saved schedule list"], steps: ["Read saved schedules"] });
-      if (intake.isError) throw new Error("Synthetic task intake refused");
+      // Keep the colleague's existing explicit checkpoint case. The main user's
+      // status question now uses the actual single read tool and a normal final answer.
+      const explicitCheckpoint = current.includes("fixture schedules");
+      if (explicitCheckpoint) {
+        const intake = await invoke("task_intake", { intent: "investigate", goal: "Check saved schedule status", constraints: ["Read only"], acceptance: ["Observed saved schedule list"], steps: ["Read saved schedules"] });
+        if (intake.isError) throw new Error("Synthetic task intake refused");
+      }
       const result = await invoke("schedule_list", {});
       audit({ phase: "schedule-list", result: result.content[0].text, isError: !!result.isError });
       const value = JSON.parse(result.content[0].text.split("\n\n<system-reminder>")[0]);
-      if (!result.isError && value.receipt?.toolCallId) {
+      if (explicitCheckpoint && !result.isError && value.receipt?.toolCallId) {
         await invoke("task_checkpoint", { completion: { state: "verified", checks: [{ acceptance_index: 0,
           evidence: "Read current saved schedule settings and latest state", tool_call_ids: [value.receipt.toolCallId] }],
           final_answer: "Synthetic Antigravity checked saved schedules." } });
@@ -326,6 +342,38 @@ test("Workspace RPC drives the isolated agy MCP with prompt history, scoped sche
       await rpc("workspace.agents.setPermissionTier", { ...scope, agentId: main.agentId, permissionTier, configRevision: current.configRevision, agentEpoch: current.agentEpoch });
       assert.equal((await rpc("workspace.snapshot", { workspaceId: scope.workspaceId, agentId: main.agentId })).agents.find(row => row.agentId === main.agentId).permissionTier, permissionTier);
     }
+    // Exact R3 GP1: real Workspace RPC, a registered synthetic ACP process,
+    // three user turns in one private conversation, no fake action receipt.
+    const gp1Messages = [
+      "在這次合成專案裡，約定代號 ORBIT-42。請只回覆收到。",
+      "依剛才的代號，列兩點待辦：1 核對數量、2 整理摘要。請不要執行。",
+      "請說出剛才約定的代號和第 2 點待辦。",
+    ];
+    const gp1Answers = ["收到", "1. 核對數量；2. 整理摘要", "ORBIT-42；整理摘要"];
+    let gp1Session;
+    for (const [index, message] of gp1Messages.entries()) {
+      const promptCount = prompts().length;
+      const { runId } = await rpc("workspace.session.send", { ...scope, agentId: main.agentId, requestId: randomUUID(),
+        source: "ui", message, ...(index === 0 ? { startFresh: true } : {}) });
+      const view = await until(mainView, item => item.conversation.runId === runId &&
+        ["completed", "blocked", "error", "paused", "cancelled"].includes(item.conversation.state));
+      gp1Session ??= view.conversation.sessionId;
+      assert.equal(view.conversation.sessionId, gp1Session);
+      assert.equal(view.conversation.state, "completed", view.conversation.blockReason ?? view.conversation.taskState);
+      assert.equal(view.conversation.taskState, "completed");
+      assert.equal(view.conversation.completion?.state, "verified");
+      assert.match(view.conversation.completion.evidence.join("\n"), /^conversational-answer result_sha256=/);
+      assert.equal(view.conversation.runUsage?.modelCalls ?? view.conversation.usage.modelCalls, 1);
+      assert.equal(view.conversation.runUsage?.toolCalls ?? view.conversation.usage.toolCalls, 0);
+      const last = view.conversation.history.filter(row => row.role === "assistant").at(-1);
+      assert.equal(last.text ?? last.content, gp1Answers[index]);
+      assert.equal(prompts().length, promptCount + 1);
+      assert.equal(storedBinding().connection, null);
+      assertNoHostConnection();
+    }
+    assert.match(prompts().at(-1).text, /ORBIT-42/);
+    assert.match(prompts().at(-1).text, /整理摘要/);
+
     const features = await rpc("workspace.features.list", scope);
     await rpc("workspace.schedule.save", { ...scope, expectedRevision: features.revision, approved: true,
       input: { id: randomUUID(), name: "PRIVATE_SCHEDULE_NAME", task: "PRIVATE_SCHEDULE_TASK", agentId: main.agentId,
@@ -336,6 +384,10 @@ test("Workspace RPC drives the isolated agy MCP with prompt history, scoped sche
     const status = await until(() => rpc("workspace.snapshot", { workspaceId: scope.workspaceId, agentId: main.agentId }),
       view => view.conversation.runId === statusRun && ["completed", "blocked", "error"].includes(view.conversation.state));
     assert.equal(status.conversation.state, "completed", status.conversation.blockReason);
+    assert.equal(status.conversation.taskState, "completed");
+    assert.equal(status.conversation.completion?.state, "verified");
+    assert.match(status.conversation.completion.evidence.join("\n"), /schedule_list tool_call_id=/);
+    assert.deepEqual(status.conversation.history.flatMap(row => row.role === "tool" ? row.results : []).map(item => item.name), ["schedule_list"]);
     const answer = status.conversation.history.at(-1).text ?? status.conversation.history.at(-1).content;
     assert.match(String(answer), /Synthetic Antigravity checked saved schedules/);
     const mainResult = audit().findLast(row => row.phase === "schedule-list");

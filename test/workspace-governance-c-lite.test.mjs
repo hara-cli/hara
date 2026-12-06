@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { LocalWorkspaceHost } from "../dist/workspace/local-host.js";
 import { MemoryCredentialVault } from "../dist/workspace/credential-vault.js";
-import { WorkspaceChangeTrace, engineTaskBrief, simpleChangeObjective, conversationalAnswerObjective } from "../dist/agent/governance-c-lite.js";
+import { WorkspaceChangeTrace, engineTaskBrief, simpleChangeObjective, conversationalAnswerObjective, changeTaskObjective, requiresWorkspaceLookupObjective } from "../dist/agent/governance-c-lite.js";
 
 const roots = [];
 after(() => roots.forEach(path => fs.rmSync(path, { recursive: true, force: true })));
@@ -124,4 +124,43 @@ test("a second greeting stays an answer while explicit changes after a greeting 
  assert.equal(conversationalAnswerObjective("Hello again"),true);
  assert.equal(conversationalAnswerObjective("Hello again, delete note.txt"),false);
  assert.equal(engineTaskBrief({objective:"Hello again, delete note.txt"},response("",[])).intent,"change");
+});
+
+test("only explicitly negated action words are ignored; positive or ambiguous actions retain change authority", () => {
+  for (const objective of [
+    "依剛才的代號，列兩點待辦：1 核對數量、2 整理摘要。請不要執行。",
+    "草擬回覆先不要發送", "不更改檔案", "不要再修改文件", "請勿刪除檔案",
+    "draft an email, do not send", "do not edit files", "Explain the idea without changing files",
+    "檢查一下hara的定時任務，有沒有正常的工作", "幫我看看測試排程上次跑得順不順",
+    "check whether the scheduled tasks last ran", "list schedules", "檢查定時任務是否正常",
+  ]) assert.equal(changeTaskObjective(objective), false, objective);
+  for (const objective of [
+    "請修改 README", "把明天 9 點的排程取消", "不要刪 a.txt，請寫入 b.txt",
+    "不要修改 a.txt，刪除 b.txt", "do not delete a.txt, then edit b.txt",
+    "不得不修改 README", "不要不修改 README", "不是不要修改 README",
+    "do not not edit README", "not never delete note.txt", "Hello again, delete note.txt",
+    "不要刪除 note.txt，記住我喜歡簡潔回覆", "Do not delete notes, remember my preference",
+    "建立定時任務", "安排每天 9 點檢查", "取消這個排程", "Cancel the schedule",
+    "schedule a daily check", "please schedule backup tomorrow", "創建同事",
+  ]) {
+    assert.equal(changeTaskObjective(objective), true, objective);
+    assert.equal(engineTaskBrief({ objective }, response("Done.")).intent, "change", objective);
+  }
+});
+
+test("tool-free replies distinguish contextual discussion from Workspace and external-work lookups", () => {
+  for (const objective of [
+    "列出同事", "同事有誰", "有幾位同事", "介紹自己並列出同事", "檢查當前同事清單",
+    "Who are my colleagues?", "list colleagues / agents", "how many agents are there?",
+    "排程有哪些", "檢查定時任務", "check whether the scheduled tasks last ran", "list schedules", "cron status",
+    "工作空間記憶", "工作區有哪些技能", "show workspace memory", "list workspace skills",
+    "讀取 README", "README 有什麼內容？", "inspect the repository", "what is in note.txt?",
+    "run tests", "請跑一下測試",
+  ]) assert.equal(requiresWorkspaceLookupObjective(objective), true, objective);
+  for (const objective of [
+    "在這次合成專案裡，約定代號 ORBIT-42。請只回覆收到。",
+    "依剛才的代號，列兩點待辦：1 核對數量、2 整理摘要。請不要執行。",
+    "請說出剛才約定的代號和第 2 點待辦。",
+    "draft an email, do not send", "不更改檔案", "Explain why the sky is blue", "請翻譯這段話",
+  ]) assert.equal(requiresWorkspaceLookupObjective(objective), false, objective);
 });

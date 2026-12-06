@@ -73,9 +73,11 @@ async function fakeCli() {
       constraints: ["Only this Workspace"], acceptance: ["The colleague is active after human confirmation"],
       steps: ["Check colleagues", "Wait for the human card", "Verify creation"] }); save();
   }
-  const listed = await call("agent_list", {}); meta.listed = listed;
-  if (runtimeId === "claude" && !meta.tools.includes("agent_list")) meta.common = await call("workspace_context_lookup", { query: "hara" });
-  save();
+  if (mode !== "prose-only") {
+    const listed = await call("agent_list", {}); meta.listed = listed;
+    if (runtimeId === "claude" && !meta.tools.includes("agent_list")) meta.common = await call("workspace_context_lookup", { query: "hara" });
+    save();
+  }
   if (mode === "create") {
     const created = await call("agent_create", { username: "fixture-colleague", displayName: "Fixture Colleague",
       title: "Test", instructions: "Only the assigned Workspace task." });

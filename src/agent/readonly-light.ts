@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { WORKSPACE_RECEIPT_PAGE_CHARS } from "../workspace/context-receipts.js";
-import { changeTaskObjective, conversationalAnswerObjective, requestedReplyText } from "./governance-c-lite.js";
+import { changeTaskObjective, requestedReplyText, requiresWorkspaceLookupObjective } from "./governance-c-lite.js";
 import type { NeutralMsg, ToolResult } from "../providers/types.js";
 import type { TaskExecution } from "../session/task.js";
 import type { ToolEffect } from "../tools/registry.js";
@@ -9,7 +9,7 @@ import type { ToolEffect } from "../tools/registry.js";
  * A kind:read label alone is insufficient: channel_peer_wake, task state and external tools are excluded. */
 export const READONLY_ANSWER_TOOLS = new Set([
   "agent_list", "agent_get", "workspace_read", "workspace_verify", "workspace_context_lookup",
-  "workspace_memory_search", "workspace_receipt_read", "workspace_skill", "channel_sync",
+  "workspace_memory_search", "workspace_receipt_read", "workspace_skill", "channel_sync", "schedule_list",
 ]);
 const REFERENCE = /receipt-([a-f0-9]{64})\.json/gu;
 
@@ -87,7 +87,7 @@ export class ReadOnlyAnswerTrace {
       if (requested !== null) {
         return ["requested-reply result_sha256=" + createHash("sha256").update(conversation.answer).digest("hex")];
       }
-      if (!/\p{L}/u.test(conversation.answer) || !conversationalAnswerObjective(task.objective)) return null;
+      if (!/\p{L}/u.test(conversation.answer) || requiresWorkspaceLookupObjective(task.objective)) return null;
       return ["conversational-answer result_sha256=" + createHash("sha256").update(conversation.answer).digest("hex")];
     }
     return this.observed.map(item => `${item.name} tool_call_id=${item.id} result_sha256=${item.digest}`);
