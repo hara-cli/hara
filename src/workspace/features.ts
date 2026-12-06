@@ -68,14 +68,18 @@ export class WorkspaceFeatures {
     for (const row of value.skills) skills.set(row.id, row);
     return { revision: value.revision, workspaceId: this.workspaceId,
       archiveRecovery: value.archivePauses.map(row => ({ id: row.id, agentId: row.agentId, createdAt: row.createdAt, scheduleIds: row.schedules.map(schedule => schedule.id) })),
-      schedules: value.schedules.map(({ definition, ...row }) => ({ ...row, name: safe(row.name),
-        ...(row.source === "chat" && validChatAnchor(definition.anchor, this.workspaceId) ? { anchor: {
-          conversationId: definition.anchor.conversationId, messageId: definition.anchor.messageId, agentId: definition.anchor.agentId } } : {}),
-        ...((row.source === "workspace" || row.source === "chat") && typeof definition.agentId === "string" ? { agentId: definition.agentId } : {}),
-        ...((row.source === "workspace" || row.source === "chat") && typeof definition.task === "string" ? { task: safe(definition.task) } : {}),
-        ...((row.source === "workspace" || row.source === "chat") && typeof definition.tz === "string" ? { tz: definition.tz } : {}) })),
+      schedules: value.schedules.map(row => this.scheduleView(row)),
       skills: [...skills.values()].map(row => ({ id: row.id, description: row.description, enabled: row.enabled, version: row.version, source: row.source,
         locked: value.skills.some(pin => pin.id === row.id) || inherited.some(pin => pin.id === row.id), availableVersion: candidates.find(candidate => candidate.id === row.id)?.version ?? row.version })) };
+  }
+  /** The same public projection for the already selected definition used by schedule_list. */
+  scheduleView({ definition, ...row }: WorkspaceSchedule) {
+    return { ...row, name: safe(row.name),
+      ...(row.source === "chat" && validChatAnchor(definition.anchor, this.workspaceId) ? { anchor: {
+        conversationId: definition.anchor.conversationId, messageId: definition.anchor.messageId, agentId: definition.anchor.agentId } } : {}),
+      ...((row.source === "workspace" || row.source === "chat") && typeof definition.agentId === "string" ? { agentId: definition.agentId } : {}),
+      ...((row.source === "workspace" || row.source === "chat") && typeof definition.task === "string" ? { task: safe(definition.task) } : {}),
+      ...((row.source === "workspace" || row.source === "chat") && typeof definition.tz === "string" ? { tz: definition.tz } : {}) };
   }
   setScheduleEnabled(id: string, enabled: boolean, expected: number, restoredAgentEpoch?: number) {
     this.state.update(expected, current => { const row = current.schedules.find(row => row.id === id); if (!row) throw new Error("Scoped schedule unavailable");

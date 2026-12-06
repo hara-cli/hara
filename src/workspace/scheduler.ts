@@ -4,7 +4,16 @@ import { isDue, nextRun, validTz } from "../cron/schedule.js";
 import { WorkspaceJsonState, plain, text } from "./local-state.js";
 import { sameWorkspaceResourceBinding, type WorkspaceResourceBinding, type WorkspaceResourceStorage } from "./resource-context.js";
 import type { WorkspaceFeatures, WorkspaceSchedule } from "./features.js";
-import type { ScheduleStatusSummary } from "./schedule-status.js";
+
+export type ScheduleStatusSummary = {
+  total: number; enabled: number; disabled: number; awaitingHandoff: number;
+  completed: number; blocked: number; running: number; unknown: number; noRecord: number;
+  schedulerEnabled: boolean; checkedAt: string;
+};
+type ScheduleHealth = {
+  state: "completed" | "blocked" | "running" | "unknown" | "noRecord" | "awaitingHandoff";
+  occurredAt: string | null;
+};
 
 interface ScheduleRun { id: string; scheduleId: string; definitionHash: string; requestId: string; occurredAt: number; runId: string | null;
   state: "running" | "completed" | "blocked" | "unknown"; reason: string | null }
@@ -50,24 +59,35 @@ export class WorkspaceScheduler {
   }
   /** Saved status only, no dispatch, paths, command, name, or output. A stale definition cannot prove health. */
   statusSummary(now = Date.now()): ScheduleStatusSummary {
-    const snapshot = this.state.read(), rows = this.features.schedules();
+    return this.scheduleHealthForRows(this.features.schedules(), now).summary;
+  }
+  /** The caller supplies only the visible definitions. Both next-run and health use one saved claims snapshot. */
+  scheduleHealthForRows(rows: readonly WorkspaceSchedule[], now = Date.now()) {
+    const snapshot = this.state.read();
     const result: ScheduleStatusSummary = { total: rows.length, enabled: 0, disabled: 0,
       awaitingHandoff: 0, completed: 0, blocked: 0, running: 0, unknown: 0, noRecord: 0,
       schedulerEnabled: snapshot.enabled, checkedAt: new Date(now).toISOString() };
+    const latestById = new Map<string, ScheduleHealth>(), nextRunById = new Map<string, number | null>();
     for (const row of rows) {
       result[row.enabled ? "enabled" : "disabled"]++;
+      const timing = this.timing(row, snapshot.runs);
+      nextRunById.set(row.id, row.enabled ? nextRun(timing.job, now, { deadlineMs: Date.now() + 15 }) : null);
       if (row.source !== "workspace" && row.source !== "chat" && !snapshot.migratedEnabled) {
+        latestById.set(row.id, { state: "awaitingHandoff", occurredAt: null });
         result.awaitingHandoff++; continue;
       }
-      const hash = this.timing(row, snapshot.runs).hash;
+      const hash = timing.hash;
       const prior = snapshot.runs.filter(run => run.scheduleId === row.id);
       if (prior.some(run => run.definitionHash !== hash && (run.state === "running" || run.state === "unknown"))) {
+        latestById.set(row.id, { state: "unknown", occurredAt: null });
         result.unknown++; continue;
       }
       const latest = prior.filter(run => run.definitionHash === hash).sort((a,b) => b.occurredAt - a.occurredAt)[0];
-      result[latest?.state ?? "noRecord"]++;
+      const state = latest?.state ?? "noRecord";
+      latestById.set(row.id, { state, occurredAt: latest ? new Date(latest.occurredAt).toISOString() : null });
+      result[state]++;
     }
-    return result;
+    return { summary: result, latestById, nextRunById };
   }
   async tick(mainAgentId: string, now = Date.now(), manualId?: string): Promise<void> {
     if (this.ticking) return; this.ticking = true;

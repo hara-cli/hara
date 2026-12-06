@@ -119,7 +119,10 @@ test("a colleague cannot cancel another colleague's schedule; main Hara can", as
     const denial = host.snapshot(workspaceId, second.agentId, "client").conversation.history.flatMap(row => row.role === "tool" ? row.results : []).find(row => row.name === "schedule_cancel");
     const colleagueList = host.snapshot(workspaceId, second.agentId, "client").conversation.history.flatMap(row => row.role === "tool" ? row.results : []).find(row => row.name === "schedule_list");
     assert(colleagueList && !colleagueList.isError);
-    assert.equal(JSON.parse(colleagueList.content).schedules.some(row => row.id === targetId), false);
+    const visibleToColleague = JSON.parse(colleagueList.content);
+    assert.equal(visibleToColleague.schedules.some(row => row.id === targetId), false);
+    assert.equal(visibleToColleague.summary.total, 0);
+    assert.equal(visibleToColleague.summary.enabled, 0);
     assert(denial && denial.isError); assert.equal(context.features.schedules().some(row => row.id === targetId), true);
     host.selectAgent("client", workspaceId, main);
     const allowed = await host.start("client", workspaceId, main, "Cancel the schedule in this Workspace", randomUUID()); await host.wait(allowed.runId);

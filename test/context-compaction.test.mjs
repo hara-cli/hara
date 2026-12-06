@@ -65,3 +65,17 @@ test("outcome-unknown maintenance records remain pending even after substantial 
   f.source.history.push(...Array.from({ length: 50 }, () => ({ role: "user", content: "new explicit input" })));
   assert.equal(plan(f, 65000), null); assert.equal(f.ledger.views()[0].status, "running"); assert.equal(f.ledger.views()[0].usage.inputTokens, 35000);
 });
+
+test("agy host-seed compaction uses the same bound summary and preserves full history", t => {
+  const f = fixture(t, 40), sourceKey = compactionSourceKey("agy", "reviewed-acy-attempt");
+  const before = JSON.stringify(f.source.history);
+  const summary = f.ledger.plan(f.source, { runtimeId: "agy", sourceKey, tokens: 16384, idle: true });
+  assert.ok(summary);
+  for (const method of ["pi-native", "codex-native"]) assert.throws(() => f.ledger.begin(f.source, { runtimeId: "agy", method, sourceKey, tokens: 16384, requests: 0, summary }), /Unsafe/);
+  const id = f.ledger.begin(f.source, { runtimeId: "agy", method: "host-seed", sourceKey, tokens: 16384, requests: 0, summary });
+  f.ledger.recordOutcome(id, "completed", { requests: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 });
+  assert.equal(f.ledger.views().at(-1).runtimeId, "agy");
+  assert.equal(f.ledger.views().at(-1).method, "host-seed");
+  assert.equal(f.ledger.views().at(-1).status, "completed");
+  assert.equal(JSON.stringify(f.source.history), before);
+});

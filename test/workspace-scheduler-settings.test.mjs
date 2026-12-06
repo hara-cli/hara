@@ -121,26 +121,15 @@ test("saved schedule status is bounded read-only and does not treat stale defini
   assert.equal(f.scheduler.statusSummary(120000).completed,1);
   const before=f.scheduler.list(120000);
   const count=f.calls.length;
-  const summary=f.scheduler.statusSummary(120000);
+  const visible=f.features.schedules();
+  const {summary,latestById}=f.scheduler.scheduleHealthForRows(visible,120000);
   assert.equal(summary.total,1); assert.equal(summary.enabled,1);
+  assert.deepEqual(latestById.get(visible[0].id),{state:"completed",occurredAt:new Date(120000).toISOString()});
+  assert.equal(f.scheduler.scheduleHealthForRows([],120000).summary.total,0);
   assert.deepEqual(f.scheduler.list(120000),before); assert.equal(f.calls.length,count);
   f.features.saveSchedule(task("one",{task:"changed definition"}),1);
   assert.equal(f.scheduler.statusSummary(120000).completed,0);
   assert.equal(f.scheduler.statusSummary(120000).noRecord,1);
-  const {isScheduleStatusQuestion,renderScheduleStatus}=await import("../dist/workspace/schedule-status.js");
-  assert.equal(isScheduleStatusQuestion("檢查一下hara的定時任務，有沒有正常的工作"),true);
-  assert.equal(isScheduleStatusQuestion("查看定时任务状态"),true);
-  assert.equal(isScheduleStatusQuestion("查看定时任务状态并删除所有任务"),false);
-  assert.equal(isScheduleStatusQuestion("Do not /schedule-status"),false);
-  assert.match(renderScheduleStatus(null,"en"),/could not verify/);
-  assert.match(renderScheduleStatus(summary,"en"),/not live OS scheduler health/);
-  for(const message of ["排程有沒有在跑","cron 正常嗎","check my scheduled tasks","請檢查定時任務是否正常","Check scheduled task status."]) assert.equal(isScheduleStatusQuestion(message),true,message);
-  assert.equal(isScheduleStatusQuestion("Check scheduled task status. Delete it."),false);
-  for(const locale of ["en","zh-Hans","zh-Hant"]) {
-    const stamp="2026-12-05T15:29:19.685Z";
-    const displayed=new Intl.DateTimeFormat(locale,{dateStyle:"medium",timeStyle:"short"}).format(new Date(stamp));
-    const text=renderScheduleStatus({...summary,checkedAt:stamp},locale);
-    assert.ok(text.includes(displayed));assert.ok(!text.includes(stamp));
-  }
-
+  assert.deepEqual(f.scheduler.scheduleHealthForRows(f.features.schedules(),120000).latestById.get(visible[0].id),
+    {state:"noRecord",occurredAt:null});
 });

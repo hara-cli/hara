@@ -56,7 +56,6 @@ interface WorkspaceRunQuiescenceFacts {
 }
 interface PermitState {
   search?: WorkspaceSearchSession;
-  scheduleStatusAnswer?: () => string;
   boundaryExecution?: ReturnType<typeof bindAgentBoundaryExecution>;
   resetRoundClock?: () => void;
   completionEvidence: CompletionEvidenceLedger;
@@ -184,8 +183,6 @@ export function createWorkspaceRunPermit(input: {
    * durable messages share this run's audience; the bounded view is derived here, never supplied. */
   modelHistory?: { history: NeutralMsg[]; start: number; retain?: (result: ToolResult) => string; usedTokens?: () => number; recentConversation?: boolean; replyReference?: () => string };
   search?: WorkspaceSearchSession;
-  /** Explicit direct main private chat only, composed by Host. */
-  scheduleStatusAnswer?: () => string;
   observeContext?(value: WorkspaceContextObservation): void;
   onProviderFailure?(modelCall: number, outcome: WorkspaceProviderOutcome): void;
   /** Host-attested private, manual origin. Other routes do not probe host login. */
@@ -421,7 +418,7 @@ export function createWorkspaceRunPermit(input: {
     updateUsage: input.updateUsage, pending: new Set(), lease: input.lease, retired: false, started: false, wakeChars: 0,
     interaction: input.interaction, questionFollowUp: input.questionFollowUp, retryActionKey: input.retryActionKey, onQuestion: input.onQuestion, onInteractionChanged: input.onInteractionChanged, interactionUsage: input.interactionUsage, startedAt: started, toolTail: Promise.resolve(),
     audit: new WorkspaceExecutionAudit(input.storage, binding.runId, binding.agent.agentId), onProviderFailure: input.onProviderFailure, onRateLimit: input.onRateLimit,
-    assertClaudeAuthView: input.assertClaudeAuthView, search: input.search, scheduleStatusAnswer: input.scheduleStatusAnswer,
+    assertClaudeAuthView: input.assertClaudeAuthView, search: input.search,
     onPausedCloseout: input.onPausedCloseout,
     runtimeStages: input.runtimeStages, chatWork: input.chatWork, messageTiming: input.messageTiming, firstStageToken: false, onRuntimeStageChanged: input.onRuntimeStageChanged,
     onToolStartSeq: input.onToolStartSeq,
@@ -602,6 +599,31 @@ export function recordWorkspaceRuntimeUsage(permit: WorkspaceRunPermit, usage: T
   const state = stateOf(permit);
   if (usage) publishUsage(state, runtimeUsageDelta(usage, Boolean(state.runtimeModel) && permit.binding.agent.runtimeId === "codex"));
 }
+/** agy uses its own authenticated ACP transport, not the Host Provider route. Reserve exactly one
+ * physical prompt; virtual MCP tool replies are not additional provider calls. The same Workspace
+ * budget, interaction and native-boundary gates still apply. */
+export function reserveWorkspaceAgyTurn(permit: WorkspaceRunPermit): ((ok: boolean, kind?: import("../agent-runtime/failure-diagnostics.js").RuntimeFailureKind) => void) | null {
+  const state = stateOf(permit); state.assertLive();
+  const binding = permit.binding, limits = binding.budget;
+  if (!state.started || state.signal.aborted || binding.agent.runtimeId !== "agy" || state.runtimeModel
+      || state.questionFollowUp || state.modelHistory?.replyReference?.() !== undefined) throw new Error("Workspace agy transport is not admitted");
+  state.boundaryExecution?.assertNativeUnavailable();
+  if (limits.mode !== "interactive" && (state.usage.modelCalls >= limits.maxRounds
+      || state.usage.inputTokens + state.usage.outputTokens >= limits.maxTokens)) return null;
+  if (state.interaction?.check(state.interactionUsage?.() ?? state.usage, Date.now() - state.startedAt)) return null;
+  state.rateLimitRetryCheck?.(); state.resetRoundClock?.();
+  publishUsage(state, { modelCalls: 1 });
+  const index = state.audit.start("model", state.usage.modelCalls, "agy_acp"), began = performance.now();
+  const end = runtimeStageObserve(state, () => state.runtimeStages?.beginEvent("model_roundtrip", { call: state.usage.modelCalls }));
+  let ended = false;
+  return (ok, kind) => {
+    if (ended) return; ended = true;
+    const cancelled = state.signal.aborted;
+    runtimeStageObserve(state, () => end?.(cancelled ? "cancelled" : ok ? "completed" : "error", cancelled ? undefined : ok ? undefined : kind ?? "runtime_failed"));
+    state.audit.finish(index, performance.now() - began, cancelled ? "cancelled" : ok ? "completed" : "error", cancelled ? "cancelled" : ok ? null : "provider_error", null);
+  };
+}
+
 /** Native inference can make progress between virtual governor boundaries. Stop on observed overage
  * immediately; accounting still travels through the ordinary provider result or final drain. */
 export function assertWorkspaceRuntimeUsage(permit: WorkspaceRunPermit, pending: { input: number; output: number; cachedInput?: number }): void {
@@ -893,18 +915,6 @@ function runtimeStageObserve<T>(state: PermitState, observe: () => T): T | undef
   try { const value = observe(); state.onRuntimeStageChanged?.(); return value; } catch { return undefined; }
 }
 /** Only a real Host permit may attach native lifecycle metadata. No renderer identity is accepted. */
-export function workspaceReadScheduleStatus(permit: WorkspaceRunPermit): string | undefined {
-  const state = stateOf(permit);
-  const read = state.scheduleStatusAnswer;
-  if (!read) return undefined;
-  state.assertLive();
-  // Direct native drivers consume the registry-validated permit without the Pi loop's started flag.
-  if (permit.binding.agent.runtimeId !== "agy") throw new Error("Workspace schedule status authority unavailable");
-  state.scheduleStatusAnswer = undefined;
-  const answer = read();
-  state.assertLive();
-  return answer;
-}
 export function workspaceRunRuntimeStages(permit: WorkspaceRunPermit): RuntimeStageRecorder | undefined {
   const state = stateOf(permit); state.assertLive(); return state.runtimeStages;
 }

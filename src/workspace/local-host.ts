@@ -131,7 +131,6 @@ import { isWorkspaceOperationSkill, withWorkspaceOperationSkill, workspaceOperat
 import { WorkspaceLocalChannels } from "./local-channels.js";
 import { assertChannelAutonomyProductionDispatch } from "./channel-autonomy.js";
 import { ChatScheduleAdmissionError, type ChatScheduleBlockReason, WorkspaceScheduler } from "./scheduler.js";
-import { isScheduleStatusQuestion, renderScheduleStatus } from "./schedule-status.js";
 import { parseChatScheduleTime } from "./chat-schedule.js";
 import type { WorkspaceSchedule } from "./features.js";
 import { legacyPolicyAllowsTool } from "./legacy-role-policy.js";
@@ -3132,12 +3131,16 @@ export class LocalWorkspaceHost {
         host.changed(job.workspaceId, job.agentId);
         return JSON.stringify({ created: true, id, nextRunAt: job.context.scheduler!.list().schedules.find(row => row.id === id)?.nextRunAt ?? null });
       } });
-    tools.push({ name: "schedule_list", description: "List this Workspace's schedules; a colleague sees only their own chat schedules, while main Hara sees all schedules.", kind: "read",
+    tools.push({ name: "schedule_list", description: "Read this Workspace's schedule settings, next run and latest saved execution status. Use this tool to answer questions about schedule health. A colleague sees only their own chat schedules; main Hara sees all Workspace schedules.", kind: "read",
       input_schema: { type: "object", properties: {} }, async run(input) {
         if (!plain(input) || !exact(input, [])) throw new Error("Invalid schedule list request");
-        assertCurrent(); const rows = job.context.features.list().schedules.filter(row => agent.kind === "main" || row.source === "chat" && row.agentId === job.agentId);
-        const timings = new Map(job.context.scheduler!.list().schedules.map(row => [row.id, row.nextRunAt]));
-        return JSON.stringify({ schedules: rows.map(row => ({ ...row, nextRunAt: timings.get(row.id) ?? null })) });
+        assertCurrent();
+        const features = job.context.features, rows = features.schedules().filter(row =>
+          agent.kind === "main" || row.source === "chat" && row.definition.agentId === job.agentId);
+        const { summary, latestById, nextRunById } = job.context.scheduler!.scheduleHealthForRows(rows);
+        return JSON.stringify({ schedulerEnabled: summary.schedulerEnabled, summary,
+          schedules: rows.map(row => ({ ...features.scheduleView(row), nextRunAt: nextRunById.get(row.id) ?? null, lastRun: latestById.get(row.id)! })),
+          scopeNote: "Saved records for this Workspace and visible schedules only; this does not confirm OS scheduler health or future execution." });
       } });
     tools.push({ name: "schedule_cancel", description: "Cancel a schedule by exact ID. A colleague may cancel only their own chat schedules; main Hara may cancel any schedule in this Workspace.", kind: "edit",
       input_schema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] }, async run(input) {
@@ -3883,20 +3886,6 @@ export class LocalWorkspaceHost {
         modelHistory: { history: value.history, start: modelHistoryStart, retain: result => owned.receipts!.retain(result), recentConversation: recent.length > 0,
           usedTokens: () => { const usage = tree.read().usage; return usage.inputTokens + usage.outputTokens; }, replyReference: owned.replyReference },
         observeContext: observation => { owned.lease.assertCurrent(); audit.append(observation); },
-        scheduleStatusAnswer: this.options.mode === "workspace" && agent.kind === "main" && binding.agent.runtimeId === "agy"
-          && context.storage.scope.authority.kind === "local" && !this.agentCommandProtectionActive(workspaceId)
-          && !resume && !parent && !parentSignal && !channel && !questionId && !decision && !connectionReplacement && !followUpQuestionId
-          && !replyInput && !scheduledConnection && !commandExecution && !this.realKey && origin.source === "ui" && origin.channel === "rpc"
-          && this.privateChatAttached(owned) && isScheduleStatusQuestion(message) ? () => {
-            if (!this.privateChatAttached(owned)) throw new Error("Workspace schedule status view changed");
-            assertTransport?.();
-            const locale = replyCopyLanguage(message);
-            let status = null;
-            try { status = context.scheduler!.statusSummary(); } catch { /* Unknown, never claim a successful check. */ }
-            if (!this.privateChatAttached(owned)) throw new Error("Workspace schedule status view changed");
-            assertTransport?.();
-            return renderScheduleStatus(status, locale);
-          } : undefined,
         assertClaudeAuthView: this.options.mode === "workspace" && binding.agent.runtimeId === "claude"
           && !channel && !parent && !parentSignal && !scheduledConnection && !commandExecution && !this.realKey
           && origin.source === "ui" && origin.channel === "rpc" && this.privateChatAttached(owned) ? () => {

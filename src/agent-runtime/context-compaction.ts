@@ -1,4 +1,5 @@
 import type { TurnArgs } from "../providers/types.js";
+import { isSystemReminderContent } from "../agent/reminders.js";
 import { contextSummaryPrompt, type ContextSummary } from "../workspace/context-compaction.js";
 import { CLI_TOOL_GUIDANCE } from "./tool-guidance.js";
 import { plain } from "../workspace/local-state.js";
@@ -69,8 +70,16 @@ export class CodexContextCompaction {
 
 /** A fresh one-shot process gets bounded references plus the exact current user request; original history is untouched. */
 export function oneShotCompactionPrompt(args: TurnArgs, summary?: ContextSummary): string {
-  const current = [...args.history].reverse().find(row => row.role === "user");
-  const messages = summary ? [contextSummaryPrompt(summary), current?.role === "user" ? "Current user: " + current.content : ""]
+  // The governor appends a Host turn-state reminder after the actual user. A summary must
+  // not replace the current request with that reminder, nor drop the current Host state.
+  let currentIndex = args.history.length - 1;
+  for (; currentIndex >= 0; currentIndex--) {
+    const row = args.history[currentIndex];
+    if (row.role === "user" && !isSystemReminderContent(row.content)) break;
+  }
+  const current = args.history[currentIndex];
+  const reminders = args.history.slice(currentIndex + 1).flatMap(row => row.role === "user" && isSystemReminderContent(row.content) ? ["User: " + row.content] : []);
+  const messages = summary ? [contextSummaryPrompt(summary), current?.role === "user" ? "Current user: " + current.content : "", ...reminders]
     : args.history.map(message => message.role === "user" ? "User: " + message.content : message.role === "assistant" ? "Assistant: " + message.text : "");
   return [args.system, CLI_TOOL_GUIDANCE, ...messages].filter(Boolean).join("\n\n");
 }

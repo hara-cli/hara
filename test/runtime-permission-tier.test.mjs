@@ -43,6 +43,17 @@ test("legacy configuration hashes remain readable; a tierless legacy colleague i
  assert.equal(edited.permissionTier,"controlled");
  const stored=JSON.parse(fs.readFileSync(file)).agents[0].configurations.at(-1);assert.equal(stored.permissionTier,"controlled");
  const {permissionTier,...legacy}=fresh;assert.equal(restarted.agents.resolveTask(legacy).permissionTier,undefined);assert.equal(Object.hasOwn(legacy,'permissionTier'),false);
+ // C1-5: old main stays controlled unless explicitly upgraded through the existing setter;
+ // new colleagues use the existing platform default. No migration marker or silent upgrade.
+ const newColleague=restarted.agents.create({username:"newcolleague",profile:{displayName:"New colleague"},instructions:"Fixture only"},restarted.agents.list().revision);
+ assert.equal(newColleague.permissionTier,DEFAULT_TIER);
+ if(SEATBELT){
+   const before=restarted.agents.get(a.agentId);
+   const upgraded=restarted.agents.setPermissionTier(a.agentId,"full-protected",before.configRevision,before.agentEpoch);
+   assert.equal(upgraded.permissionTier,"full-protected");assert.equal(upgraded.configRevision,before.configRevision+1);
+   assert.equal(fresh.permissionTier,"controlled");
+   assert.equal(restarted.agents.resolveTask(fresh).permissionTier??"controlled","controlled");
+ }
 });
 function changeTask(){return applyTaskBrief(createTaskExecution("Edit the fixture file","turn"),{intent:"change",goal:"Edit fixture",constraints:[],acceptance:["file updated"],steps:["edit"]}).task;}
 const check=(ids,native=[])=>({completion:{state:"verified",checks:[{acceptance_index:0,evidence:"Observed fixture file change",tool_call_ids:ids,native_evidence_ids:native}]}});

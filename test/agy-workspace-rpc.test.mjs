@@ -11,63 +11,106 @@ import { MemoryCredentialVault } from "../dist/workspace/credential-vault.js";
 import { WorkspaceRuntimeInstaller } from "../dist/workspace/runtime-install.js";
 import { SYNTHETIC_CONNECTION } from "../dist/workspace/synthetic-provider.js";
 import { until } from "./helpers/workspace-cli-mcp.mjs";
+import { governedToolResult } from "./helpers/governed-tool-result.mjs";
 import { createJsonRpcRequester } from "./helpers/observable-wait.mjs";
 
 function syntheticAgy(account) {
-  const { appendFileSync, readFileSync } = require("node:fs");
+  const fs = require("node:fs");
   const { join } = require("node:path");
   const { createInterface } = require("node:readline");
-  if (process.argv[2] === "--version") {
-    console.log("1.5.23");
-    return;
-  }
+  if (process.argv[2] === "--version") { console.log("1.5.25"); return; }
   if (process.argv[2] !== "acp" || process.env.HOME !== account) process.exit(9);
-
   const runtimeHome = join(account, ".gemini/antigravity-cli");
-  const audit = value => appendFileSync(join(runtimeHome, "log/rpc-fixture"), value + "\n");
-  if (readFileSync(join(runtimeHome, "own-fixture.txt"), "utf8") !== "own fixture") process.exit(10);
-  try {
-    readFileSync(join(account, ".gemini/sibling-fixture.txt"), "utf8");
-    process.exit(11);
-  } catch (error) {
-    if (!["EACCES", "EPERM"].includes(error.code)) throw error;
-  }
-  audit("acp-started-with-scoped-reads");
-
+  const audit = value => fs.appendFileSync(join(runtimeHome, "log/rpc-fixture"), JSON.stringify(value) + "\n");
+  if (fs.readFileSync(join(runtimeHome, "own-fixture.txt"), "utf8") !== "own fixture") process.exit(10);
+  try { fs.readFileSync(join(account, ".gemini/sibling-fixture.txt"), "utf8"); process.exit(11); }
+  catch (error) { if (!["EACCES", "EPERM"].includes(error.code)) throw error; }
+  const gemini = process.argv[process.argv.indexOf("--gemini-dir") + 1];
+  const configFile = join(gemini, "config/mcp_config.json");
+  const config = JSON.parse(fs.readFileSync(configFile, "utf8"));
+  const { serverUrl, headers } = config.mcpServers.hara;
+  if (gemini !== join(process.env.TMPDIR, ".gemini") || process.argv[process.argv.indexOf("--app-data-dir") + 1] !== "hara-attempt"
+      || (fs.statSync(configFile).mode & 0o777) !== 0o600 || (fs.statSync(gemini).mode & 0o777) !== 0o700
+      || (fs.statSync(join(gemini,"config")).mode & 0o777) !== 0o700 || !/^Bearer [a-f0-9]{64}$/.test(headers.Authorization)
+      || Object.keys(config.mcpServers).join() !== "hara" || process.env.HARA_WORKSPACE_MCP_TOKEN) process.exit(13);
   const send = frame => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
+  const pending = new Map(); let nextReq = 100, serial = 0, mcpSession;
+  async function mcp(method, params) {
+    const r = await fetch(serverUrl, { method: "POST", headers: { ...headers, "Content-Type": "application/json", Accept: "application/json, text/event-stream",
+      ...(mcpSession ? { "Mcp-Session-Id": mcpSession } : {}) }, body: JSON.stringify({ jsonrpc: "2.0", ...(method.startsWith("notifications/") ? {} : { id: ++serial }), method, params }) });
+    mcpSession = r.headers.get("mcp-session-id") ?? mcpSession;
+    if (r.status === 202) return {};
+    const body = await r.json(); if (!r.ok || body.error) throw new Error("Synthetic MCP request refused"); return body.result;
+  }
+  const requestPermission = (sessionId, toolCall) => new Promise(resolve => {
+    const id = ++nextReq; pending.set(id, resolve);
+    send({ id, method: "session/request_permission", params: { sessionId, toolCall,
+      options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }] } });
+  });
+  async function prompt(frame) {
+    const { sessionId, prompt } = frame.params, text = prompt[0].text;
+    const update = value => send({ method: "session/update", params: { sessionId, update: value } });
+    const finish = text => { if (text) update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+      send({ id: frame.id, result: { stopReason: "end_turn" } }); };
+    await mcp("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "synthetic-agy", version: "1" } });
+    await mcp("notifications/initialized", {});
+    const tools = (await mcp("tools/list", {})).tools.map(tool => tool.name);
+    const requestMarkers = ['Please reply "PRIVATE_AGY_FIRST', "Hello.", "Send a fixture permission request.", "Show fixture schedules.", "檢查一下hara的定時任務", "ROOM_AGY_FIRST", "ROOM_AGY_SECOND"];
+    const newest = requestMarkers.map(marker => ({ marker, at: Math.max(text.lastIndexOf("User: " + marker), text.lastIndexOf("Current user: " + marker)) }))
+      .sort((a, b) => b.at - a.at)[0];
+    const current = newest.at >= 0 ? newest.marker : "";
+    audit({ phase: "prompt", text, tools, configFile, endpoint: serverUrl, tokenInPrompt: text.includes(headers.Authorization.slice(7)) });
+    if (current.includes("fixture permission request")) {
+      const toolCall = { sessionUpdate: "tool_call", toolCallId: "fixture-read", title: "File", rawInput: { path: "fixture.txt" } };
+      update(toolCall); const answer = await requestPermission(sessionId, toolCall);
+      audit({ phase: "native-permission", option: answer.result?.outcome?.optionId ?? null });
+      update({ sessionUpdate: "tool_call_update", toolCallId: toolCall.toolCallId, status: "failed" });
+      finish(""); return;
+    }
+    if (current.includes("fixture schedules") || current.includes("檢查一下hara的定時任務")) {
+      const schema = join(gemini, "hara-attempt/mcp/hara/schedule_list.json");
+      fs.mkdirSync(require("node:path").dirname(schema), { recursive: true, mode: 0o700 }); fs.writeFileSync(schema, "{}");
+      update({ sessionUpdate: "tool_call", toolCallId: "schema-read", title: "Read schema", kind: "read", locations: [{ path: schema }] });
+      update({ sessionUpdate: "tool_call_update", toolCallId: "schema-read", status: "completed" });
+      const invoke = async (name, args) => {
+        const rawInput = { ServerName: "hara", ToolName: name, Arguments: args };
+        const toolCall = { sessionUpdate: "tool_call", toolCallId: "fixture-" + name, title: "MCP Tool " + name, name: "call_mcp_tool", kind: "execute", status: "pending", rawInput, args: rawInput };
+        update(toolCall); const answer = await requestPermission(sessionId, toolCall);
+        if (answer.result?.outcome?.optionId !== "allow") throw new Error("Managed MCP permission refused");
+        const result = await mcp("tools/call", { name, arguments: args });
+        update({ sessionUpdate: "tool_call_update", toolCallId: toolCall.toolCallId, status: result.isError ? "failed" : "completed" });
+        return result;
+      };
+      const intake = await invoke("task_intake", { intent: "investigate", goal: "Check saved schedule status", constraints: ["Read only"], acceptance: ["Observed saved schedule list"], steps: ["Read saved schedules"] });
+      if (intake.isError) throw new Error("Synthetic task intake refused");
+      const result = await invoke("schedule_list", {});
+      audit({ phase: "schedule-list", result: result.content[0].text, isError: !!result.isError });
+      const value = JSON.parse(result.content[0].text.split("\n\n<system-reminder>")[0]);
+      if (!result.isError && value.receipt?.toolCallId) {
+        await invoke("task_checkpoint", { completion: { state: "verified", checks: [{ acceptance_index: 0,
+          evidence: "Read current saved schedule settings and latest state", tool_call_ids: [value.receipt.toolCallId] }],
+          final_answer: "Synthetic Antigravity checked saved schedules." } });
+      }
+      finish("Synthetic Antigravity checked saved schedules."); return;
+    }
+    if (current.includes('Please reply "PRIVATE_AGY_FIRST')) { finish("PRIVATE_AGY_FIRST daily@09:00 and @mention and ＠marker."); return; }
+    finish("Synthetic Antigravity completed.");
+  }
   createInterface({ input: process.stdin }).on("line", line => {
     const frame = JSON.parse(line);
+    if (frame.id !== undefined && !frame.method) { pending.get(frame.id)?.(frame); pending.delete(frame.id); return; }
     switch (frame.method) {
-      case "initialize":
-        send({ id: frame.id, result: { protocolVersion: 1, agentInfo: { name: "Synthetic Antigravity", version: "1.5.23" } } });
-        break;
-      case "session/new":
-        if (frame.params.mcpServers.length !== 0) process.exit(12);
-        send({ id: frame.id, result: { sessionId: "synthetic-agy-session" } });
-        break;
-      case "session/prompt": {
-        const { sessionId, prompt } = frame.params;
-        if (JSON.stringify(prompt).includes("fixture permission request")) {
-          const toolCall = { toolCallId: "fixture-read", title: "File", rawInput: { path: "fixture.txt" } };
-          send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "tool_call", ...toolCall } } });
-          audit("controlled-permission-requested");
-          send({ id: 101, method: "session/request_permission", params: { sessionId, toolCall,
-            options: [{ optionId: "allow_once", kind: "allow_once" }] } });
-          break;
-        }
-        send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk",
-          content: { type: "text", text: "Synthetic Antigravity completed." } } } });
-        send({ id: frame.id, result: { stopReason: "end_turn" } });
-        break;
-      }
-      default:
-        if (frame.id === 101 && frame.result?.outcome?.outcome === "selected") audit("permission-was-granted");
+      case "initialize": send({ id: frame.id, result: { protocolVersion: 1, agentInfo: { name: "Synthetic Antigravity", version: "1.5.25" } } }); break;
+      case "session/new": if (frame.params.mcpServers.length !== 0) process.exit(12);
+        send({ id: frame.id, result: { sessionId: "synthetic-agy-session" } }); break;
+      case "session/prompt": void prompt(frame).catch(() => process.exit(14)); break;
+      case "session/set_config_option": send({ id: frame.id, result: { configOptions: [] } }); break;
     }
   });
 }
 
-test("Workspace RPC routes Antigravity through the bound macOS driver and keeps both prelaunch and controlled denials",
-  { skip: process.platform !== "darwin", timeout: 45_000 }, async t => {
+test("Workspace RPC drives the isolated agy MCP with prompt history, scoped schedules and controlled denials",
+  { skip: process.platform !== "darwin", timeout: 90_000 }, async t => {
     const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "workspace-agy-rpc-")));
     let handle, socket;
     t.after(async () => {
@@ -95,7 +138,7 @@ test("Workspace RPC routes Antigravity through the bound macOS driver and keeps 
       hostHome: account, discoveryHome: account, legacySourceHome: account, credentialVault: new MemoryCredentialVault(),
       runtimeInstallerOptions: { accountHome: () => account, discovery: {
         home: account, path: dirname(command) + ":/usr/bin:/bin", systemBins: [],
-        run: async (candidate, args) => candidate === command && args[0] === "--version" ? "1.5.23" : null,
+        run: async (candidate, args) => candidate === command && args[0] === "--version" ? "1.5.25" : null,
       } },
     });
     socket = new WebSocket("ws://127.0.0.1:" + handle.port);
@@ -124,53 +167,102 @@ test("Workspace RPC routes Antigravity through the bound macOS driver and keeps 
     assert.ok(colleague);
     const agentId = colleague.agentId;
     await rpc("workspace.agent.select", { ...scope, agentId });
-    const run = async message => {
-      const { runId } = await rpc("workspace.session.send", { ...scope, agentId, requestId: randomUUID(), source: "ui", message, startFresh: true });
+    const run = async (message, startFresh = true) => {
+      const { runId } = await rpc("workspace.session.send", { ...scope, agentId, requestId: randomUUID(), source: "ui", message, ...(startFresh ? { startFresh: true } : {}) });
       return until(() => rpc("workspace.snapshot", { workspaceId: scope.workspaceId, agentId }),
         view => view.conversation.runId === runId && ["completed", "blocked", "error"].includes(view.conversation.state));
     };
     const auditFile = join(runtimeHome, "log/rpc-fixture");
-    const audit = () => fs.existsSync(auditFile) ? fs.readFileSync(auditFile, "utf8").trim().split("\n") : [];
+    const audit = () => fs.existsSync(auditFile) ? fs.readFileSync(auditFile, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
     const diagnostic = view => JSON.parse(/hara_runtime_failure_v1=(\{.+\})$/.exec(view.conversation.blockReason)?.[1] ?? "{}");
 
-    for (const symbol of ["@", "＠"]) {
-      const denied = await run("Inspect the synthetic " + symbol + " marker.");
-      const failure = diagnostic(denied);
-      assert.equal(failure.runtime, "agy");
-      assert.equal(failure.kind, "runtime_permission_denied");
-      assert.equal(failure.admissionReason, "prompt_reference_refused");
-      assert.deepEqual(audit(), [], "a refused reference never launches ACP");
-    }
-    assert.deepEqual(attestedHomes, []);
-    const completed = await run("Ordinary synthetic message.");
-    assert.equal(completed.conversation.state, "completed", completed.conversation.blockReason);
-    assert.ok(completed.conversation.history.some(row => row.role === "assistant" && String(row.text ?? row.content).includes("Synthetic Antigravity completed.")));
-    assert.deepEqual(audit(), ["acp-started-with-scoped-reads"]);
+    const completed = await run('Please reply "PRIVATE_AGY_FIRST daily@09:00 and @mention and ＠marker."');
+    assert.equal(completed.conversation.state, "completed", completed.conversation.blockReason ?? completed.conversation.taskState);
+    assert.equal(completed.conversation.runUsage?.modelCalls ?? completed.conversation.usage.modelCalls, 1);
+    assert.ok(completed.conversation.history.some(row => row.role === "assistant" && String(row.text ?? row.content).includes("PRIVATE_AGY_FIRST daily@09:00 and @mention and ＠marker.")));
+    const prompts = () => audit().filter(row => row.phase === "prompt");
+    assert.equal(prompts().length, 1);
+    assert.match(prompts()[0].text, /Synthetic test only/);
+    assert.match(prompts()[0].text, /Available Hara MCP tools on server "hara"/);
+    for (const tool of prompts()[0].tools) assert.ok(prompts()[0].text.includes(tool + ": "));
+    assert.match(prompts()[0].text, /daily@09:00 and @mention and ＠marker/);
+    assert.equal(prompts()[0].tokenInPrompt, false);
     assert.deepEqual(attestedHomes, [{ accountHome: account, runtimeHome }]);
-
+    const continued = await run("Hello.", false);
+    assert.equal(continued.conversation.state, "completed", continued.conversation.blockReason);
+    assert.match(prompts().at(-1).text, /PRIVATE_AGY_FIRST/);
+    assert.match(prompts().at(-1).text, /Hello\./);
+    assert.match(prompts().at(-1).text, /"role":"assistant","text":"PRIVATE_AGY_FIRST/);
     const permission = await run("Send a fixture permission request.");
     assert.notEqual(permission.conversation.state, "completed");
     assert.equal(diagnostic(permission).kind, "runtime_permission_denied");
     assert.equal(diagnostic(permission).admissionReason, "agy_controlled_permission_cancelled");
-    assert.deepEqual(audit(), ["acp-started-with-scoped-reads", "acp-started-with-scoped-reads", "controlled-permission-requested"]);
+    assert.equal(audit().findLast(row => row.phase === "native-permission").option, "deny");
     const main = list.agents.find(row => row.kind === "main");
+    assert.equal(main.permissionTier, "full-protected", "fresh macOS main uses the existing default");
     await rpc("workspace.agents.setRuntime", { ...scope, agentId: main.agentId, runtimeId: "agy", configRevision: main.configRevision, agentEpoch: main.agentEpoch });
     await rpc("workspace.agent.select", { ...scope, agentId: main.agentId });
+    for (const permissionTier of ["controlled", "full-protected"]) {
+      const view = await rpc("workspace.snapshot", { workspaceId: scope.workspaceId, agentId: main.agentId });
+      const current = view.agents.find(row => row.agentId === main.agentId);
+      await rpc("workspace.agents.setPermissionTier", { ...scope, agentId: main.agentId, permissionTier, configRevision: current.configRevision, agentEpoch: current.agentEpoch });
+      assert.equal((await rpc("workspace.snapshot", { workspaceId: scope.workspaceId, agentId: main.agentId })).agents.find(row => row.agentId === main.agentId).permissionTier, permissionTier);
+    }
     const features = await rpc("workspace.features.list", scope);
     await rpc("workspace.schedule.save", { ...scope, expectedRevision: features.revision, approved: true,
       input: { id: randomUUID(), name: "PRIVATE_SCHEDULE_NAME", task: "PRIVATE_SCHEDULE_TASK", agentId: main.agentId,
         enabled: false, schedule: { kind: "once", runAt: Date.now()+3600000, display: "fixture" } } });
-    const before = await rpc("workspace.features.list", scope), auditBefore = audit();
+    const before = await rpc("workspace.features.list", scope);
     const {runId: statusRun} = await rpc("workspace.session.send", { ...scope, agentId: main.agentId, requestId: randomUUID(),
       source: "ui", message: "檢查一下hara的定時任務，有沒有正常的工作", startFresh: true });
     const status = await until(() => rpc("workspace.snapshot", { workspaceId: scope.workspaceId, agentId: main.agentId }),
       view => view.conversation.runId === statusRun && ["completed", "blocked", "error"].includes(view.conversation.state));
     assert.equal(status.conversation.state, "completed", status.conversation.blockReason);
     const answer = status.conversation.history.at(-1).text ?? status.conversation.history.at(-1).content;
-    assert.match(String(answer), /已保存排程狀態|已保存定时任务状态/);
-    assert.doesNotMatch(String(answer), /PRIVATE_SCHEDULE_(?:NAME|TASK)/);
-    assert.deepEqual(audit(), auditBefore, "read-only Host status never starts ACP");
+    assert.match(String(answer), /Synthetic Antigravity checked saved schedules/);
+    const mainResult = audit().findLast(row => row.phase === "schedule-list");
+    assert.equal(mainResult.isError, false);
+    const mainList = governedToolResult(mainResult.result);
+    assert.equal(mainList.summary.total, 1);
+    assert.equal(mainList.summary.disabled, 1);
+    assert.deepEqual(mainList.schedules[0].lastRun, { state: "noRecord", occurredAt: null });
+    assert.equal(mainList.schedules[0].nextRunAt, null);
+    assert.equal(mainList.schedulerEnabled, mainList.summary.schedulerEnabled);
+    const { runId: mainNext } = await rpc("workspace.session.send", { ...scope, agentId: main.agentId, requestId: randomUUID(), source: "ui", message: "Hello." });
+    const mainFollowup = await until(() => rpc("workspace.snapshot", { workspaceId: scope.workspaceId, agentId: main.agentId }),
+      view => view.conversation.runId === mainNext && ["completed", "blocked", "error"].includes(view.conversation.state));
+    assert.equal(mainFollowup.conversation.state, "completed", mainFollowup.conversation.blockReason);
+    assert.match(prompts().at(-1).text, /檢查一下hara的定時任務/);
+    assert.match(prompts().at(-1).text, /Synthetic Antigravity checked saved schedules/);
+    assert.doesNotMatch(prompts().at(-1).text, /PRIVATE_AGY_FIRST/);
+    await rpc("workspace.agent.select", { ...scope, agentId });
+    const scoped = await run("Show fixture schedules.");
+    assert.equal(scoped.conversation.state, "completed", scoped.conversation.blockReason);
+    const colleagueResult = audit().findLast(row => row.phase === "schedule-list");
+    assert.equal(colleagueResult.isError, false);
+    const colleagueList = governedToolResult(colleagueResult.result);
+    assert.equal(colleagueList.summary.total, 0); assert.deepEqual(colleagueList.schedules, []);
+    assert.doesNotMatch(colleagueResult.result, /PRIVATE_SCHEDULE_(?:NAME|TASK)/);
+    for (const row of prompts()) {
+      assert.equal(row.tokenInPrompt, false); assert.equal(fs.existsSync(row.configFile), false);
+      await assert.rejects(fetch(row.endpoint, { signal: AbortSignal.timeout(2000) }));
+    }
     const after = await rpc("workspace.features.list", scope);
     assert.deepEqual(after.schedules, before.schedules);
+
+    // The same colleague's private chat must not become a room's model context.
+    const channelId = randomUUID(), rooms = await rpc("workspace.channels.list", scope);
+    await rpc("workspace.channels.create", { ...scope, channelId, name: "Synthetic room", memberIds: [agentId], expectedRevision: rooms.revision });
+    await rpc("workspace.channels.select", { ...scope, channelId });
+    await rpc("workspace.channels.send", { ...scope, channelId, requestId: randomUUID(), message: "ROOM_AGY_FIRST", recipientIds: [] });
+    const promptCount = prompts().length;
+    await rpc("workspace.channels.send", { ...scope, channelId, requestId: randomUUID(), message: "Hello.", recipientIds: [agentId] });
+    await until(() => rpc("workspace.channels.snapshot", { ...scope, channelId }), view => prompts().length > promptCount && view.pendingCount === 0 && ["completed", "blocked", "error", "paused"].includes(view.state));
+    const roomPrompt = prompts().at(-1);
+    assert.match(roomPrompt.text, /ROOM_AGY_FIRST/);
+    assert.match(roomPrompt.text, /Hello\./);
+    assert.doesNotMatch(roomPrompt.text, /PRIVATE_AGY_FIRST|fixture permission request/);
+    assert.equal(roomPrompt.tokenInPrompt, false);
+    assert.equal(fs.existsSync(roomPrompt.configFile), false);
 
   });

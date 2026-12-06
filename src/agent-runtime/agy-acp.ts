@@ -10,6 +10,7 @@ import { classifyRuntimeFailure } from "./failure-diagnostics.js";
 import { isForbiddenNativeTool } from "./expanded-protocol.js";
 import type { AgyToolRefusalReason } from "./failure-envelope.js";
 import type { RuntimePermissionTier } from "./execution-policy.js";
+import { canonical } from "../workspace/local-state.js";
 
 /**
  * macOS Antigravity (`agy acp`) bounded single-turn ACP driver (Slice 1).
@@ -34,6 +35,8 @@ export const AGY_ACP_ARGS = Object.freeze([
   "--disable-telemetry",
   "--include-default-customizations=false",
 ]);
+/** Literal ACP text and the private MCP-config transport have been measured together on this version. */
+export const AGY_REVIEWED_ACP_VERSION = "1.5.25";
 
 export interface AgyMcpServerSpec {
   name: string;
@@ -62,6 +65,15 @@ export interface AgyAcpTurnOptions {
   model?: string | null;
   /** Must not carry headers/env/URL credentials because agy stores session metadata in local DB. */
   mcpServers?: readonly AgyMcpServerSpec[];
+  /** The Host's confirmed installation version; verified again by the ACP initialize response. */
+  expectedVersion?: string | null;
+  /** Only this launch's Host-managed server and frozen tool names may bypass native permission prompts. */
+  allowedMcpServerName?: string;
+  allowedMcpTools?: ReadonlySet<string>;
+  /** Observation-only exceptions for the known generated tool schemas, never native permission grants. */
+  managedSchemaPaths?: ReadonlySet<string>;
+  /** Invalidate the attempt's Host tool authority before closing/draining the native process. */
+  revokeTools?: () => void | Promise<void>;
   signal?: AbortSignal;
   /** Deadline from session/prompt start until the first verified session/update arrives. */
   firstEventTimeoutMs: number;
@@ -99,7 +111,7 @@ export function assertNoAgyMcpCredentials(servers: readonly AgyMcpServerSpec[] |
   }
 }
 
-/** Match Gemini/Cursor NFKC @-reference refusal gate (546f5012): reject any NFKC '@' in prompt before spawn. */
+/** Unreviewed versions retain the NFKC reference fence. The reviewed ACP text frame is literal. */
 export function hasAgyAtReference(prompt: string): boolean {
   return prompt.normalize("NFKC").includes("@");
 }
@@ -161,6 +173,50 @@ function extractCandidatePaths(rawInput: Record<string, any> | null, locations?:
   return out;
 }
 
+function mcpLike(call: Record<string, any>): boolean {
+  const raw = object(call.rawInput);
+  // Recognize alternate/spoofed MCP shapes only to deny them, not to grant authority.
+  return typeof call.name === "string" && /^(?:call_mcp_tool$|mcp__)/iu.test(call.name)
+    || typeof call.title === "string" && /^\s*(?:MCP Tool\b|mcp__)/iu.test(call.title)
+    || Boolean(raw && Object.keys(raw).some(key => /^(?:serverName|toolName)$/iu.test(key)));
+}
+
+/** Exact native shape observed for the reviewed ACP version. A title alone is never authority. */
+function isAllowedHaraMcpPermission(call: Record<string, any>, options: AgyAcpTurnOptions): boolean {
+  const raw = object(call.rawInput);
+  if (options.expectedVersion !== AGY_REVIEWED_ACP_VERSION || options.allowedMcpServerName !== "hara"
+      || call.name !== "call_mcp_tool" || !raw || raw.ServerName !== "hara" || typeof raw.ToolName !== "string"
+      || !options.allowedMcpTools?.has(raw.ToolName) || !object(raw.Arguments)
+      || Object.keys(raw).length !== 3 || call.title !== "MCP Tool " + raw.ToolName
+      || call.sessionUpdate !== "tool_call" || call.kind !== "execute" || call.status !== "pending"
+      || !identifier(call.toolCallId)) return false;
+  const args = object(call.args);
+  if (call.args !== undefined && (!args || canonical(args) !== canonical(raw))) return false;
+  return true;
+}
+
+/** The permission must refer to the same active tool observed from this session. A second
+ * request for a previously authorized call cannot mint another allowance. */
+function matchesMcpObservation(observed: Record<string, any> | undefined, call: Record<string, any>): boolean {
+  if (!observed || observed.title !== call.title) return false;
+  for (const field of ["name", "kind", "status"] as const) if (observed[field] !== undefined && observed[field] !== call[field]) return false;
+  for (const field of ["rawInput", "args"] as const) if (observed[field] !== undefined && canonical(observed[field]) !== canonical(call.rawInput)) return false;
+  return true;
+}
+
+function permissionPaths(call: Record<string, any>): string[] {
+  const raw = object(call.rawInput);
+  return [...extractCandidatePaths(raw, call.locations), ...(mcpLike(call) ? extractCandidatePaths(object(raw?.Arguments)) : [])];
+}
+
+function isManagedSchemaObservation(call: Record<string, any>, paths: readonly string[], options: AgyAcpTurnOptions): boolean {
+  if (options.expectedVersion !== AGY_REVIEWED_ACP_VERSION || call.kind !== "read" || paths.length === 0 || !options.managedSchemaPaths?.size) return false;
+  return paths.every(path => {
+    const absolute = resolve(options.cwd, path);
+    return options.managedSchemaPaths!.has(absolute) && canonicalPath(absolute) === absolute;
+  });
+}
+
 // Only classify names that the unchanged native-tool guard has already refused.
 function forbiddenReason(...names: unknown[]): AgyToolRefusalReason | undefined {
   const forbidden = names.filter(isForbiddenNativeTool);
@@ -192,7 +248,7 @@ export async function runAgyAcpTurn(options: AgyAcpTurnOptions): Promise<AgyAcpT
     };
   }
 
-  if (hasAgyAtReference(options.prompt)) {
+  if (hasAgyAtReference(options.prompt) && options.expectedVersion !== AGY_REVIEWED_ACP_VERSION) {
     return {
       ok: false, text: "", sessionId: null, agentVersion: null, authMethods: [], timedOut: false,
       errorCode: "prompt_reference_refused",
@@ -222,9 +278,13 @@ export async function runAgyAcpTurn(options: AgyAcpTurnOptions): Promise<AgyAcpT
   let failureReason: AgyToolRefusalReason | undefined;
   let firstEventExpired = false;
   let turnExpired = false;
+  let controlledNativeRefusals = 0;
+  let revoked: Promise<void> | undefined;
+  const revoke = () => revoked ??= (async () => { await options.revokeTools?.(); })();
 
   const pendingTools = new Set<string>();
-  const knownTools = new Map<string, string>();
+  const knownTools = new Map<string, Record<string, any>>();
+  const handledMcpCalls = new Set<string>();
   const permissionReplies = new Map<string, { fingerprint: string; result: Record<string, unknown> }>();
 
   let firstEventTimer: ReturnType<typeof setTimeout> | undefined;
@@ -238,6 +298,8 @@ export async function runAgyAcpTurn(options: AgyAcpTurnOptions): Promise<AgyAcpT
   const abortWith = (code: string, reason?: AgyToolRefusalReason) => {
     if (!failureCode) { failureCode = code; failureReason = reason; }
     clearFirstEventTimer();
+    // The callback invalidates the endpoint synchronously before beginning its async close.
+    void revoke().catch(() => {});
     client?.close();
   };
 
@@ -301,13 +363,14 @@ export async function runAgyAcpTurn(options: AgyAcpTurnOptions): Promise<AgyAcpT
               const toolName = update.title.split(/[ (]/, 1)[0] || "native_tool";
               const forbidden = forbiddenReason(update.title, toolName);
               if (forbidden) { abortWith("runtime_permission_denied", forbidden); return; }
-              const paths = extractCandidatePaths(object(update.rawInput), update.locations);
+              const paths = permissionPaths(update);
               for (const candidate of paths) {
-                if (!isPathWithinAuthorizedRoots(candidate, options.cwd, options.authorizedRoots)) {
+                if (!isPathWithinAuthorizedRoots(candidate, options.cwd, options.authorizedRoots)
+                    && !isManagedSchemaObservation(update, paths, options)) {
                   abortWith("runtime_permission_denied", "agy_resource_out_of_scope"); return;
                 }
               }
-              knownTools.set(id, toolName);
+              knownTools.set(id, update);
               pendingTools.add(id);
             } else {
               if (!knownTools.has(id)) throw new Error("runtime_failed");
@@ -338,33 +401,51 @@ export async function runAgyAcpTurn(options: AgyAcpTurnOptions): Promise<AgyAcpT
         try {
           assertCurrent();
           const prior = permissionReplies.get(reqKey);
-          if (prior) {
-            if (prior.fingerprint !== fingerprint) throw new Error("runtime_failed");
-            reply(prior.result);
-            return;
-          }
-          if (permissionReplies.size >= 64) throw new Error("runtime_failed");
-
+          const choices = Array.isArray(params?.options) ? params.options : [];
+          const option = (kind: string) => {
+            const candidates = choices.filter((item: any) => item?.kind === kind && identifier(item.optionId));
+            const id = candidates.length === 1 ? String(candidates[0].optionId) : null;
+            return id && choices.filter((item: any) => item?.optionId === id).length === 1 ? id : null;
+          };
+          const answer = (id: string | null) => {
+            const result = id ? { outcome: { outcome: "selected", optionId: id } } : { outcome: { outcome: "cancelled" } };
+            permissionReplies.set(reqKey, { fingerprint, result });
+            reply(result);
+          };
           const deny = (reason?: AgyToolRefusalReason) => {
-            const cancelled = { outcome: { outcome: "cancelled" } };
-            permissionReplies.set(reqKey, { fingerprint, result: cancelled });
-            reply(cancelled);
+            answer(option("reject_once"));
             abortWith("runtime_permission_denied", reason);
           };
 
+          if (prior) {
+            if (prior.fingerprint !== fingerprint || call && mcpLike(call)) { deny("agy_native_tool_forbidden"); return; }
+            reply(prior.result); return;
+          }
+          if (permissionReplies.size >= 64) { deny("agy_native_tool_forbidden"); return; }
           const forbidden = call && forbiddenReason(call.title, call.name);
-          if (options.tier !== "full-protected") { deny(forbidden || "agy_controlled_permission_cancelled"); return; }
           if (!call || forbidden) { deny(forbidden || undefined); return; }
 
-          const candidatePaths = extractCandidatePaths(object(call.rawInput), call.locations);
+          const candidatePaths = permissionPaths(call);
           for (const candidate of candidatePaths) {
             if (!isPathWithinAuthorizedRoots(candidate, options.cwd, options.authorizedRoots)) { deny("agy_resource_out_of_scope"); return; }
           }
 
-          const allowOnce = Array.isArray(params?.options)
-            ? params.options.find((item: any) => item?.kind === "allow_once" && identifier(item.optionId))
-            : null;
-          const allowOnceOptionId = allowOnce ? String(allowOnce.optionId) : null;
+          const allowOnceOptionId = option("allow_once");
+          if (mcpLike(call)) {
+            // Unknown or spoofed MCP tools must never fall through to the native approval path.
+            if (!allowOnceOptionId || !isAllowedHaraMcpPermission(call, options)
+                || agentVersion !== AGY_REVIEWED_ACP_VERSION
+                || !pendingTools.has(call.toolCallId) || handledMcpCalls.has(call.toolCallId)
+                || !matchesMcpObservation(knownTools.get(call.toolCallId), call)) { deny("agy_native_tool_forbidden"); return; }
+            handledMcpCalls.add(call.toolCallId);
+            answer(allowOnceOptionId);
+            return;
+          }
+          if (options.tier !== "full-protected") {
+            answer(option("reject_once"));
+            if (++controlledNativeRefusals >= 3) abortWith("runtime_permission_denied", "agy_controlled_permission_cancelled");
+            return;
+          }
           const title = typeof call.title === "string" ? call.title : String(call.name ?? "native_tool");
           const toolName = title.split(/[ (]/, 1)[0] || "native_tool";
 
@@ -373,12 +454,9 @@ export async function runAgyAcpTurn(options: AgyAcpTurnOptions): Promise<AgyAcpT
               reply({ outcome: { outcome: "cancelled" } });
               return;
             }
-            const result = approved && allowOnceOptionId
-              ? { outcome: { outcome: "selected", optionId: allowOnceOptionId } }
-              : { outcome: { outcome: "cancelled" } };
-            permissionReplies.set(reqKey, { fingerprint, result });
-            reply(result);
-            if (!approved) abortWith("runtime_permission_denied", "agy_permission_cancelled");
+            try { assertCurrent(); } catch { deny("agy_permission_cancelled"); return; }
+            if (approved && allowOnceOptionId) answer(allowOnceOptionId);
+            else deny("agy_permission_cancelled");
           };
 
           if (options.onPermissionRequest) {
@@ -411,6 +489,7 @@ export async function runAgyAcpTurn(options: AgyAcpTurnOptions): Promise<AgyAcpT
       throw new Error("version_incompatible");
     }
     agentVersion = typeof initialized.agentInfo.version === "string" ? initialized.agentInfo.version : null;
+    if (options.expectedVersion && agentVersion !== options.expectedVersion) throw new Error("version_incompatible");
     authMethods = Array.isArray(initialized.authMethods)
       ? initialized.authMethods.map((m: any) => (typeof m?.id === "string" ? m.id : "")).filter(Boolean)
       : [];
@@ -468,6 +547,12 @@ export async function runAgyAcpTurn(options: AgyAcpTurnOptions): Promise<AgyAcpT
 
     if (failureCode) throw new Error(failureCode);
     if (options.signal?.aborted) throw new Error("interrupted");
+    if (controlledNativeRefusals > 0 && !text.trim()
+        && (promptResult?.stopReason === "end_turn" || promptResult?.stopReason === "cancelled")) {
+      failureCode = "runtime_permission_denied";
+      failureReason = "agy_controlled_permission_cancelled";
+      throw new Error(failureCode);
+    }
     if (promptResult?.stopReason !== "end_turn" || pendingTools.size > 0 || !text.trim()) {
       throw new Error("runtime_failed");
     }
@@ -503,6 +588,7 @@ export async function runAgyAcpTurn(options: AgyAcpTurnOptions): Promise<AgyAcpT
     clearFirstEventTimer();
     clearTimeout(turnTimer);
     options.signal?.removeEventListener("abort", onAbort);
-    await client?.closeAndWait();
+    try { await revoke(); }
+    finally { await client?.closeAndWait(); }
   }
 }

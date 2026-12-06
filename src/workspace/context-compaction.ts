@@ -20,7 +20,7 @@ export interface ContextSummary { goals: string[]; decisions: string[]; unfinish
 export interface CompactionUsage { requests: number; inputTokens: number | null; outputTokens: number | null; cachedInputTokens: number | null }
 export interface ContextCompactionView {
   id: string; agentId: string; sessionId: string; runId: string; at: string;
-  runtimeId: "codex" | "pi" | "claude"; method: "codex-native" | "pi-native" | "host-seed";
+  runtimeId: "codex" | "pi" | "claude" | "agy"; method: "codex-native" | "pi-native" | "host-seed";
   status: "running" | "completed" | "failed"; historyStart: number; beforeTokens: number | null; afterTokens: number | null;
   summary: ContextSummary; usage: CompactionUsage;
 }
@@ -123,7 +123,7 @@ function validEntry(value: unknown): value is Entry {
   if (!plain(value) || !exact(value, ["id", "agentId", "sessionId", "runId", "at", "runtimeId", "method", "status", "historyStart", "beforeTokens", "afterTokens", "summary", "usage", "sourceKey", "userMessages", "priorThreadId"])) return false;
   return [value.id, value.sessionId, value.runId].every(id => typeof id === "string" && UUID.test(id)) && isWorkspaceAgentId(value.agentId)
     && typeof value.at === "string" && Number.isFinite(Date.parse(value.at)) && new Date(value.at).toISOString() === value.at
-    && ["codex", "pi", "claude"].includes(String(value.runtimeId)) && ["codex-native", "pi-native", "host-seed"].includes(String(value.method))
+    && ["codex", "pi", "claude", "agy"].includes(String(value.runtimeId)) && ["codex-native", "pi-native", "host-seed"].includes(String(value.method))
     && (value.method !== "codex-native" || value.runtimeId === "codex") && (value.method !== "pi-native" || value.runtimeId === "pi")
     && ["running", "completed", "failed"].includes(String(value.status)) && number(value.historyStart) && value.historyStart <= 4000
     && nullableNumber(value.beforeTokens) && nullableNumber(value.afterTokens) && validSummary(value.summary)
