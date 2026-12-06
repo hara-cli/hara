@@ -54,11 +54,41 @@ const CATALOG: Partial<Record<OptionalRuntimeId, readonly RuntimeModel[]>> = {
   ],
   gemini: [{ id: "default", label: "CLI default", recommended: true }, { id: "gemini-3-pro-preview", label: "Gemini 3 Pro Preview" }, { id: "gemini-3-flash-preview", label: "Gemini 3 Flash Preview" }, { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro" }, { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash" }],
   kimi: [{ id: "default", label: "CLI default", recommended: true }, { id: "kimi-code/kimi-for-coding", label: "Kimi for Coding" }],
-  // Antigravity models are account/gateway-dependent (`agy models` requires login; `agy acp`
-  // `initialize` does not publish a model list). Default to the CLI's configured model instead
-  // of pinning a stale model ID that the account may not offer.
+  // Antigravity models are fetched live via `agy models` after first-use confirmation.
+  // Before confirmation (or if live discovery fails while offline/unauthenticated), fall back
+  // to the CLI's configured default instead of pinning a stale model ID.
   agy: [{ id: "default", label: "CLI default", description: "Follows the current default model configured in the installed Antigravity CLI/account.", recommended: true }],
 };
+const AGY_INFO_LINE = /^(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*)?(?:(?:Fetching|Loading|Available)\s+(?:available\s+)?models(?::|\.{3})?$|Models(?::|\.{3})?$|ID(?:\s+(?:NAME|MODEL|DISPLAY\s+NAME|DESCRIPTION))+$|[-─═=_]{3,}(?:\s+[-─═=_]{3,})*$|(?:Update available|A new version|Run\s+`?agy\s+update|Logged in as|Signed in as)\b|(?:Account|Note|Hint|Warning):)/i;
+const DISALLOWED_LABEL_CHARS = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu;
+/** Parse `agy models` stdout (stripping ANSI escapes, spinners, info banners, and control/bidi chars) and prepend CLI default. */
+export function parseAgyModels(output: string): RuntimeModel[] {
+  if (Buffer.byteLength(output) > 1024 * 1024) throw new Error("agy model inventory is invalid");
+  const models: RuntimeModel[] = [];
+  const seen = new Set<string>();
+  const normalized = output
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/\r\n/g, "\n");
+  for (const raw of normalized.split("\n")) {
+    const line = (raw.split("\r").at(-1) ?? "").trim();
+    if (!line || AGY_INFO_LINE.test(line)) continue;
+    const match = /^(?:[*•>]\s*)?([A-Za-z0-9][A-Za-z0-9._/-]*)(?:\s+(?:[-—]\s*)?(.+))?$/.exec(line);
+    if (!match || !validModelId(match[1]) || models.length >= 256) throw new Error("agy model inventory is invalid");
+    const id = match[1]!;
+    if (seen.has(id)) throw new Error("agy model inventory has duplicate IDs");
+    seen.add(id);
+    const description = match[2]
+      ?.replace(/\s*\((?:current|default)\)\s*$/i, "")
+      .replace(DISALLOWED_LABEL_CHARS, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    models.push({ id, label: description && description.length <= 160 ? description : id, ...(id === "default" ? { recommended: true } : {}) });
+  }
+  if (!models.length) throw new Error("agy model inventory is unavailable");
+  if (!seen.has("default")) return [{ ...CATALOG.agy![0]! }, ...models];
+  return models;
+}
 function codexModels(parsed: unknown, field: "models" | "data"): RuntimeModel[] {
   if (!plain(parsed) || !Array.isArray(parsed[field])) throw new Error("codex model inventory is invalid");
   const visible = parsed[field].filter((value: unknown) => !plain(value) || (field === "models"
@@ -120,9 +150,9 @@ function cacheCodexModels(models: RuntimeModel[], env: NodeJS.ProcessEnv, storag
   }));
 }
 /** Inventory is not an execution permit. Give its native process an empty, externally read-only cwd. */
-async function protectedInventory<T>(storage: WorkspaceResourceStorage, runtimes: WorkspaceRuntimeInstaller, runtimeId: "codex" | "claude" | "opencode",
+async function protectedInventory<T>(storage: WorkspaceResourceStorage, runtimes: WorkspaceRuntimeInstaller, runtimeId: "codex" | "claude" | "opencode" | "agy",
   resolved: Pick<ReturnType<WorkspaceRuntimeInstaller["resolveBound"]>, "command" | "env" | "loginSource" | "proxyUrl">, args: string[],
-  run: (launch: { command: string; args: string[]; env: NodeJS.ProcessEnv; onProcess: NonNullable<import("../external-sessions/process.js").ExternalCommandOptions["onProcess"]>; drainProcess(): Promise<void> }) => Promise<T>): Promise<T> {
+  run: (launch: { command: string; args: string[]; env: NodeJS.ProcessEnv; workRoot: string; onProcess: NonNullable<import("../external-sessions/process.js").ExternalCommandOptions["onProcess"]>; drainProcess(): Promise<void> }) => Promise<T>): Promise<T> {
   if (!resolved.env.HOME) throw new Error("Runtime login HOME unavailable");
   const workRoot = mkdtempSync(join(realpathSync.native(tmpdir()), "hara-inventory-"));
   let policy;
@@ -131,16 +161,27 @@ async function protectedInventory<T>(storage: WorkspaceResourceStorage, runtimes
       ...runtimes.executionPolicyDirectories(runtimeId, resolved), loginSource: resolved.loginSource });
     if (runtimeId === "opencode") resolved = { ...resolved, env: { ...resolved.env, XDG_CONFIG_HOME: join(policy.tempRoot, "config"), OPENCODE_CONFIG_DIR: join(policy.tempRoot, "config/opencode") } };
     const suffix = runtimeId === "codex" ? codexHostToolOverrides(resolved.env.HOME!, resolved.env.CODEX_HOME) : [];
-    return await run(policy.wrap({ command: resolved.command, args: [...args, ...suffix], env: resolved.env }));
+    return await run({ ...policy.wrap({ command: resolved.command, args: [...args, ...suffix], env: resolved.env }), workRoot });
   } finally { await policy?.close(); rmSync(workRoot, { recursive: true, force: true }); }
 }
-async function liveModels(runtimeId: "codex" | "opencode" | "cursor", runtimes: WorkspaceRuntimeInstaller,
+async function liveModels(runtimeId: "codex" | "opencode" | "cursor" | "agy", runtimes: WorkspaceRuntimeInstaller,
   storage: WorkspaceResourceStorage, expandedMetadata: ExpandedMetadataCapture): Promise<RuntimeModel[]> {
   let { command, env, loginSource, proxyUrl } = await runtimes.prepareBound(runtimeId);
   if (runtimeId === "cursor") {
     const result = await expandedMetadata({ runtimeId, command, env, proxyUrl, ...runtimes.executionPolicyDirectories(runtimeId, { command, env, loginSource }) });
     if (!result.ok) throw new Error(result.errorCode === "runtime_proxy_failed" ? result.errorCode : "cursor model inventory failed");
     return parseCursorModels(result.stdout);
+  }
+  if (runtimeId === "agy") {
+    const inventoryEnv: NodeJS.ProcessEnv = { ...env, NO_COLOR: "1" };
+    delete inventoryEnv.SSH_CLIENT;
+    delete inventoryEnv.SSH_CONNECTION;
+    delete inventoryEnv.SSH_TTY;
+    const result = await protectedInventory(storage, runtimes, "agy", { command, env: inventoryEnv, loginSource, proxyUrl }, ["models"],
+      launch => runExternalCommandCapture(launch, launch.args, { cwd: launch.workRoot, proxyUrl, waitForClose: true, timeoutMs: 15000, maxOutputBytes: 1024 * 1024 }));
+    if (result.errorCode === "runtime_proxy_failed") throw new Error(result.errorCode);
+    if (!result.ok) throw new Error("agy model inventory failed");
+    return parseAgyModels(result.stdout);
   }
   const failures: string[] = [];
   const remember = (models: RuntimeModel[]): RuntimeModel[] => {
@@ -326,6 +367,9 @@ export class WorkspaceRuntimeModels {
   async launchSelection(runtimeId: OptionalRuntimeId, objective = ""): Promise<{ modelId: string | null; effort: string | null; effortSource: "auto" | "user" | "default" }> {
     this.bound(runtimeId);
     const row = this.state.read().selections.find(value => value.runtimeId === runtimeId);
+    // Antigravity persists its model choice directly and has no per-message effort discovery;
+    // return the saved selection immediately without spawning `agy models` on the turn launch path.
+    if (runtimeId === "agy") return { modelId: row?.selectedModelId ?? "default", effort: null, effortSource: "default" };
     const engineDefault = row?.selectedEffort === ENGINE_DEFAULT_EFFORT;
     // One-shot engines can omit the override. Codex overrides are sticky, so its sentinel must
     // resolve through inventory to the declared default, before the fixed-effort fast path.
@@ -371,7 +415,7 @@ export class WorkspaceRuntimeModels {
   warm(runtimeId: unknown): void {
     if (runtimeId === "codex") void this.list(runtimeId).catch(() => { /* listModels reports stage failures on demand. */ });
   }
-  private live(runtimeId: "codex" | "opencode" | "cursor"): Promise<RuntimeModel[]> {
+  private live(runtimeId: "codex" | "opencode" | "cursor" | "agy"): Promise<RuntimeModel[]> {
     // Coalesce a registration/bind warm-up with an immediate list/select, but never retain stale results.
     const key = JSON.stringify([this.runtimes.list().options.find(row => row.runtimeId === runtimeId), this.runtimes.proxy.read().revision]);
     let pending = this.pending.get(key);
@@ -381,13 +425,23 @@ export class WorkspaceRuntimeModels {
     }
     return pending;
   }
+  private async agyModels(): Promise<{ models: RuntimeModel[]; live: boolean }> {
+    try {
+      return { models: await this.live("agy"), live: true };
+    } catch (error) {
+      if (error instanceof Error && error.message === "runtime_proxy_failed") throw error;
+      return { models: await this.catalogModels("agy"), live: false };
+    }
+  }
   async list(runtimeId: unknown) {
     this.bound(runtimeId);
     const row = this.state.read().selections.find(row => row.runtimeId === runtimeId);
-    const models = runtimeId === "codex" || runtimeId === "opencode" || runtimeId === "cursor" ? await this.live(runtimeId) : await this.catalogModels(runtimeId);
+    const agyResult = runtimeId === "agy" ? await this.agyModels() : null;
+    const models = agyResult ? agyResult.models
+      : runtimeId === "codex" || runtimeId === "opencode" || runtimeId === "cursor" ? await this.live(runtimeId) : await this.catalogModels(runtimeId);
     this.bound(runtimeId);
     const selected = models.find(value => value.id === row?.selectedModelId);
-    return { runtimeId, ...(runtimeId === "gemini" || runtimeId === "kimi" || runtimeId === "agy" ? { source: "documented" as const, sourceURL: runtimeId === "gemini"
+    return { runtimeId, ...(runtimeId === "gemini" || runtimeId === "kimi" || runtimeId === "agy" ? { source: (agyResult?.live ? "live" : "documented") as "live" | "documented", sourceURL: runtimeId === "gemini"
       ? "https://geminicli.com/docs/cli/model/" : runtimeId === "kimi" ? "https://moonshotai.github.io/kimi-code/en/configuration/providers.html" : "https://antigravity.google/docs/cli/reference" } : {}), ...(["copilot", "cursor", "grok"].includes(runtimeId) ? { source: runtimeId === "cursor" ? "live" as const : "documented" as const, sourceUrl: EXPANDED_MODEL_SOURCES[runtimeId as keyof typeof EXPANDED_MODEL_SOURCES] } : {}), revision: row?.revision ?? 0, selectedModelId: row?.selectedModelId ?? null,
       selectedEffort: row && Object.hasOwn(row, "selectedEffort") ? row.selectedEffort ?? null
         : runtimeId === "opencode" ? null : defaultEffortForLevels(selected?.supportedReasoningEfforts), models };
@@ -410,7 +464,9 @@ export class WorkspaceRuntimeModels {
     if (option.use === "ready") {
       const listed = await this.list(runtimeId);
       models = listed.models;
-      modelSource = runtimeId === "codex" || runtimeId === "opencode" || runtimeId === "cursor" ? "live" : "official";
+      modelSource = runtimeId === "codex" || runtimeId === "opencode" || runtimeId === "cursor"
+        ? "live"
+        : runtimeId === "agy" ? (listed.source === "live" ? "live" : "official") : "official";
     } else if (option.use === "confirm_first_use" || option.use === "confirm_update") {
       if (runtimeId === "codex" || runtimeId === "opencode" || runtimeId === "cursor") modelSource = "engine_default";
       else {
@@ -451,7 +507,8 @@ export class WorkspaceRuntimeModels {
     this.bound(runtimeId);
     if (!validModelId(modelId)) throw new Error("Invalid runtime modelId");
     if (effort !== undefined && effort !== null && !validEffort(effort)) throw new Error("Invalid runtime effort");
-    const models = runtimeId === "codex" || runtimeId === "opencode" || runtimeId === "cursor" ? await this.live(runtimeId) : await this.catalogModels(runtimeId);
+    const models = runtimeId === "agy" ? (await this.agyModels()).models
+      : runtimeId === "codex" || runtimeId === "opencode" || runtimeId === "cursor" ? await this.live(runtimeId) : await this.catalogModels(runtimeId);
     const model = models.find(row => row.id === modelId);
     if (!model) throw new Error("Invalid runtime modelId");
     if (effort !== undefined && effort !== null && effort !== "auto" && effort !== ENGINE_DEFAULT_EFFORT) {
