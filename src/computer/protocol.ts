@@ -61,6 +61,23 @@ export const computerOutboundFrame = z.discriminatedUnion("type", [
   z.object({ ...hdr, type: z.literal("turn.failed"), turnRunId: uuid,
     errorCode: z.string().regex(/^[A-Z][A-Z0-9_]{0,79}$/), safeMessage: summary,
     cancelled: z.boolean().optional(), receipt: receipt.optional() }).strict(),
+  z.object({ ...hdr, type: z.literal("workspace.files.list_result"), requestId: uuid,
+    path: z.string().max(260),
+    entries: z.array(z.object({
+      name: short,
+      path: z.string().min(1).max(260),
+      kind: z.enum(["file", "dir"]),
+      sizeBytes: safeInt.optional(),
+    }).strict()).max(200),
+    truncated: z.boolean() }).strict(),
+  z.object({ ...hdr, type: z.literal("workspace.files.read_result"), requestId: uuid,
+    path: z.string().min(1).max(260),
+    content: z.string().max(65_536),
+    truncated: z.boolean(),
+    sizeBytes: safeInt }).strict(),
+  z.object({ ...hdr, type: z.literal("workspace.files.error"), requestId: uuid,
+    errorCode: z.string().regex(/^[A-Z][A-Z0-9_]{0,79}$/),
+    safeMessage: summary }).strict(),
 ]);
 export type ComputerOutboundFrame = z.infer<typeof computerOutboundFrame>;
 
@@ -78,11 +95,16 @@ export const computerInboundFrame = z.discriminatedUnion("type", [
     permissionTier: z.enum(["READ_ONLY", "CONTROLLED", "FULL_PROTECTED"]), actorPrincipalId: principal,
     audienceFloor: z.object({ realmId: uuid, principalIds: z.array(principal).min(1).max(128)
       .refine(ids => new Set(ids).size === ids.length), signedToken: z.string().min(1).max(16_384) }).strict(),
-    prompt: z.string().max(8192), recentMessages: z.array(z.unknown()).max(128) }).strict(),
+    prompt: z.string().max(8192), recentMessages: z.array(z.unknown()).max(128),
+    attachedPaths: z.array(z.string().min(1).max(260)).max(8).optional() }).strict(),
   z.object({ ...hdr, type: z.literal("turn.cancel"), turnRunId: uuid, requestedByPrincipalId: principal }).strict(),
   z.object({ ...hdr, type: z.literal("approval.resolved"), approvalId: uuid, turnRunId: uuid,
     decision: z.enum(["APPROVE", "DECLINE"]), decidedByPrincipalId: principal,
     decidedAt: z.string().datetime(), signature: z.string().min(1).max(16_384) }).strict(),
+  z.object({ ...hdr, type: z.literal("workspace.files.list"), requestId: uuid, realmId: uuid,
+    path: z.string().max(260).optional() }).strict(),
+  z.object({ ...hdr, type: z.literal("workspace.files.read"), requestId: uuid, realmId: uuid,
+    path: z.string().min(1).max(260), maxBytes: safeInt.positive().max(65_536).optional() }).strict(),
 ]);
 
 export type ComputerInboundFrame = z.infer<typeof computerInboundFrame>;

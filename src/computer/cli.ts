@@ -4,6 +4,7 @@ import { ComputerConnector, probeComputerRuntimes } from "./connector.js";
 import { computerCredentialAudience, computerHttpOrigin, computerRegion, type ComputerPlatform } from "./protocol.js";
 import { launchBrowserUrl } from "../tools/open-browser.js";
 import { readComputerStatus } from "./status.js";
+import { formatComputerDoctorHuman, runComputerDoctor } from "./doctor.js";
 import { prepareComputerWorkspaceHost } from "./workspace-host.js";
 import { parseComputerStartOptions } from "./local-authority.js";
 
@@ -11,6 +12,7 @@ function usage() {
   console.log("hara computer connect [--account-origin <url>] [--label <name>]");
   console.log("hara computer start [--workspace <absolute-directory>] [--allow-remote-execution [--max-tier controlled|full-protected]]");
   console.log("hara computer status [--json]");
+  console.log("hara computer doctor [--workspace <absolute-directory>] [--json]");
   console.log("hara computer disconnect");
   console.log("Connect requires your explicit browser approval. Start optionally selects an isolated local Workspace; remote task execution is not enabled.");
   console.log("The remote-execution switch records a requested local ceiling only, default controlled. It does not enable native tools or grant permission.");
@@ -76,12 +78,34 @@ function connectOptions(args: string[]) {
     issuer: process.env.HARA_ACCOUNT_AUTH_ISSUER, audience: configuredComputerAudience() };
 }
 
+function parseDoctorOptions(args: string[]): { json: boolean; workspace?: string } {
+  let json = false;
+  let workspace: string | undefined;
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === "--json") {
+      if (json) throw new Error("COMPUTER_ARGUMENTS_INVALID");
+      json = true;
+    } else if (arg === "--workspace") {
+      const value = args[index + 1];
+      if (workspace !== undefined || !value || value.startsWith("--")) {
+        throw new Error("COMPUTER_ARGUMENTS_INVALID");
+      }
+      workspace = value;
+      index += 1;
+    } else {
+      throw new Error("COMPUTER_ARGUMENTS_INVALID");
+    }
+  }
+  return { json, ...(workspace !== undefined ? { workspace } : {}) };
+}
+
 export async function mainComputerCli(args: string[]): Promise<void> {
   if (!args.length || args.includes("--help") || args.includes("-h")) { usage(); return; }
   const [command, ...rest] = args;
   const statusValid = command === "status" && (rest.length === 0 || (rest.length === 1 && rest[0] === "--json"));
   const disconnectValid = command === "disconnect" && rest.length === 0;
-  if (!command || !["connect", "start", "status", "disconnect"].includes(command)
+  if (!command || !["connect", "start", "status", "doctor", "disconnect"].includes(command)
     || (command === "status" && !statusValid)
     || (command === "disconnect" && !disconnectValid)) {
     usage(); process.exitCode = 1; return;
@@ -98,6 +122,18 @@ export async function mainComputerCli(args: string[]): Promise<void> {
         store: ComputerConnectionStore.openExisting(), audience: configuredComputerAudience(),
         allowInsecureLoopback: process.env.HARA_ALLOW_INSECURE_LOOPBACK === "1", signal: abort.signal,
       }), null, 2));
+      return;
+    }
+    if (command === "doctor") {
+      const opts = parseDoctorOptions(rest);
+      const report = await runComputerDoctor({
+        store: ComputerConnectionStore.openExisting(),
+        audience: configuredComputerAudience(),
+        allowInsecureLoopback: process.env.HARA_ALLOW_INSECURE_LOOPBACK === "1",
+        signal: abort.signal,
+        workspace: opts.workspace,
+      });
+      console.log(opts.json ? JSON.stringify(report, null, 2) : formatComputerDoctorHuman(report));
       return;
     }
     if (command === "disconnect") {
@@ -158,6 +194,7 @@ export async function mainComputerCli(args: string[]): Promise<void> {
       computerAudience: audience,
       requestedMaxTier: start.requestedMaxTier,
       turnExecutor: workspace?.turnExecutor,
+      workspaceRoot: workspace?.workspaceRoot,
       assertCurrent: () => { store.assertCurrent(saved.text); lease.assertCurrent(); workspace?.assertCurrent(); },
       detectRuntimes: signal => probeComputerRuntimes({ home: probeHome, probeHome, path: process.env.PATH, signal }),
       onState: state => {

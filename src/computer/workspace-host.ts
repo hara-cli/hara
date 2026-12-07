@@ -23,6 +23,8 @@ export interface PreparedComputerWorkspaceHost {
   close(): Promise<void>;
   /** Only defined when allowRemoteExecution=true with an explicit maxTier. */
   readonly turnExecutor?: ComputerTurnExecutor;
+  /** Canonical local workspace root; only exposed when allowRemoteExecution=true. */
+  readonly workspaceRoot?: string;
 }
 
 /** Prepare a Host namespace for the local operator's explicit selection.
@@ -84,6 +86,7 @@ export async function prepareComputerWorkspaceHost(
       host: prepared,
       maxTier: options.maxTier,
       assertCurrent,
+      workspaceRoot: selection.path,
       configureSynthetic: options.configureSynthetic,
       onHostTrace: listener => {
         traceListeners.add(listener);
@@ -105,6 +108,6 @@ export async function prepareComputerWorkspaceHost(
         state.retire();
       } catch { throw new Error("COMPUTER_WORKSPACE_EXIT_UNCONFIRMED"); }
     })(),
-    ...(turnExecutor ? { turnExecutor } : {}),
+    ...(turnExecutor ? { turnExecutor, workspaceRoot: selection.path } : {}),
   };
 }

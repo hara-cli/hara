@@ -20,6 +20,11 @@ import {
   type ComputerTurnExecutor,
   type ComputerTurnProgressEvent,
 } from "./turn-executor.js";
+import {
+  listWorkspaceFiles,
+  readWorkspaceFile,
+  WorkspaceFileError,
+} from "./workspace-files.js";
 
 const nativeIds = ["agy", "claude", "codex"] as const;
 const MAX_TURN_HISTORY = 512;
@@ -105,6 +110,8 @@ export interface ComputerConnectorOptions {
   requestedMaxTier?: ComputerLocalMaxTier;
   /** Optional controlled turn executor; requires requestedMaxTier + assertCurrent. */
   turnExecutor?: ComputerTurnExecutor;
+  /** Canonical local workspace root for controlled read-only workspace.files.* access. */
+  workspaceRoot?: string;
   onState?: (state: "connecting" | "online" | "retrying" | "dispatch_not_admitted") => void;
   environment?: NodeJS.ProcessEnv;
   /** Local test seams, never supplied by a cloud frame. */
@@ -167,6 +174,7 @@ export class ComputerConnector {
   private readonly requestedMaxTier: ComputerLocalMaxTier | undefined;
   private readonly assertLocalCurrent: (() => void) | undefined;
   private readonly turnExecutor: ComputerTurnExecutor | undefined;
+  private readonly workspaceRoot: string | undefined;
 
   constructor(private readonly options: ComputerConnectorOptions) {
     const parsed = computerLocalMaxTier.optional().safeParse(options.requestedMaxTier);
@@ -174,6 +182,7 @@ export class ComputerConnector {
       !parsed.success
       || (parsed.data !== undefined && typeof options.assertCurrent !== "function")
       || (options.turnExecutor !== undefined && (parsed.data === undefined || typeof options.assertCurrent !== "function"))
+      || (options.workspaceRoot !== undefined && (options.turnExecutor === undefined || typeof options.assertCurrent !== "function"))
     ) {
       throw new Error("COMPUTER_ARGUMENTS_INVALID");
     }
@@ -181,6 +190,7 @@ export class ComputerConnector {
     this.requestedMaxTier = parsed.data;
     this.assertLocalCurrent = options.assertCurrent;
     this.turnExecutor = options.turnExecutor;
+    this.workspaceRoot = options.workspaceRoot;
   }
 
   private rememberTerminalTurn(turnRunId: string, frame: TerminalTurnFrame): void {
@@ -332,6 +342,9 @@ export class ComputerConnector {
           throw new Error("COMPUTER_OUTBOUND_INVALID");
         }
         if ("approvalId" in frame && (!("approvalId" in projected) || projected.approvalId !== frame.approvalId)) {
+          throw new Error("COMPUTER_OUTBOUND_INVALID");
+        }
+        if ("requestId" in frame && (!("requestId" in projected) || projected.requestId !== frame.requestId)) {
           throw new Error("COMPUTER_OUTBOUND_INVALID");
         }
         return projected as T;
@@ -663,6 +676,55 @@ export class ComputerConnector {
             });
             pending.verifyQueue = check;
             trackAux(check);
+          } else if (stage === "online" && (frame.type === "workspace.files.list" || frame.type === "workspace.files.read")) {
+            if (frame.realmId !== record.realmId) throw new Error();
+            if (!this.turnExecutor || !this.workspaceRoot || !this.assertLocalCurrent) {
+              sendApplication({
+                protocolVersion: 1,
+                type: "workspace.files.error",
+                requestId: frame.requestId,
+                errorCode: "COMPUTER_EXECUTION_NOT_CONFIGURED",
+                safeMessage: "Workspace file access is not enabled on this computer.",
+              });
+              return;
+            }
+            const assertLocal = this.assertLocalCurrent;
+            try {
+              if (frame.type === "workspace.files.list") {
+                const listed = listWorkspaceFiles(this.workspaceRoot, frame.path, assertLocal);
+                sendApplication({
+                  protocolVersion: 1,
+                  type: "workspace.files.list_result",
+                  requestId: frame.requestId,
+                  path: listed.path,
+                  entries: [...listed.entries],
+                  truncated: listed.truncated,
+                });
+              } else {
+                const file = readWorkspaceFile(this.workspaceRoot, frame.path, frame.maxBytes, assertLocal);
+                sendApplication({
+                  protocolVersion: 1,
+                  type: "workspace.files.read_result",
+                  requestId: frame.requestId,
+                  path: file.path,
+                  content: file.content,
+                  truncated: file.truncated,
+                  sizeBytes: file.sizeBytes,
+                });
+              }
+            } catch (error) {
+              const code = error instanceof WorkspaceFileError ? error.code : "COMPUTER_WORKSPACE_PATH_INVALID";
+              const safeMessage = error instanceof WorkspaceFileError
+                ? error.safeMessage
+                : "Requested workspace file operation failed.";
+              sendApplication({
+                protocolVersion: 1,
+                type: "workspace.files.error",
+                requestId: frame.requestId,
+                errorCode: cleanErrorCode(code),
+                safeMessage: cleanBoundedLine(safeMessage, 200, "Workspace file request failed."),
+              });
+            }
           } else throw new Error();
         } catch { end({ state: "failed", reason: "protocol_rejected" }); }
       });

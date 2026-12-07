@@ -4,6 +4,7 @@ import type { AgentRuntimeId } from "../agent-runtime/bindings.js";
 import type { RuntimePermissionTier } from "../agent-runtime/execution-policy.js";
 import type { ComputerLocalMaxTier } from "./local-authority.js";
 import type { ComputerDispatchFrame, ComputerOutboundFrame } from "./protocol.js";
+import { validateAttachedPaths, WorkspaceFileError } from "./workspace-files.js";
 
 export type ComputerTurnReceipt = Extract<ComputerOutboundFrame, { type: "turn.completed" }>["receipt"];
 
@@ -98,6 +99,7 @@ export interface LocalHostTurnExecutorOptions {
   readonly host: LocalWorkspaceHost;
   readonly maxTier: ComputerLocalMaxTier;
   readonly assertCurrent: () => void;
+  readonly workspaceRoot?: string;
   /** Optional synthetic setup for isolated integration tests only; never from remote frames. */
   readonly configureSynthetic?: boolean;
   /** Optional listener registration hooks bridged from LocalWorkspaceHost options. */
@@ -143,6 +145,33 @@ export function createLocalHostTurnExecutor(options: LocalHostTurnExecutorOption
     } catch {
       return { ok: false, errorCode: "COMPUTER_WORKSPACE_CHANGED", safeMessage: "Local workspace identity changed." };
     }
+
+    let validatedAttachedPaths: readonly string[] = [];
+    if (dispatch.attachedPaths && dispatch.attachedPaths.length > 0) {
+      if (!options.workspaceRoot) {
+        return {
+          ok: false,
+          errorCode: "COMPUTER_ATTACHMENT_INVALID",
+          safeMessage: "Workspace attachments require a bound local workspace.",
+        };
+      }
+      try {
+        validatedAttachedPaths = validateAttachedPaths(options.workspaceRoot, dispatch.attachedPaths, options.assertCurrent);
+      } catch (error) {
+        if (error instanceof WorkspaceFileError && error.code === "COMPUTER_WORKSPACE_CHANGED") {
+          return { ok: false, errorCode: "COMPUTER_WORKSPACE_CHANGED", safeMessage: "Local workspace identity changed." };
+        }
+        return {
+          ok: false,
+          errorCode: "COMPUTER_ATTACHMENT_INVALID",
+          safeMessage: "One or more attached workspace paths are invalid or forbidden.",
+        };
+      }
+    }
+
+    const effectivePrompt = validatedAttachedPaths.length > 0
+      ? `${dispatch.prompt}\n\n[Attached workspace files: ${validatedAttachedPaths.join(", ")}]`
+      : dispatch.prompt;
 
     const { workspaceId: wsId, agentId } = ensureWorkspace();
     const hostRuntimeId = toHostRuntimeId(dispatch.runtimeId);
@@ -213,7 +242,7 @@ export function createLocalHostTurnExecutor(options: LocalHostTurnExecutorOption
     signal.addEventListener("abort", onAbort, { once: true });
 
     try {
-      const started = await options.host.start(clientId, wsId, agentId, dispatch.prompt, randomUUID());
+      const started = await options.host.start(clientId, wsId, agentId, effectivePrompt, randomUUID());
       runId = started.runId;
       if (signal.aborted) {
         try { options.host.cancel(wsId, agentId, runId, clientId); } catch { /* already settled */ }
