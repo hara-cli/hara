@@ -1,3 +1,4 @@
+import { homedir } from "node:os";
 import type { ComputerConnectionStore, ComputerRunLease } from "./connection.js";
 import type { ComputerWorkspaceSelection } from "./workspace-binding.js";
 import type { LocalWorkspaceHost } from "../workspace/local-host.js";
@@ -57,6 +58,20 @@ export async function prepareComputerWorkspaceHost(
     const hostOptions: ConstructorParameters<typeof LocalWorkspaceHost>[1] = {
       ...(options.configureSynthetic ? {} : { mode: "workspace" as const }),
       interactiveApprovals: options.allowRemoteExecution === true,
+      ...(options.allowRemoteExecution === true && options.maxTier && !options.configureSynthetic
+        ? {
+          hostHome: store.probeHome(),
+          runtimeLoginHome: homedir(),
+          runtimeInstallerOptions: {
+            discovery: {
+              home: homedir(),
+              probeHome: store.probeHome(),
+              path: process.env.PATH,
+              runtimeIds: ["agy", "claude", "codex"] as const,
+            },
+          },
+        }
+        : {}),
       ...(options.providerFactory ? { providerFactory: options.providerFactory } : {}),
       onLiveTrace: (_clientId, frame) => {
         const mapped = mapHostLiveTraceToProgress(frame as { phase?: string; tool?: { name?: string; label?: string } | null });
