@@ -18,7 +18,7 @@ import { redactToolSubprocessOutput } from "../security/subprocess-env.js";
 import { redactSensitiveText } from "../security/secrets.js";
 import { newWorkspaceNativePolicy, endWorkspaceNativePolicy } from "./workspace-native-policy.js";
 import { workspaceRunPermissionTier } from "./execution-policy.js";
-import { AGY_ACP_ARGS, AGY_REVIEWED_ACP_VERSION, runAgyAcpTurn } from "./agy-acp.js";
+import { AGY_ACP_ARGS, AGY_REVIEWED_ACP_VERSION, AgySessionContinuityStore, runAgyAcpTurn, type AgySessionFingerprint } from "./agy-acp.js";
 import { createRegisteredCliMcpTurn, createWorkspaceMcpEndpoint, WORKSPACE_MCP_TOKEN_ENV,
   type WorkspaceMcpEndpoint } from "./registered-cli-mcp.js";
 import { WORKSPACE_SEARCH_TOOL } from "../workspace/workspace-search.js";
@@ -57,6 +57,7 @@ function agyMcpGuidance(tools: readonly ToolSpec[], controlled: boolean): string
 
 /** A fresh ACP turn, with the same permit-bound Host tool governor as other registered engines. */
 export function agyCliDriver(installer: WorkspaceRuntimeInstaller, models?: WorkspaceRuntimeModels): GovernedAgentRuntimeDriver {
+  const continuity = new AgySessionContinuityStore();
   return { id: "agy", async run(history: NeutralMsg[], options: RunOpts, binding: Readonly<TaskRuntimeBinding>): Promise<RunOutcome> {
     const permit = options.workspaceRun;
     if (!permit || permit.binding.agent.runtimeId !== "agy" || permit.binding.agent.taskId !== binding.taskId) {
@@ -149,8 +150,19 @@ export function agyCliDriver(installer: WorkspaceRuntimeInstaller, models?: Work
           settleAttempt = reserveWorkspaceAgyTurn(permit);
           if (!settleAttempt) return { ok: false, stdout: "", code: null, timedOut: false, runtimeFailure: diagnostic("runtime_failed") };
           const turnTimeoutMs = Math.max(1000, permit.binding.budget.timeoutMs || 600_000);
+          const sessionFingerprint: AgySessionFingerprint = {
+            workspaceId: permit.binding.scope.workspaceId,
+            agentId: permit.binding.agent.agentId,
+            haraSessionId: permit.binding.sessionId,
+            permissionTier: policy.tier,
+            model: reportedModel,
+            configRevision: permit.binding.agent.configRevision,
+            binaryFingerprint: resolved.fingerprint,
+          };
+          const resumeSessionId = continuity.resolve(sessionFingerprint);
           const result = await runAgyAcpTurn({
             launch, cwd: options.ctx.cwd, authorizedRoots: [policy.workRoot], prompt, tier: policy.tier, model,
+            resumeSessionId,
             mcpServers: [], expectedVersion: AGY_REVIEWED_ACP_VERSION, allowedMcpServerName: "hara", allowedMcpTools: toolNames,
             managedSchemaPaths, revokeTools: endpoint.close, signal: launchSignal,
             firstEventTimeoutMs: Math.min(turnTimeoutMs, 180_000), turnTimeoutMs, onSpawn: observer.onSpawn,
@@ -164,6 +176,7 @@ export function agyCliDriver(installer: WorkspaceRuntimeInstaller, models?: Work
           });
           observer.finish(result.ok, result.errorCode);
           if (!result.ok) {
+            continuity.invalidate(sessionFingerprint.workspaceId, sessionFingerprint.agentId);
             if (launchSignal.aborted || result.errorCode === "interrupted") return { ok: false, stdout: "", code: null, timedOut: false, errorCode: "interrupted" };
             const kind = failureKind = classifyRuntimeFailure({ code: result.errorCode, timedOut: result.timedOut });
             // Native diagnostics can echo the private config. Keep only closed failure metadata.
@@ -172,10 +185,15 @@ export function agyCliDriver(installer: WorkspaceRuntimeInstaller, models?: Work
           }
           assertCurrent(); policy.collectWorkspaceEvidence();
           const safeText = redactToolSubprocessOutput(result.text, env, ephemeralToken).split(endpoint.url).join("[redacted]").trim();
-          if (!safeText) return { ok: false, stdout: "", code: null, timedOut: false, runtimeFailure: tracker.failed("runtime_failed", Date.now() - started) };
+          if (!safeText) {
+            continuity.invalidate(sessionFingerprint.workspaceId, sessionFingerprint.agentId);
+            return { ok: false, stdout: "", code: null, timedOut: false, runtimeFailure: tracker.failed("runtime_failed", Date.now() - started) };
+          }
+          if (result.sessionId) continuity.recordSuccess(sessionFingerprint, result.sessionId);
           tracker.succeeded(); seedSucceeded = true;
           return { ok: true, stdout: safeText, code: 0, timedOut: false };
         } catch (error) {
+          continuity.invalidate(permit.binding.scope.workspaceId, permit.binding.agent.agentId);
           if (launchSignal.aborted) return { ok: false, stdout: "", code: null, timedOut: false, errorCode: "interrupted" };
           const kind = failureKind = runtimeProxyFailure(error) ? "runtime_proxy" : classifyRuntimeFailure({ code: error instanceof Error ? error.message : undefined });
           return { ok: false, stdout: "", code: null, timedOut: false, runtimeFailure: tracker.failed(kind, Date.now() - started) };

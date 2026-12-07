@@ -12,7 +12,7 @@ import {
   COMPUTER_FRAME_BYTES, COMPUTER_HANDSHAKE_MS, COMPUTER_HEARTBEAT_MS,
   computerHello, computerInboundFrame, computerOutboundFrame, computerWsProofPayload,
   computerWsUrl, helloMetadata, p256Signature, readComputerPrivateKey, redactOutboundPayload,
-  runtimeRows, type ComputerOutboundFrame, type ComputerRuntime,
+  runtimeRows, type ComputerAuthState, type ComputerOutboundFrame, type ComputerRuntime,
 } from "./protocol.js";
 import {
   resolveEffectiveLocalTier,
@@ -29,22 +29,56 @@ const DEFAULT_APPROVAL_TTL_MS = 120_000;
 const MIN_APPROVAL_TTL_MS = 50;
 const MAX_APPROVAL_TTL_MS = 300_000;
 
+export type ComputerRuntimeAuthProbe = (
+  runtimeId: ComputerRuntime["runtimeId"],
+  detected: boolean,
+) => Promise<{ authState: ComputerAuthState; authReason?: string } | null> | { authState: ComputerAuthState; authReason?: string } | null;
+
+export interface ComputerRuntimeProbeOptions extends DetectionOptions {
+  /** Optional strictly read-only auth-state classifier; never reads or exports secret contents. */
+  probeAuth?: ComputerRuntimeAuthProbe;
+}
+
 /** Same fingerprinted, isolated --version discovery as the Step 1 installer.
  * No new source registration, model request, Keychain or login state mutation.
- * A detected installation is NOT authentication/readiness evidence. */
-export async function probeComputerRuntimes(options: DetectionOptions): Promise<ComputerRuntime[]> {
+ * A detected installation is NOT authentication/readiness evidence unless
+ * explicitly verified by a read-only probe. */
+export async function probeComputerRuntimes(options: ComputerRuntimeProbeOptions): Promise<ComputerRuntime[]> {
+  const { probeAuth, ...detectOptions } = options;
   const found = await detectInstalledRuntimes({
-    ...options, runtimeIds: nativeIds, partial: { roundMs: 10_000 },
+    ...detectOptions, runtimeIds: nativeIds, partial: { roundMs: 10_000 },
   });
   const rows: ComputerRuntime[] = [];
   for (const id of nativeIds) {
     const runtime = found.find(candidate => candidate.runtimeId === id);
     if (!runtime || runtimeRequiresWorkspaceConnection(id)) continue;
-    rows.push({ runtimeId: id === "claude" ? "claude-code" : id,
-      ready: false, version: runtime.version, authMode: "host-login", models: [] });
+    const runtimeId = id === "claude" ? "claude-code" : id;
+    const probed = probeAuth ? await probeAuth(runtimeId, true) : null;
+    const authState: ComputerAuthState = probed?.authState ?? "unknown";
+    const authReason = probed?.authReason ?? "Installed; login state unverified";
+    rows.push({
+      runtimeId,
+      ready: authState === "ready",
+      version: runtime.version,
+      authMode: "host-login",
+      models: [],
+      authState,
+      authReason,
+    });
   }
-  rows.push({ runtimeId: "pi", ready: false, version: runtimeDistribution.piSdkVersion,
-    authMode: runtimeRequiresWorkspaceConnection("pi") ? "api-key" : "none", models: [] });
+  const piNeedsConn = runtimeRequiresWorkspaceConnection("pi");
+  const piProbed = probeAuth ? await probeAuth("pi", true) : null;
+  const piAuthState: ComputerAuthState = piProbed?.authState ?? (piNeedsConn ? "not_logged_in" : "unknown");
+  const piAuthReason = piProbed?.authReason ?? (piNeedsConn ? "Requires Workspace model connection" : "Built-in runtime");
+  rows.push({
+    runtimeId: "pi",
+    ready: piAuthState === "ready",
+    version: runtimeDistribution.piSdkVersion,
+    authMode: piNeedsConn ? "api-key" : "none",
+    models: [],
+    authState: piAuthState,
+    authReason: piAuthReason,
+  });
   return runtimeRows.parse(rows);
 }
 
@@ -101,7 +135,8 @@ interface PendingLocalApproval {
   readonly turnRunId: string;
   readonly expiresAtMs: number;
   readonly timer: ReturnType<typeof setTimeout>;
-  verifying: boolean;
+  verifyQueue: Promise<void>;
+  queuedChecks: number;
   settled: boolean;
   readonly settle: (decision: "APPROVE" | "DECLINE") => void;
 }
@@ -498,7 +533,8 @@ export class ComputerConnector {
                   turnRunId: frame.turnRunId,
                   expiresAtMs,
                   timer,
-                  verifying: false,
+                  verifyQueue: Promise.resolve(),
+                  queuedChecks: 0,
                   settled: false,
                   settle,
                 };
@@ -603,24 +639,30 @@ export class ComputerConnector {
           } else if (stage === "online" && frame.type === "approval.resolved") {
             if (!this.turnExecutor || !dispatchVerifier) return;
             const pending = pendingApprovals.get(frame.approvalId);
-            if (!pending || pending.settled || pending.verifying || pending.turnRunId !== frame.turnRunId || pending.expiresAtMs <= Date.now()) {
-              // Fail closed: no matching live local pending barrier.
+            if (!pending || pending.settled || pending.queuedChecks >= 8 || pending.turnRunId !== frame.turnRunId || pending.expiresAtMs <= Date.now()) {
+              // Fail closed: no matching live local pending barrier or bounded check queue full.
               return;
             }
             const verifier = dispatchVerifier;
-            pending.verifying = true;
-            trackAux((async () => {
+            pending.queuedChecks += 1;
+            const check = pending.verifyQueue.then(async () => {
+              if (pending.settled || !pendingApprovals.has(pending.approvalId) || pending.expiresAtMs <= Date.now() || !current()) {
+                return;
+              }
               try {
                 await verifier.verifyApproval(frame, { approvalId: pending.approvalId, turnRunId: pending.turnRunId }, sessionAbort.signal);
               } catch {
-                pending.verifying = false;
                 return;
               }
               if (pending.settled || !pendingApprovals.has(pending.approvalId) || pending.expiresAtMs <= Date.now() || !current()) {
                 return;
               }
               pending.settle(frame.decision);
-            })());
+            }).finally(() => {
+              pending.queuedChecks = Math.max(0, pending.queuedChecks - 1);
+            });
+            pending.verifyQueue = check;
+            trackAux(check);
           } else throw new Error();
         } catch { end({ state: "failed", reason: "protocol_rejected" }); }
       });

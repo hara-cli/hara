@@ -18,12 +18,16 @@ const safeInt = z.number().int().safe().nonnegative();
 const hdr = { protocolVersion: z.literal(1) };
 const nonce = base64url(43, 43).refine(value => Buffer.from(value, "base64url").length === 32);
 const principal = z.string().min(1).max(128).regex(/^[^\s\u0000-\u001f]+$/u);
+export const computerAuthState = z.enum(["not_installed", "needs_confirmation", "not_logged_in", "unknown", "ready"]);
+export type ComputerAuthState = z.infer<typeof computerAuthState>;
 export const runtimeRow = z.object({
   runtimeId: z.enum(COMPUTER_RUNTIME_IDS),
   ready: z.boolean(),
   version: short,
   authMode: z.enum(["host-login", "api-key", "none"]),
   models: z.array(short).max(64),
+  authState: computerAuthState.optional(),
+  authReason: short.optional(),
 }).strict();
 export const runtimeRows = z.array(runtimeRow).max(4).refine(rows => new Set(rows.map(row => row.runtimeId)).size === rows.length);
 export type ComputerRuntime = z.infer<typeof runtimeRow>;

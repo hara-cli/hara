@@ -10,7 +10,7 @@ import { parseComputerStartOptions } from "./local-authority.js";
 function usage() {
   console.log("hara computer connect [--account-origin <url>] [--label <name>]");
   console.log("hara computer start [--workspace <absolute-directory>] [--allow-remote-execution [--max-tier controlled|full-protected]]");
-  console.log("hara computer status");
+  console.log("hara computer status [--json]");
   console.log("hara computer disconnect");
   console.log("Connect requires your explicit browser approval. Start optionally selects an isolated local Workspace; remote task execution is not enabled.");
   console.log("The remote-execution switch records a requested local ceiling only, default controlled. It does not enable native tools or grant permission.");
@@ -79,7 +79,11 @@ function connectOptions(args: string[]) {
 export async function mainComputerCli(args: string[]): Promise<void> {
   if (!args.length || args.includes("--help") || args.includes("-h")) { usage(); return; }
   const [command, ...rest] = args;
-  if (!command || !["connect", "start", "status", "disconnect"].includes(command) || (command === "status" || command === "disconnect") && rest.length) {
+  const statusValid = command === "status" && (rest.length === 0 || (rest.length === 1 && rest[0] === "--json"));
+  const disconnectValid = command === "disconnect" && rest.length === 0;
+  if (!command || !["connect", "start", "status", "disconnect"].includes(command)
+    || (command === "status" && !statusValid)
+    || (command === "disconnect" && !disconnectValid)) {
     usage(); process.exitCode = 1; return;
   }
   const abort = new AbortController();

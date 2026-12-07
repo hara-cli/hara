@@ -55,12 +55,77 @@ export interface AgyPermissionRequestContext {
   allowOnceOptionId: string | null;
 }
 
+export interface AgySessionFingerprint {
+  readonly workspaceId: string;
+  readonly agentId: string;
+  readonly haraSessionId: string;
+  readonly permissionTier: RuntimePermissionTier;
+  readonly model: string | null;
+  readonly configRevision: number;
+  readonly binaryFingerprint: string;
+}
+
+/**
+ * Bounded per-driver multi-turn continuity store for agy ACP sessions.
+ * Reuses a prior ACP sessionId ONLY when all 7 workspace/agent/session/tier/
+ * model/config/binary dimensions match verbatim; any drift, error, timeout,
+ * or cancellation immediately invalidates the stored session.
+ */
+export class AgySessionContinuityStore {
+  private readonly entries = new Map<string, { fingerprintKey: string; acpSessionId: string }>();
+  constructor(private readonly maxEntries = 64) {}
+
+  private slotKey(workspaceId: string, agentId: string): string {
+    return `${workspaceId}\0${agentId}`;
+  }
+
+  private fingerprintKey(fp: AgySessionFingerprint): string {
+    return JSON.stringify([
+      fp.workspaceId,
+      fp.agentId,
+      fp.haraSessionId,
+      fp.permissionTier,
+      fp.model ?? "",
+      fp.configRevision,
+      fp.binaryFingerprint,
+    ]);
+  }
+
+  resolve(fp: AgySessionFingerprint): string | null {
+    const slot = this.slotKey(fp.workspaceId, fp.agentId);
+    const existing = this.entries.get(slot);
+    if (!existing) return null;
+    if (existing.fingerprintKey !== this.fingerprintKey(fp)) {
+      this.entries.delete(slot);
+      return null;
+    }
+    return existing.acpSessionId;
+  }
+
+  recordSuccess(fp: AgySessionFingerprint, acpSessionId: string): void {
+    if (!identifier(acpSessionId)) return;
+    const slot = this.slotKey(fp.workspaceId, fp.agentId);
+    if (this.entries.has(slot)) this.entries.delete(slot);
+    else if (this.entries.size >= this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest !== undefined) this.entries.delete(oldest);
+    }
+    this.entries.set(slot, { fingerprintKey: this.fingerprintKey(fp), acpSessionId });
+  }
+
+  invalidate(workspaceId: string, agentId: string): void {
+    this.entries.delete(this.slotKey(workspaceId, agentId));
+  }
+}
+
 export interface AgyAcpTurnOptions {
   launch: ExternalCommandOptions & { args?: readonly string[] };
   cwd: string;
   authorizedRoots: readonly string[];
   prompt: string;
   tier: RuntimePermissionTier;
+  /** Optional prior ACP sessionId to resume when all continuity dimensions match. */
+  resumeSessionId?: string | null;
   /** Optional model ID applied via ACP session/set_config_option; omitted or "default" keeps CLI default. */
   model?: string | null;
   /** Must not carry headers/env/URL credentials because agy stores session metadata in local DB. */
@@ -91,6 +156,7 @@ export interface AgyAcpTurnResult {
   ok: boolean;
   text: string;
   sessionId: string | null;
+  sessionResumed?: boolean;
   agentVersion: string | null;
   authMethods: string[];
   timedOut: boolean;
@@ -522,19 +588,43 @@ export async function runAgyAcpTurn(options: AgyAcpTurnOptions): Promise<AgyAcpT
       : [];
     assertCurrent();
 
-    const session = object(
-      await client.call("session/new", {
-        cwd: options.cwd,
-        mcpServers: (options.mcpServers ?? []).map((s) => ({
-          name: s.name,
-          ...(s.url ? { type: "http", url: s.url } : {}),
-          ...(s.command ? { command: s.command } : {}),
-        })),
-      }),
-    );
-    if (!identifier(session?.sessionId)) throw new Error("version_incompatible");
-    sessionId = session.sessionId;
-    assertCurrent();
+    const sanitizedMcpServers = (options.mcpServers ?? []).map((s) => ({
+      name: s.name,
+      ...(s.url ? { type: "http", url: s.url } : {}),
+      ...(s.command ? { command: s.command } : {}),
+    }));
+    let sessionResumed = false;
+    if (options.resumeSessionId && identifier(options.resumeSessionId)) {
+      try {
+        const loaded = object(
+          await client.call("session/load", {
+            sessionId: options.resumeSessionId,
+            cwd: options.cwd,
+            mcpServers: sanitizedMcpServers,
+          }),
+        );
+        const loadedId = loaded?.sessionId;
+        if (loaded && (loadedId === undefined || loadedId === options.resumeSessionId)) {
+          sessionId = options.resumeSessionId;
+          sessionResumed = true;
+        }
+      } catch {
+        // Unsupported session/load or expired session falls back cleanly to session/new.
+        sessionResumed = false;
+      }
+      assertCurrent();
+    }
+    if (!sessionId) {
+      const session = object(
+        await client.call("session/new", {
+          cwd: options.cwd,
+          mcpServers: sanitizedMcpServers,
+        }),
+      );
+      if (!identifier(session?.sessionId)) throw new Error("version_incompatible");
+      sessionId = session.sessionId;
+      assertCurrent();
+    }
 
     const selectedModel = typeof options.model === "string" ? options.model.trim() : "";
     if (selectedModel && selectedModel !== "default") {
@@ -583,7 +673,7 @@ export async function runAgyAcpTurn(options: AgyAcpTurnOptions): Promise<AgyAcpT
     if (promptResult?.stopReason !== "end_turn" || pendingTools.size > 0 || !text.trim()) {
       throw new Error("runtime_failed");
     }
-    return { ok: true, text, sessionId, agentVersion, authMethods, timedOut: false };
+    return { ok: true, text, sessionId, sessionResumed, agentVersion, authMethods, timedOut: false };
   } catch (error) {
     const typed =
       error instanceof ExternalJsonlRpcRequestError || error instanceof ExternalJsonlRpcTransportError ? error : null;

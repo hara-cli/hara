@@ -3,20 +3,28 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ComputerConnectionStore, verifyComputerConnection, type ComputerLeaseStatus } from "./connection.js";
 import { probeComputerRuntimes } from "./connector.js";
-import { COMPUTER_RUNTIME_IDS, redactOutboundPayload, runtimeRows, type ComputerRuntime } from "./protocol.js";
+import { COMPUTER_RUNTIME_IDS, redactOutboundPayload, runtimeRows, type ComputerAuthState, type ComputerRuntime } from "./protocol.js";
 
-type ComputerStatus = {
+export type ComputerStatus = {
   deviceId: string | null;
   realmId: string | null;
   region: "CN" | "GLOBAL" | null;
   credential: "missing" | "verified" | "unverified";
+  connectionState: "never_configured" | "configured_offline" | "credential_unusable";
+  nextStep: string;
   lease: ComputerLeaseStatus["lease"];
   workspace: ComputerLeaseStatus["workspace"];
   requestedMaxTier?: ComputerLeaseStatus["requestedMaxTier"];
   online: "unverified";
   execution: "not_enabled";
-  runtimes: { runtimeId: typeof COMPUTER_RUNTIME_IDS[number]; state: "detected" | "unverified";
-    version: string | null; authentication: "unverified" }[];
+  runtimes: {
+    runtimeId: typeof COMPUTER_RUNTIME_IDS[number];
+    state: "detected" | "unverified";
+    version: string | null;
+    authentication: "unverified";
+    authState: ComputerAuthState;
+    authReason: string;
+  }[];
 };
 
 /** A temporary HOME for the existing version-only discovery. Never use the
@@ -58,17 +66,50 @@ export async function readComputerStatus(input: {
   else if (input.store?.snapshot()) throw new Error("COMPUTER_CONNECTION_CHANGED");
   if (record && record.expiresAt <= Date.now()) credential = "unverified";
   const lease = input.store?.leaseStatus() ?? { lease: "absent" as const, workspace: "none" as const };
+  const connectionState: ComputerStatus["connectionState"] = !record
+    ? "never_configured"
+    : credential === "verified"
+      ? "configured_offline"
+      : "credential_unusable";
+  const nextStep = connectionState === "never_configured"
+    ? "Run hara computer connect to enroll this computer."
+    : connectionState === "configured_offline"
+      ? "Run hara computer start to connect to your cloud workspace."
+      : "Credential expired, revoked, or unusable. Run hara computer connect to re-enroll.";
+  const privateValues = record ? [record.deviceCredential, record.privateKeyPkcs8] : [];
   return {
-    deviceId: record?.deviceId ?? null, realmId: record?.realmId ?? null, region: record?.region ?? null,
-    credential, ...lease, online: "unverified", execution: "not_enabled",
+    deviceId: record?.deviceId ?? null,
+    realmId: record?.realmId ?? null,
+    region: record?.region ?? null,
+    credential,
+    connectionState,
+    nextStep,
+    ...lease,
+    online: "unverified",
+    execution: "not_enabled",
     runtimes: COMPUTER_RUNTIME_IDS.map(runtimeId => {
       const row = detected.find(candidate => candidate.runtimeId === runtimeId);
       // Do not show the native command's arbitrary version banner or any
       // credential substring. A non-canonical version is simply unknown.
-      const version = row && redactOutboundPayload(row.version, process.env,
-        record ? [record.deviceCredential, record.privateKeyPkcs8] : []);
-      return { runtimeId, state: row ? "detected" : "unverified", authentication: "unverified",
-        version: typeof version === "string" && /^v?\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(version) ? version : null };
+      const version = row && redactOutboundPayload(row.version, process.env, privateValues);
+      const authState: ComputerAuthState = row
+        ? (row.authState ?? (row.ready ? "ready" : "unknown"))
+        : "not_installed";
+      const rawReason = row?.authReason
+        ?? (authState === "not_installed"
+          ? "CLI binary not detected on this computer"
+          : authState === "ready"
+            ? "Verified ready"
+            : "Installed; login state unverified");
+      const safeReason = redactOutboundPayload(rawReason, process.env, privateValues);
+      return {
+        runtimeId,
+        state: row ? "detected" : "unverified",
+        authentication: "unverified",
+        authState,
+        authReason: typeof safeReason === "string" ? safeReason.slice(0, 160) : "Status unverified",
+        version: typeof version === "string" && /^v?\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(version) ? version : null,
+      };
     }),
   };
 }
