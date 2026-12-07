@@ -18,6 +18,12 @@ export interface PrepareComputerWorkspaceHostOptions {
   readonly configureSynthetic?: boolean;
 }
 
+export interface RegisteredComputerRuntime {
+  readonly runtimeId: "agy" | "claude" | "codex";
+  readonly version: string;
+  readonly fingerprint: string;
+}
+
 export interface PreparedComputerWorkspaceHost {
   assertCurrent(): void;
   close(): Promise<void>;
@@ -25,6 +31,8 @@ export interface PreparedComputerWorkspaceHost {
   readonly turnExecutor?: ComputerTurnExecutor;
   /** Canonical local workspace root; only exposed when allowRemoteExecution=true. */
   readonly workspaceRoot?: string;
+  /** Tier-1 native runtimes verified by SHA-256 and registered into this transient Host. */
+  readonly registeredRuntimes?: readonly RegisteredComputerRuntime[];
 }
 
 /** Prepare a Host namespace for the local operator's explicit selection.
@@ -81,12 +89,63 @@ export async function prepareComputerWorkspaceHost(
     if (closing) throw new Error("COMPUTER_WORKSPACE_CHANGED");
     state.assertCurrent();
   };
+
+  let initialWorkspace: { readonly workspaceId: string; readonly agentId: string } | undefined;
+  let registeredRuntimes: readonly RegisteredComputerRuntime[] | undefined;
+
+  if (options.allowRemoteExecution === true && options.maxTier && !options.configureSynthetic) {
+    const clientId = "computer-connector";
+    const TIER1_NATIVE_IDS = new Set<RegisteredComputerRuntime["runtimeId"]>(["agy", "claude", "codex"]);
+    const SHA256_HEX = /^[a-f0-9]{64}$/i;
+    try {
+      assertCurrent();
+      const existing = prepared.list();
+      const created = prepared.createWorkspace("Computer Workspace", existing.revision, true);
+      prepared.select(clientId, created.workspaceId, prepared.list().revision);
+      prepared.setLiveTraceCapability(clientId, true);
+      await prepared.detectRuntimes(created.workspaceId);
+      assertCurrent();
+      const snap = prepared.snapshot(created.workspaceId, created.selectedAgentId, clientId);
+      const registered: RegisteredComputerRuntime[] = [];
+      for (const opt of snap.runtimes.options) {
+        if (
+          !TIER1_NATIVE_IDS.has(opt.runtimeId as RegisteredComputerRuntime["runtimeId"])
+          || opt.state !== "detected"
+          || typeof opt.fingerprint !== "string"
+          || !SHA256_HEX.test(opt.fingerprint)
+          || typeof opt.version !== "string"
+        ) {
+          continue;
+        }
+        try {
+          prepared.registerLocalRuntime(created.workspaceId, opt.runtimeId, opt.fingerprint, "host");
+          registered.push({
+            runtimeId: opt.runtimeId as RegisteredComputerRuntime["runtimeId"],
+            version: opt.version,
+            fingerprint: opt.fingerprint,
+          });
+        } catch {
+          // Any binary drift or verification failure fails closed for that runtime.
+        }
+      }
+      initialWorkspace = { workspaceId: created.workspaceId, agentId: created.selectedAgentId };
+      registeredRuntimes = Object.freeze(registered);
+    } catch {
+      try {
+        await prepared.close();
+        state.retire();
+      } catch { throw new Error("COMPUTER_WORKSPACE_EXIT_UNCONFIRMED"); }
+      throw new Error("COMPUTER_WORKSPACE_UNAVAILABLE");
+    }
+  }
+
   const turnExecutor = options.allowRemoteExecution === true && options.maxTier
     ? createLocalHostTurnExecutor({
       host: prepared,
       maxTier: options.maxTier,
       assertCurrent,
       workspaceRoot: selection.path,
+      ...(initialWorkspace ? { initialWorkspace } : {}),
       configureSynthetic: options.configureSynthetic,
       onHostTrace: listener => {
         traceListeners.add(listener);
@@ -109,5 +168,6 @@ export async function prepareComputerWorkspaceHost(
       } catch { throw new Error("COMPUTER_WORKSPACE_EXIT_UNCONFIRMED"); }
     })(),
     ...(turnExecutor ? { turnExecutor, workspaceRoot: selection.path } : {}),
+    ...(registeredRuntimes ? { registeredRuntimes } : {}),
   };
 }

@@ -184,6 +184,11 @@ export async function mainComputerCli(args: string[]): Promise<void> {
       abort.signal.throwIfAborted();
       if (allowRemoteExecution && start.requestedMaxTier) {
         console.log("Local Workspace selected with controlled remote execution (max tier: " + start.requestedMaxTier + ").");
+        const regs = workspace.registeredRuntimes ?? [];
+        const summary = regs.length > 0
+          ? regs.map(r => `${r.runtimeId}@${r.version} (sha256:${r.fingerprint.slice(0, 12)})`).join(", ")
+          : "pi (built-in only)";
+        console.log("Verified local runtimes: " + summary);
       } else {
         console.log("Local Workspace selected. Remote execution remains disabled.");
       }

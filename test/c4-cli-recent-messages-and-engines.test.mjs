@@ -14,6 +14,8 @@ import {
   createLocalHostTurnExecutor,
   resolveHostRuntimeId,
 } from "../dist/computer/turn-executor.js";
+import { ComputerConnectionStore } from "../dist/computer/connection.js";
+import { prepareComputerWorkspaceHost } from "../dist/computer/workspace-host.js";
 import { LocalWorkspaceHost } from "../dist/workspace/local-host.js";
 
 const sha256 = (value) => createHash("sha256").update(value, "utf8").digest("hex");
@@ -235,4 +237,52 @@ test("C4-1B: 4-engine runtime routing, controlled recentMessages + attachedPaths
   const serializedHistory = JSON.stringify(snap.conversation.history);
   assert.equal(serializedHistory.includes("請確認 C4 範圍是否完整"), true);
   assert.equal(serializedHistory.includes("Ship C4 cleanly."), true);
+});
+
+test("C4-1B-r2: prepareComputerWorkspaceHost registers verified SHA-256 Tier-1 runtimes ONLY when allowRemoteExecution=true", async (t) => {
+  const homeDir = makeTempDir("hara-c4-reg-home-");
+  const projectDir = makeTempDir("hara-c4-reg-proj-");
+  t.after(() => {
+    rmSync(homeDir, { recursive: true, force: true });
+    rmSync(projectDir, { recursive: true, force: true });
+  });
+
+  const store = new ComputerConnectionStore(homeDir);
+  const selection = store.selectWorkspace(projectDir);
+
+  // 1. Default (allowRemoteExecution=false): zero registration, zero turnExecutor
+  {
+    const lease = store.acquireRunLease(selection);
+    const prepared = await prepareComputerWorkspaceHost(store, selection, lease);
+    try {
+      assert.equal(prepared.turnExecutor, undefined);
+      assert.equal(prepared.registeredRuntimes, undefined);
+      assert.equal(prepared.workspaceRoot, undefined);
+    } finally {
+      await prepared.close();
+      lease();
+    }
+  }
+
+  // 2. Explicit allowRemoteExecution=true + maxTier="controlled": detects & registers only SHA-256 verified Tier-1 runtimes
+  {
+    const lease = store.acquireRunLease(selection, "controlled");
+    const prepared = await prepareComputerWorkspaceHost(store, selection, lease, {
+      allowRemoteExecution: true,
+      maxTier: "controlled",
+    });
+    try {
+      assert.ok(prepared.turnExecutor);
+      assert.equal(prepared.workspaceRoot, selection.path);
+      assert.ok(Array.isArray(prepared.registeredRuntimes));
+      for (const row of prepared.registeredRuntimes) {
+        assert.ok(["agy", "claude", "codex"].includes(row.runtimeId));
+        assert.match(row.fingerprint, /^[a-f0-9]{64}$/i);
+        assert.ok(row.version.length > 0);
+      }
+    } finally {
+      await prepared.close();
+      lease();
+    }
+  }
 });

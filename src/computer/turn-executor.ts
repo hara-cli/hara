@@ -153,6 +153,8 @@ export interface LocalHostTurnExecutorOptions {
   readonly maxTier: ComputerLocalMaxTier;
   readonly assertCurrent: () => void;
   readonly workspaceRoot?: string;
+  /** Optional pre-created isolated workspace (with verified Tier-1 local runtimes registered). */
+  readonly initialWorkspace?: Readonly<{ workspaceId: string; agentId: string }>;
   /** Optional synthetic setup for isolated integration tests only; never from remote frames. */
   readonly configureSynthetic?: boolean;
   /** Optional listener registration hooks bridged from LocalWorkspaceHost options. */
@@ -168,8 +170,8 @@ export interface LocalHostTurnExecutorOptions {
  */
 export function createLocalHostTurnExecutor(options: LocalHostTurnExecutorOptions): ComputerTurnExecutor {
   const clientId = "computer-connector";
-  let workspaceId: string | undefined;
-  let mainAgentId: string | undefined;
+  let workspaceId: string | undefined = options.initialWorkspace?.workspaceId;
+  let mainAgentId: string | undefined = options.initialWorkspace?.agentId;
   let executionQueue: Promise<void> = Promise.resolve();
 
   function ensureWorkspace(): { workspaceId: string; agentId: string } {
