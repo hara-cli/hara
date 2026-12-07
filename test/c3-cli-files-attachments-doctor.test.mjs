@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,6 +17,7 @@ import {
 } from "../dist/computer/workspace-files.js";
 import { ComputerConnectionStore } from "../dist/computer/connection.js";
 import { ComputerConnector } from "../dist/computer/connector.js";
+import { computerInboundFrame, computerOutboundFrame } from "../dist/computer/protocol.js";
 import { createLocalHostTurnExecutor } from "../dist/computer/turn-executor.js";
 import { formatComputerDoctorHuman, runComputerDoctor } from "../dist/computer/doctor.js";
 import { LocalWorkspaceHost } from "../dist/workspace/local-host.js";
@@ -56,19 +57,31 @@ test("C3-1B: workspace-files list/read/attachedPaths enforce boundaries, symlink
   const okAssert = () => {};
 
   // List root: hides .git, .env*, secret/credential/pem/key, symlinks; sorts dirs first
-  const listed = listWorkspaceFiles(root, "", okAssert);
-  assert.equal(listed.path, "");
-  assert.equal(listed.truncated, false);
-  const names = listed.entries.map(e => e.name);
-  assert.deepEqual(names, ["nested", "src", "bin.dat", "large.txt", "README.md"]);
+  const listed = listWorkspaceFiles(root, "", undefined, okAssert);
+  assert.deepEqual(listed, listWorkspaceFiles(root, undefined, undefined, okAssert));
+  assert.deepEqual(Object.keys(listed), ["entries"]);
+  assert.deepEqual(listed.entries.map(e => e.relativePath), ["nested", "src", "bin.dat", "large.txt", "README.md"]);
   assert.equal(listed.entries[0].kind, "dir");
   assert.equal(listed.entries[2].kind, "file");
+  for (const entry of listed.entries) {
+    const stat = lstatSync(join(root, entry.relativePath));
+    assert.deepEqual(entry, {
+      relativePath: entry.relativePath,
+      kind: stat.isDirectory() ? "dir" : "file",
+      sizeBytes: stat.isDirectory() ? 0 : stat.size,
+      modifiedAtMs: Math.trunc(stat.mtimeMs),
+    });
+  }
+  assert.deepEqual(listWorkspaceFiles(root, "src", 1, okAssert).entries.map(e => e.relativePath), ["src/index.ts"]);
 
   // Read normal UTF-8 file
   const readme = readWorkspaceFile(root, "README.md", undefined, okAssert);
-  assert.equal(readme.path, "README.md");
+  assert.equal(readme.relativePath, "README.md");
   assert.equal(readme.content, "Hello Hara\n");
   assert.equal(readme.truncated, false);
+  assert.deepEqual(readWorkspaceFile(root, "README.md", 4, okAssert), {
+    relativePath: "README.md", content: "Hell", truncated: true, sizeBytes: 11,
+  });
 
   // Read large file clamps to 64 KiB
   const large = readWorkspaceFile(root, "large.txt", undefined, okAssert);
@@ -96,6 +109,62 @@ test("C3-1B: workspace-files list/read/attachedPaths enforce boundaries, symlink
   assert.throws(() => validateAttachedPaths(root, new Array(9).fill("README.md"), okAssert), (e) => e instanceof WorkspaceFileError && e.code === "COMPUTER_ATTACHMENT_INVALID");
 });
 
+test("C3 §B strict files DTO accepts only relativePath, bounded limits and complete entry metadata", () => {
+  const base = { protocolVersion: 1, requestId: randomUUID() };
+  const realmId = randomUUID();
+  const list = { ...base, type: "workspace.files.list", realmId };
+  const read = { ...base, type: "workspace.files.read", realmId, relativePath: "docs/fixture.md" };
+  for (const frame of [
+    list, { ...list, relativePath: "" }, { ...list, relativePath: "docs", maxEntries: 1 },
+    { ...list, maxEntries: 200 }, read, { ...read, maxBytes: 1 }, { ...read, maxBytes: 65536 },
+  ]) assert.equal(computerInboundFrame.safeParse(frame).success, true);
+  for (const frame of [
+    { ...list, path: "" }, { ...list, relativePath: null }, { ...list, relativePath: "x".repeat(261) },
+    ...[0, -1, 201, 1.5, "100", Number.MAX_SAFE_INTEGER + 1].map(maxEntries => ({ ...list, maxEntries })),
+    { ...read, relativePath: undefined, path: "docs/fixture.md" }, { ...read, relativePath: "" },
+    ...[0, 65537, 1.5, "64"].map(maxBytes => ({ ...read, maxBytes })),
+    { ...read, maxEntries: 1 },
+  ]) assert.equal(computerInboundFrame.safeParse(frame).success, false);
+
+  const entry = { relativePath: "docs/fixture.md", kind: "file", sizeBytes: 17, modifiedAtMs: 123456789 };
+  const listed = { ...base, type: "workspace.files.list_result", entries: [entry] };
+  const result = { ...base, type: "workspace.files.read_result", relativePath: entry.relativePath,
+    content: "fixture", truncated: false, sizeBytes: entry.sizeBytes };
+  for (const frame of [listed, { ...listed, entries: [] }, result]) {
+    assert.equal(computerOutboundFrame.safeParse(frame).success, true);
+  }
+  for (const frame of [
+    { ...listed, path: "", truncated: false },
+    { ...listed, entries: [{ ...entry, name: "fixture.md" }] },
+    { ...listed, entries: [{ ...entry, relativePath: undefined, path: entry.relativePath }] },
+    { ...listed, entries: [{ ...entry, modifiedAtMs: undefined }] },
+    { ...listed, entries: [{ ...entry, sizeBytes: undefined }] },
+    { ...listed, entries: [{ ...entry, modifiedAtMs: -1 }] },
+    { ...listed, entries: [{ ...entry, modifiedAtMs: 1.5 }] },
+    { ...listed, entries: Array(201).fill(entry) },
+    { ...result, relativePath: undefined, path: entry.relativePath },
+    { ...result, relativePath: "" },
+  ]) assert.equal(computerOutboundFrame.safeParse(frame).success, false);
+});
+
+test("C3 §B list defaults to 100 entries, honours 1..200 and preserves filtering", t => {
+  const root = makeTempDir("hara-c3-files-limit-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (let i = 0; i < 205; i++) writeFileSync(join(root, "note-" + String(i).padStart(3, "0") + ".txt"), "fixture");
+  writeFileSync(join(root, ".env"), "private fixture");
+  const assertCurrent = () => {};
+  const all = listWorkspaceFiles(root, "", 200, assertCurrent).entries;
+  assert.equal(all.length, 200);
+  assert.equal(all[0].relativePath, "note-000.txt");
+  assert.equal(all.at(-1).relativePath, "note-199.txt");
+  assert.deepEqual(listWorkspaceFiles(root, undefined, undefined, assertCurrent).entries, all.slice(0, 100));
+  assert.deepEqual(listWorkspaceFiles(root, "", 1, assertCurrent).entries, all.slice(0, 1));
+  for (const maxEntries of [0, 201, 1.5, NaN]) {
+    assert.throws(() => listWorkspaceFiles(root, "", maxEntries, assertCurrent),
+      error => error instanceof WorkspaceFileError && error.code === "COMPUTER_FILE_PATH_INVALID");
+  }
+});
+
 test("C3-1B: ComputerConnector WSS workspace.files.* (redacted/unconfigured/negative) and turn.dispatch attachedPaths", async (t) => {
   const wsRoot = makeTempDir("hara-c3-conn-ws-");
   const hostStateRoot = makeTempDir("hara-c3-host-state-");
@@ -107,6 +176,7 @@ test("C3-1B: ComputerConnector WSS workspace.files.* (redacted/unconfigured/nega
   mkdirSync(join(wsRoot, "src"));
   writeFileSync(join(wsRoot, "src", "hello.ts"), "const token = 'LTAI5tSecretKeyValue123456';\nexport const ok = true;\n", "utf8");
   writeFileSync(join(wsRoot, ".env"), "TOP_SECRET=xyz\n", "utf8");
+  writeFileSync(join(wsRoot, "notes.txt"), "fixture", "utf8");
 
   // Prepare Collab mock JWKS + WSS
   const collabKeys = await generateKeyPair("ES256", { extractable: true });
@@ -219,7 +289,7 @@ test("C3-1B: ComputerConnector WSS workspace.files.* (redacted/unconfigured/nega
         received.push(msg);
         if (msg.type === "computer.hello") {
           ws.send(JSON.stringify({ protocolVersion: 1, type: "computer.welcome", computerId, heartbeatIntervalMs: 25_000, pendingTurns: [] }));
-          ws.send(JSON.stringify({ protocolVersion: 1, type: "workspace.files.list", requestId: reqId, realmId, path: "" }));
+          ws.send(JSON.stringify({ protocolVersion: 1, type: "workspace.files.list", requestId: reqId, realmId }));
         } else if (msg.type === "workspace.files.error") {
           abort.abort();
         }
@@ -270,9 +340,9 @@ test("C3-1B: ComputerConnector WSS workspace.files.* (redacted/unconfigured/nega
         received.push(msg);
         if (msg.type === "computer.hello") {
           ws.send(JSON.stringify({ protocolVersion: 1, type: "computer.welcome", computerId, heartbeatIntervalMs: 25_000, pendingTurns: [] }));
-          ws.send(JSON.stringify({ protocolVersion: 1, type: "workspace.files.list", requestId: listReqId, realmId, path: "" }));
-          ws.send(JSON.stringify({ protocolVersion: 1, type: "workspace.files.read", requestId: readReqId, realmId, path: "src/hello.ts" }));
-          ws.send(JSON.stringify({ protocolVersion: 1, type: "workspace.files.read", requestId: badReadReqId, realmId, path: ".env" }));
+          ws.send(JSON.stringify({ protocolVersion: 1, type: "workspace.files.list", requestId: listReqId, realmId, relativePath: "", maxEntries: 1 }));
+          ws.send(JSON.stringify({ protocolVersion: 1, type: "workspace.files.read", requestId: readReqId, realmId, relativePath: "src/hello.ts" }));
+          ws.send(JSON.stringify({ protocolVersion: 1, type: "workspace.files.read", requestId: badReadReqId, realmId, relativePath: ".env" }));
           ws.send(JSON.stringify({
             protocolVersion: 1, type: "turn.dispatch", turnRunId: badTurnId, realmId, channelId,
             channelKind: "PUBLIC", triggerMessageId: randomUUID(), agentId, runtimeId: "pi",
@@ -312,11 +382,14 @@ test("C3-1B: ComputerConnector WSS workspace.files.* (redacted/unconfigured/nega
 
     const listRes = received.find(f => f.type === "workspace.files.list_result" && f.requestId === listReqId);
     assert.ok(listRes);
-    assert.deepEqual(listRes.entries.map(e => e.name), ["src"]);
+    assert.deepEqual(Object.keys(listRes).sort(), ["entries", "protocolVersion", "requestId", "type"]);
+    assert.deepEqual(listRes.entries, [{ relativePath: "src", kind: "dir", sizeBytes: 0,
+      modifiedAtMs: Math.trunc(lstatSync(join(wsRoot, "src")).mtimeMs) }]);
 
     const readRes = received.find(f => f.type === "workspace.files.read_result" && f.requestId === readReqId);
     assert.ok(readRes);
-    assert.equal(readRes.path, "src/hello.ts");
+    assert.equal(readRes.relativePath, "src/hello.ts");
+    assert.deepEqual(Object.keys(readRes).sort(), ["content", "protocolVersion", "relativePath", "requestId", "sizeBytes", "truncated", "type"]);
     assert.equal(readRes.content.includes("LTAI5tSecretKeyValue123456"), false, "secret must be redacted");
     assert.equal(readRes.content.includes("***"), true);
 

@@ -691,22 +691,20 @@ export class ComputerConnector {
             const assertLocal = this.assertLocalCurrent;
             try {
               if (frame.type === "workspace.files.list") {
-                const listed = listWorkspaceFiles(this.workspaceRoot, frame.path, assertLocal);
+                const listed = listWorkspaceFiles(this.workspaceRoot, frame.relativePath, frame.maxEntries, assertLocal);
                 sendApplication({
                   protocolVersion: 1,
                   type: "workspace.files.list_result",
                   requestId: frame.requestId,
-                  path: listed.path,
                   entries: [...listed.entries],
-                  truncated: listed.truncated,
                 });
               } else {
-                const file = readWorkspaceFile(this.workspaceRoot, frame.path, frame.maxBytes, assertLocal);
+                const file = readWorkspaceFile(this.workspaceRoot, frame.relativePath, frame.maxBytes, assertLocal);
                 sendApplication({
                   protocolVersion: 1,
                   type: "workspace.files.read_result",
                   requestId: frame.requestId,
-                  path: file.path,
+                  relativePath: file.relativePath,
                   content: file.content,
                   truncated: file.truncated,
                   sizeBytes: file.sizeBytes,

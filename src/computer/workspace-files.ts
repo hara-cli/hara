@@ -3,6 +3,7 @@ import { join, posix, sep } from "node:path";
 
 export const WORKSPACE_FILE_MAX_BYTES = 65_536;
 export const WORKSPACE_LIST_MAX_ENTRIES = 200;
+export const WORKSPACE_LIST_DEFAULT_ENTRIES = 100;
 export const MAX_ATTACHED_PATHS = 8;
 
 export type WorkspaceFileErrorCode =
@@ -24,20 +25,18 @@ export class WorkspaceFileError extends Error {
 }
 
 export interface WorkspaceFileEntry {
-  readonly name: string;
-  readonly path: string;
+  readonly relativePath: string;
   readonly kind: "file" | "dir";
-  readonly sizeBytes?: number;
+  readonly sizeBytes: number;
+  readonly modifiedAtMs: number;
 }
 
 export interface WorkspaceFileListResult {
-  readonly path: string;
   readonly entries: readonly WorkspaceFileEntry[];
-  readonly truncated: boolean;
 }
 
 export interface WorkspaceFileReadResult {
-  readonly path: string;
+  readonly relativePath: string;
   readonly content: string;
   readonly truncated: boolean;
   readonly sizeBytes: number;
@@ -155,6 +154,7 @@ function resolveCanonicalSafePath(
 export function listWorkspaceFiles(
   workspaceRoot: string,
   relativeDir: string | undefined,
+  maxEntries: number | undefined,
   assertCurrent: () => void,
 ): WorkspaceFileListResult {
   try { assertCurrent(); } catch { throw new WorkspaceFileError("COMPUTER_WORKSPACE_CHANGED", "Local workspace identity changed."); }
@@ -167,6 +167,10 @@ export function listWorkspaceFiles(
   if (!resolved.stat.isDirectory()) {
     throw new WorkspaceFileError("COMPUTER_FILE_PATH_INVALID", "Requested path is not a directory.");
   }
+  const limit = maxEntries ?? WORKSPACE_LIST_DEFAULT_ENTRIES;
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > WORKSPACE_LIST_MAX_ENTRIES) {
+    throw new WorkspaceFileError("COMPUTER_FILE_PATH_INVALID", "Workspace entry limit is invalid.");
+  }
 
   const rawEntries = readdirSync(resolved.absolutePath, { withFileTypes: true });
   const visible: WorkspaceFileEntry[] = [];
@@ -176,33 +180,28 @@ export function listWorkspaceFiles(
     if (/[\u0000-\u001f\u007f]/u.test(entry.name) || entry.name.length > 160) continue;
     const entryPath = resolved.relativePath ? posix.join(resolved.relativePath, entry.name) : entry.name;
     if (entryPath.length > 260) continue;
-    if (entry.isDirectory()) {
-      visible.push({ name: entry.name, path: entryPath, kind: "dir" });
-    } else if (entry.isFile()) {
-      let sizeBytes: number | undefined;
-      try {
-        const st = lstatSync(join(resolved.absolutePath, entry.name));
-        if (st.isSymbolicLink() || !st.isFile()) continue;
-        sizeBytes = st.size;
-      } catch {
-        continue;
-      }
-      visible.push({ name: entry.name, path: entryPath, kind: "file", sizeBytes });
-    }
+    const kind = entry.isDirectory() ? "dir" : entry.isFile() ? "file" : null;
+    if (!kind) continue;
+    try {
+      // Recheck the entry's real type without following a link. The DTO
+      // carries metadata only; no new file content is opened for listing.
+      const st = lstatSync(join(resolved.absolutePath, entry.name));
+      if (st.isSymbolicLink() || (kind === "dir" ? !st.isDirectory() : !st.isFile())) continue;
+      const sizeBytes = kind === "dir" ? 0 : st.size;
+      const modifiedAtMs = Math.trunc(st.mtimeMs);
+      if (!Number.isSafeInteger(sizeBytes) || sizeBytes < 0
+        || !Number.isSafeInteger(modifiedAtMs) || modifiedAtMs < 0) continue;
+      visible.push({ relativePath: entryPath, kind, sizeBytes, modifiedAtMs });
+    } catch { continue; }
   }
 
   visible.sort((a, b) => {
     if (a.kind !== b.kind) return a.kind === "dir" ? -1 : 1;
-    return a.name.localeCompare(b.name);
+    return posix.basename(a.relativePath).localeCompare(posix.basename(b.relativePath));
   });
 
   try { assertCurrent(); } catch { throw new WorkspaceFileError("COMPUTER_WORKSPACE_CHANGED", "Local workspace identity changed."); }
-  const truncated = visible.length > WORKSPACE_LIST_MAX_ENTRIES;
-  return {
-    path: resolved.relativePath,
-    entries: truncated ? visible.slice(0, WORKSPACE_LIST_MAX_ENTRIES) : visible,
-    truncated,
-  };
+  return { entries: visible.slice(0, limit) };
 }
 
 export function readWorkspaceFile(
@@ -247,7 +246,7 @@ export function readWorkspaceFile(
 
   try { assertCurrent(); } catch { throw new WorkspaceFileError("COMPUTER_WORKSPACE_CHANGED", "Local workspace identity changed."); }
   return {
-    path: resolved.relativePath,
+    relativePath: resolved.relativePath,
     content,
     truncated,
     sizeBytes: resolved.stat.size,

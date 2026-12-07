@@ -62,16 +62,14 @@ export const computerOutboundFrame = z.discriminatedUnion("type", [
     errorCode: z.string().regex(/^[A-Z][A-Z0-9_]{0,79}$/), safeMessage: summary,
     cancelled: z.boolean().optional(), receipt: receipt.optional() }).strict(),
   z.object({ ...hdr, type: z.literal("workspace.files.list_result"), requestId: uuid,
-    path: z.string().max(260),
     entries: z.array(z.object({
-      name: short,
-      path: z.string().min(1).max(260),
+      relativePath: z.string().min(1).max(260),
       kind: z.enum(["file", "dir"]),
-      sizeBytes: safeInt.optional(),
-    }).strict()).max(200),
-    truncated: z.boolean() }).strict(),
+      sizeBytes: safeInt,
+      modifiedAtMs: safeInt,
+    }).strict()).max(200) }).strict(),
   z.object({ ...hdr, type: z.literal("workspace.files.read_result"), requestId: uuid,
-    path: z.string().min(1).max(260),
+    relativePath: z.string().min(1).max(260),
     content: z.string().max(65_536),
     truncated: z.boolean(),
     sizeBytes: safeInt }).strict(),
@@ -102,9 +100,9 @@ export const computerInboundFrame = z.discriminatedUnion("type", [
     decision: z.enum(["APPROVE", "DECLINE"]), decidedByPrincipalId: principal,
     decidedAt: z.string().datetime(), signature: z.string().min(1).max(16_384) }).strict(),
   z.object({ ...hdr, type: z.literal("workspace.files.list"), requestId: uuid, realmId: uuid,
-    path: z.string().max(260).optional() }).strict(),
+    relativePath: z.string().max(260).optional(), maxEntries: safeInt.min(1).max(200).optional() }).strict(),
   z.object({ ...hdr, type: z.literal("workspace.files.read"), requestId: uuid, realmId: uuid,
-    path: z.string().min(1).max(260), maxBytes: safeInt.positive().max(65_536).optional() }).strict(),
+    relativePath: z.string().min(1).max(260), maxBytes: safeInt.min(1).max(65_536).optional() }).strict(),
 ]);
 
 export type ComputerInboundFrame = z.infer<typeof computerInboundFrame>;
