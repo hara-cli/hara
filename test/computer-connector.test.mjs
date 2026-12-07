@@ -617,12 +617,14 @@ test("C1 mock WSS: an explicit local Host selection is not an execution grant; v
     channelId: randomUUID(), channelKind: "DM", triggerMessageId: randomUUID(), agentId: randomUUID(),
     runtimeId: "agy", model: "default", permissionTier: "CONTROLLED", actorPrincipalId: "human:fixture",
     audienceFloor: { realmId: record.realmId, principalIds: ["human:fixture"], signedToken: "" },
-    prompt: "UNADMITTED_REMOTE_TEXT", recentMessages: [{ content: "UNADMITTED_HISTORY" }] };
+    prompt: "UNADMITTED_REMOTE_TEXT", recentMessages: [{ messageId: randomUUID(), authorKind: "HUMAN", authorName: "Fixture", body: "UNADMITTED_HISTORY", createdAt: new Date().toISOString() }] };
   const now = Math.floor(Date.now() / 1000);
+  const recentHash = hash(frame.recentMessages.map(m => [m.messageId, m.authorKind, m.authorName, m.body, m.createdAt].join("\u001f")).join("\n"));
   frame.audienceFloor.signedToken = await new SignJWT({
     hara_region: record.region, realm_id: record.realmId, channel_id: frame.channelId, channel_kind: frame.channelKind,
     computer_id: computerId, actor_principal_id: frame.actorPrincipalId, permission_tier: frame.permissionTier,
     audience_principals_sha256: hash(frame.audienceFloor.principalIds.join("\n")),
+    recent_messages_sha256: recentHash,
   }).setProtectedHeader({ alg: "ES256", typ: "hara-audience-floor+jwt", kid: dispatch.jwk.kid })
     .setIssuer(origin).setAudience("hara-computer-turn").setSubject(frame.agentId).setJti(frame.turnRunId)
     .setIssuedAt(now).setExpirationTime(now + 300).sign(dispatch.privateKey);
@@ -672,12 +674,14 @@ async function signedCeilingFixture(record, origin, computerId, dispatch, tier, 
     channelId: randomUUID(), channelKind: "DM", triggerMessageId: randomUUID(), agentId: randomUUID(),
     runtimeId: "agy", model: "default", permissionTier: tier, actorPrincipalId: "human:fixture",
     audienceFloor: { realmId: record.realmId, principalIds: ["human:fixture"], signedToken: "" },
-    prompt: "PRIVATE_REMOTE_TEXT_SENTINEL", recentMessages: [{ content: "PRIVATE_REMOTE_HISTORY_SENTINEL" }] };
+    prompt: "PRIVATE_REMOTE_TEXT_SENTINEL", recentMessages: [{ messageId: randomUUID(), authorKind: "HUMAN", authorName: "Fixture", body: "PRIVATE_REMOTE_HISTORY_SENTINEL", createdAt: new Date().toISOString() }] };
   const now = Math.floor(Date.now() / 1000);
+  const recentHash = hash(frame.recentMessages.map(m => [m.messageId, m.authorKind, m.authorName, m.body, m.createdAt].join("\u001f")).join("\n"));
   frame.audienceFloor.signedToken = await new SignJWT({
     hara_region: record.region, realm_id: record.realmId, channel_id: frame.channelId, channel_kind: frame.channelKind,
     computer_id: computerId, actor_principal_id: frame.actorPrincipalId, permission_tier: frame.permissionTier,
     audience_principals_sha256: hash(frame.audienceFloor.principalIds.join("\n")),
+    recent_messages_sha256: recentHash,
   }).setProtectedHeader({ alg: "ES256", typ: "hara-audience-floor+jwt", kid: dispatch.jwk.kid })
     .setIssuer(origin).setAudience("hara-computer-turn").setSubject(frame.agentId).setJti(frame.turnRunId)
     .setIssuedAt(now).setExpirationTime(now + 300).sign(signingKey);

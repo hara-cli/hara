@@ -4,7 +4,7 @@ import type { AgentRuntimeId } from "../agent-runtime/bindings.js";
 import type { RuntimePermissionTier } from "../agent-runtime/execution-policy.js";
 import type { ComputerLocalMaxTier } from "./local-authority.js";
 import type { ComputerDispatchFrame, ComputerOutboundFrame } from "./protocol.js";
-import { validateAttachedPaths, WorkspaceFileError } from "./workspace-files.js";
+import { readWorkspaceFile, validateAttachedPaths, WorkspaceFileError } from "./workspace-files.js";
 
 export type ComputerTurnReceipt = Extract<ComputerOutboundFrame, { type: "turn.completed" }>["receipt"];
 
@@ -61,8 +61,61 @@ export function resolveEffectiveLocalTier(
   return "controlled";
 }
 
-function toHostRuntimeId(runtimeId: ComputerDispatchFrame["runtimeId"]): AgentRuntimeId {
+export function resolveHostRuntimeId(runtimeId: ComputerDispatchFrame["runtimeId"]): AgentRuntimeId {
   return runtimeId === "claude-code" ? "claude" : runtimeId;
+}
+
+const MAX_ATTACHMENT_INLINE_BYTES = 16_384;
+const MAX_TOTAL_ATTACHMENT_INLINE_BYTES = 32_768;
+
+/**
+ * Safely assembles verified channel recentMessages (group chat / DM history)
+ * and read-only attachedPaths content into a bounded, source-labelled prompt
+ * with clear untrusted-data boundaries to resist prompt injection.
+ */
+export function buildControlledTurnPrompt(input: Readonly<{
+  dispatch: ComputerDispatchFrame;
+  validatedAttachedPaths: readonly string[];
+  workspaceRoot?: string;
+  assertCurrent: () => void;
+}>): string {
+  const sections: string[] = [];
+
+  if (input.dispatch.recentMessages.length > 0) {
+    const historyLines = input.dispatch.recentMessages.map(message =>
+      `[${message.createdAt}] [${message.authorKind}: ${message.authorName}]: ${message.body}`,
+    );
+    sections.push(
+      "<channel_context source=\"verified_collab_history\" trust=\"conversation_data\">\n"
+      + historyLines.join("\n")
+      + "\n</channel_context>",
+    );
+  }
+
+  if (input.validatedAttachedPaths.length > 0) {
+    sections.push(`[Attached workspace files: ${input.validatedAttachedPaths.join(", ")}]`);
+    if (input.workspaceRoot) {
+      let remaining = MAX_TOTAL_ATTACHMENT_INLINE_BYTES;
+      for (const relPath of input.validatedAttachedPaths) {
+        if (remaining <= 0) break;
+        const cap = Math.min(MAX_ATTACHMENT_INLINE_BYTES, remaining);
+        const file = readWorkspaceFile(input.workspaceRoot, relPath, cap, input.assertCurrent);
+        remaining -= Buffer.byteLength(file.content, "utf8");
+        const truncatedAttr = file.truncated ? " truncated=\"true\"" : "";
+        sections.push(
+          `<attached_workspace_file path="${relPath}"${truncatedAttr}>\n`
+          + file.content
+          + "\n</attached_workspace_file>",
+        );
+      }
+    }
+  }
+
+  if (sections.length === 0) {
+    return input.dispatch.prompt;
+  }
+
+  return `${sections.join("\n\n")}\n\n<current_request>\n${input.dispatch.prompt}\n</current_request>`;
 }
 
 function toToolKind(name: string): ComputerTurnProgressEvent["toolKind"] {
@@ -169,12 +222,27 @@ export function createLocalHostTurnExecutor(options: LocalHostTurnExecutorOption
       }
     }
 
-    const effectivePrompt = validatedAttachedPaths.length > 0
-      ? `${dispatch.prompt}\n\n[Attached workspace files: ${validatedAttachedPaths.join(", ")}]`
-      : dispatch.prompt;
+    let effectivePrompt: string;
+    try {
+      effectivePrompt = buildControlledTurnPrompt({
+        dispatch,
+        validatedAttachedPaths,
+        workspaceRoot: options.workspaceRoot,
+        assertCurrent: options.assertCurrent,
+      });
+    } catch (error) {
+      if (error instanceof WorkspaceFileError && error.code === "COMPUTER_WORKSPACE_CHANGED") {
+        return { ok: false, errorCode: "COMPUTER_WORKSPACE_CHANGED", safeMessage: "Local workspace identity changed." };
+      }
+      return {
+        ok: false,
+        errorCode: "COMPUTER_ATTACHMENT_INVALID",
+        safeMessage: "One or more attached workspace files could not be read safely.",
+      };
+    }
 
     const { workspaceId: wsId, agentId } = ensureWorkspace();
-    const hostRuntimeId = toHostRuntimeId(dispatch.runtimeId);
+    const hostRuntimeId = resolveHostRuntimeId(dispatch.runtimeId);
 
     // Align agent runtime and strictly enforce effectiveTier <= maxTier.
     const beforeSnapshot = options.host.snapshot(wsId, agentId, clientId);

@@ -2,7 +2,7 @@
 // local files, providers, tools, or permissions. C0 has no execution bridge.
 import { createLocalJWKSet, decodeProtectedHeader, jwtVerify, type JWK } from "jose";
 import { z } from "zod";
-import { base64url, computerHttpOrigin, computerInboundFrame, computerRegion, sha256, uuid, type ComputerRegion } from "./protocol.js";
+import { base64url, computerHttpOrigin, computerInboundFrame, computerRegion, recentMessagesDigest, sha256, uuid, type ComputerRegion } from "./protocol.js";
 
 const JWKS_PATH = "/.well-known/hara-collab-jwks.json";
 const MAX_JWKS_BYTES = 64 * 1024;
@@ -158,8 +158,9 @@ export class CollabDispatchVerifier {
         computer_id: this.binding.computerId, actor_principal_id: frame.actorPrincipalId,
         permission_tier: frame.permissionTier, audience_principals_sha256: sha256(principalIds.join("\n")),
         // verify() requires the exact claim set, so the empty/omitted case
-        // also rejects any unexpected attached_paths_sha256 claim.
+        // also rejects any unexpected attached_paths_sha256 / recent_messages_sha256 claims.
         ...(attachedPaths.length ? { attached_paths_sha256: sha256(attachedPaths.join("\n")) } : {}),
+        ...(frame.recentMessages.length ? { recent_messages_sha256: recentMessagesDigest(frame.recentMessages) } : {}),
       }, signal);
     } catch { throw invalid(); }
   }

@@ -38,6 +38,18 @@ const receipt = z.object({
 }).strict();
 const summary = z.string().min(1).max(200).refine(value => !/[\u0000-\u001f\u007f]/u.test(value));
 
+export const recentMessageRow = z.object({
+  messageId: uuid,
+  authorKind: z.enum(["HUMAN", "AGENT"]),
+  authorName: z.string().min(1).max(64).refine(value => !/[\u0000-\u001f\u007f]/u.test(value)),
+  body: z.string().min(1).max(2000).refine(value => !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(value)),
+  createdAt: z.string().datetime(),
+}).strict();
+export type ComputerRecentMessage = z.infer<typeof recentMessageRow>;
+export const recentMessagesList = z.array(recentMessageRow).max(20).refine(
+  rows => rows.reduce((sum, row) => sum + row.authorName.length + row.body.length, 0) <= 16_384,
+);
+
 export const helloMetadata = z.object({ clientVersion: short, label: short, platform: computerPlatform, detectedRuntimes: runtimeRows }).strict();
 export const computerHello = z.object({
   ...hdr, type: z.literal("computer.hello"), deviceCredential: z.string().min(20).max(16_384),
@@ -93,7 +105,7 @@ export const computerInboundFrame = z.discriminatedUnion("type", [
     permissionTier: z.enum(["READ_ONLY", "CONTROLLED", "FULL_PROTECTED"]), actorPrincipalId: principal,
     audienceFloor: z.object({ realmId: uuid, principalIds: z.array(principal).min(1).max(128)
       .refine(ids => new Set(ids).size === ids.length), signedToken: z.string().min(1).max(16_384) }).strict(),
-    prompt: z.string().max(8192), recentMessages: z.array(z.unknown()).max(128),
+    prompt: z.string().max(8192), recentMessages: recentMessagesList,
     attachedPaths: z.array(z.string().min(1).max(260)).max(8).optional() }).strict(),
   z.object({ ...hdr, type: z.literal("turn.cancel"), turnRunId: uuid, requestedByPrincipalId: principal }).strict(),
   z.object({ ...hdr, type: z.literal("approval.resolved"), approvalId: uuid, turnRunId: uuid,
@@ -122,6 +134,14 @@ export type ComputerRegion = z.infer<typeof computerRegion>;
 export type ComputerPlatform = z.infer<typeof computerPlatform>;
 
 export const sha256 = (value: string): string => createHash("sha256").update(value, "utf8").digest("hex");
+
+export function recentMessagesDigest(messages: readonly ComputerRecentMessage[]): string {
+  return sha256(
+    messages
+      .map(message => [message.messageId, message.authorKind, message.authorName, message.body, message.createdAt].join("\u001f"))
+      .join("\n"),
+  );
+}
 
 export function computerAuthorizationProofPayload(action: "create" | "status" | "exchange", region: ComputerRegion,
   challengeId: string, secret: string, publicKeyThumbprint: string): Buffer {
