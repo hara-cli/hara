@@ -6,10 +6,10 @@ export const WORKSPACE_LIST_MAX_ENTRIES = 200;
 export const MAX_ATTACHED_PATHS = 8;
 
 export type WorkspaceFileErrorCode =
-  | "COMPUTER_WORKSPACE_PATH_INVALID"
-  | "COMPUTER_WORKSPACE_FILE_FORBIDDEN"
-  | "COMPUTER_WORKSPACE_FILE_NOT_FOUND"
-  | "COMPUTER_WORKSPACE_FILE_BINARY"
+  | "COMPUTER_FILE_PATH_INVALID"
+  | "COMPUTER_FILE_FORBIDDEN"
+  | "COMPUTER_FILE_NOT_FOUND"
+  | "COMPUTER_FILE_BINARY_UNSUPPORTED"
   | "COMPUTER_ATTACHMENT_INVALID"
   | "COMPUTER_WORKSPACE_CHANGED";
 
@@ -160,12 +160,12 @@ export function listWorkspaceFiles(
   try { assertCurrent(); } catch { throw new WorkspaceFileError("COMPUTER_WORKSPACE_CHANGED", "Local workspace identity changed."); }
   const resolved = resolveCanonicalSafePath(workspaceRoot, relativeDir ?? "", {
     allowEmpty: true,
-    invalidCode: "COMPUTER_WORKSPACE_PATH_INVALID",
-    forbiddenCode: "COMPUTER_WORKSPACE_FILE_FORBIDDEN",
-    notFoundCode: "COMPUTER_WORKSPACE_FILE_NOT_FOUND",
+    invalidCode: "COMPUTER_FILE_PATH_INVALID",
+    forbiddenCode: "COMPUTER_FILE_FORBIDDEN",
+    notFoundCode: "COMPUTER_FILE_NOT_FOUND",
   });
   if (!resolved.stat.isDirectory()) {
-    throw new WorkspaceFileError("COMPUTER_WORKSPACE_PATH_INVALID", "Requested path is not a directory.");
+    throw new WorkspaceFileError("COMPUTER_FILE_PATH_INVALID", "Requested path is not a directory.");
   }
 
   const rawEntries = readdirSync(resolved.absolutePath, { withFileTypes: true });
@@ -214,12 +214,12 @@ export function readWorkspaceFile(
   try { assertCurrent(); } catch { throw new WorkspaceFileError("COMPUTER_WORKSPACE_CHANGED", "Local workspace identity changed."); }
   const resolved = resolveCanonicalSafePath(workspaceRoot, rawRelativePath, {
     allowEmpty: false,
-    invalidCode: "COMPUTER_WORKSPACE_PATH_INVALID",
-    forbiddenCode: "COMPUTER_WORKSPACE_FILE_FORBIDDEN",
-    notFoundCode: "COMPUTER_WORKSPACE_FILE_NOT_FOUND",
+    invalidCode: "COMPUTER_FILE_PATH_INVALID",
+    forbiddenCode: "COMPUTER_FILE_FORBIDDEN",
+    notFoundCode: "COMPUTER_FILE_NOT_FOUND",
   });
   if (!resolved.stat.isFile()) {
-    throw new WorkspaceFileError("COMPUTER_WORKSPACE_PATH_INVALID", "Requested path is not a regular file.");
+    throw new WorkspaceFileError("COMPUTER_FILE_PATH_INVALID", "Requested path is not a regular file.");
   }
 
   const limit = Math.min(WORKSPACE_FILE_MAX_BYTES, Math.max(1, Math.floor(maxBytes ?? WORKSPACE_FILE_MAX_BYTES)));
@@ -235,14 +235,14 @@ export function readWorkspaceFile(
   const truncated = bytesRead > limit || resolved.stat.size > limit;
   const slice = buffer.subarray(0, Math.min(bytesRead, limit));
   if (slice.includes(0)) {
-    throw new WorkspaceFileError("COMPUTER_WORKSPACE_FILE_BINARY", "Binary files cannot be read.");
+    throw new WorkspaceFileError("COMPUTER_FILE_BINARY_UNSUPPORTED", "Binary files cannot be read.");
   }
 
   let content: string;
   try {
     content = new TextDecoder("utf-8", { fatal: true }).decode(slice);
   } catch {
-    throw new WorkspaceFileError("COMPUTER_WORKSPACE_FILE_BINARY", "Non-UTF-8 or binary files cannot be read.");
+    throw new WorkspaceFileError("COMPUTER_FILE_BINARY_UNSUPPORTED", "Non-UTF-8 or binary files cannot be read.");
   }
 
   try { assertCurrent(); } catch { throw new WorkspaceFileError("COMPUTER_WORKSPACE_CHANGED", "Local workspace identity changed."); }

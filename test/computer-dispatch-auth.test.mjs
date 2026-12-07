@@ -34,6 +34,7 @@ function turnClaims(b, frame) {
     channel_id: frame.channelId, channel_kind: frame.channelKind, computer_id: b.computerId,
     actor_principal_id: frame.actorPrincipalId, permission_tier: frame.permissionTier,
     audience_principals_sha256: hash(frame.audienceFloor.principalIds.slice().sort().join("\n")),
+    ...(frame.attachedPaths?.length ? { attached_paths_sha256: hash(frame.attachedPaths.join("\n")) } : {}),
   };
 }
 function approval(b) {
@@ -108,6 +109,51 @@ test("Dispatch proof binds every frozen claim to the authenticated welcome and o
   await assert.rejects(verifier.verifyTurn(await signedTurn(key, b, valid, {}, { channel_kind: undefined }), signal()), refusal);
   await assert.rejects(verifier.verifyTurn(await signedTurn(key, b, valid, {}, { extra_claim: "unreviewed" }), signal()), refusal);
   assert.equal(http.calls, 1);
+});
+
+test("Dispatch attachment claim is symmetric, order-preserving and compatible with omitted or empty attachments", async () => {
+  const b = binding(), key = await signer(), http = fixtureFetch(b, () => ({ keys: [key.jwk] }));
+  const verifier = new CollabDispatchVerifier(b, http.fetch);
+  const legacy = await signedTurn(key, b);
+  await verifier.verifyTurn(legacy, signal());
+  await verifier.verifyTurn({ ...legacy, attachedPaths: [] }, signal());
+  for (const frame of [legacy, { ...legacy, attachedPaths: [] }]) {
+    for (const claim of [hash(""), "0".repeat(64), null]) {
+      await assert.rejects(verifier.verifyTurn(await signedTurn(key, b, frame, {}, { attached_paths_sha256: claim }), signal()), refusal);
+    }
+  }
+
+  const ordered = await signedTurn(key, b, { ...turn(b), attachedPaths: ["docs/guide.md", "notes.txt"] });
+  await verifier.verifyTurn(ordered, signal());
+  await verifier.verifyTurn(await signedTurn(key, b, { ...turn(b), attachedPaths: ["README.md"] }), signal());
+  for (const attachedPaths of [
+    ["notes.txt", "docs/guide.md"],
+    ["docs/guide.md"],
+    ["docs/guide.md", "notes.txt", "other.md"],
+    ["docs/guide.md", "other.md"],
+    [],
+    undefined,
+  ]) await assert.rejects(verifier.verifyTurn({ ...ordered, attachedPaths }, signal()), refusal);
+  for (const claim of [undefined, "0".repeat(64), hash("notes.txt\ndocs/guide.md"), null, 1]) {
+    await assert.rejects(verifier.verifyTurn(await signedTurn(key, b, ordered, {}, { attached_paths_sha256: claim }), signal()), refusal);
+  }
+  await assert.rejects(verifier.verifyTurn({ ...legacy, attachedPaths: ["README.md"] }, signal()), refusal);
+  assert.equal(http.calls, 1);
+});
+
+test("Dispatch attachment paths reject noncanonical entries, control delimiters and duplicates without reading files", async () => {
+  const b = binding(), key = await signer(), http = fixtureFetch(b, () => ({ keys: [key.jwk] }));
+  const verifier = new CollabDispatchVerifier(b, http.fetch);
+  for (const attachedPaths of [
+    ["/fixture.md"], ["../fixture.md"], ["docs/../fixture.md"], ["docs//fixture.md"],
+    ["docs/./fixture.md"], ["C:/fixture.md"], ["docs\\fixture.md"],
+    ["docs/fixture.md\n"], ["docs/fixture\nnotes.md"], ["docs/fixture\u0085.md"],
+    [" docs/fixture.md"], ["docs/fixture.md", "docs/fixture.md"],
+  ]) {
+    const signed = await signedTurn(key, b, { ...turn(b), attachedPaths });
+    await assert.rejects(verifier.verifyTurn(signed, signal()), refusal);
+  }
+  assert.equal(http.calls, 0);
 });
 
 test("Dispatch proof rejects wrong key, issuer, audience, header and non-300-second windows", async () => {

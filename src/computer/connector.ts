@@ -713,7 +713,7 @@ export class ComputerConnector {
                 });
               }
             } catch (error) {
-              const code = error instanceof WorkspaceFileError ? error.code : "COMPUTER_WORKSPACE_PATH_INVALID";
+              const code = error instanceof WorkspaceFileError ? error.code : "COMPUTER_FILE_PATH_INVALID";
               const safeMessage = error instanceof WorkspaceFileError
                 ? error.safeMessage
                 : "Requested workspace file operation failed.";

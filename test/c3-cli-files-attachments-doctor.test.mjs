@@ -77,14 +77,15 @@ test("C3-1B: workspace-files list/read/attachedPaths enforce boundaries, symlink
   assert.equal(large.sizeBytes, WORKSPACE_FILE_MAX_BYTES + 1234);
 
   // Reject traversal, absolute path, sensitive files, symlinks, ancestor symlinks, binary NUL
-  assert.throws(() => readWorkspaceFile(root, "../escape.txt", undefined, okAssert), (e) => e instanceof WorkspaceFileError && e.code === "COMPUTER_WORKSPACE_PATH_INVALID");
-  assert.throws(() => readWorkspaceFile(root, "/etc/passwd", undefined, okAssert), (e) => e instanceof WorkspaceFileError && e.code === "COMPUTER_WORKSPACE_PATH_INVALID");
-  assert.throws(() => readWorkspaceFile(root, ".git/config", undefined, okAssert), (e) => e instanceof WorkspaceFileError && e.code === "COMPUTER_WORKSPACE_FILE_FORBIDDEN");
-  assert.throws(() => readWorkspaceFile(root, ".env", undefined, okAssert), (e) => e instanceof WorkspaceFileError && e.code === "COMPUTER_WORKSPACE_FILE_FORBIDDEN");
-  assert.throws(() => readWorkspaceFile(root, "server.pem", undefined, okAssert), (e) => e instanceof WorkspaceFileError && e.code === "COMPUTER_WORKSPACE_FILE_FORBIDDEN");
-  assert.throws(() => readWorkspaceFile(root, "link.txt", undefined, okAssert), (e) => e instanceof WorkspaceFileError && e.code === "COMPUTER_WORKSPACE_FILE_FORBIDDEN");
-  assert.throws(() => readWorkspaceFile(root, "linked-dir/escape.txt", undefined, okAssert), (e) => e instanceof WorkspaceFileError && e.code === "COMPUTER_WORKSPACE_FILE_FORBIDDEN");
-  assert.throws(() => readWorkspaceFile(root, "bin.dat", undefined, okAssert), (e) => e instanceof WorkspaceFileError && e.code === "COMPUTER_WORKSPACE_FILE_BINARY");
+  assert.throws(() => readWorkspaceFile(root, "../escape.txt", undefined, okAssert), (e) => e instanceof WorkspaceFileError && e.code === "COMPUTER_FILE_PATH_INVALID");
+  assert.throws(() => readWorkspaceFile(root, "/etc/passwd", undefined, okAssert), (e) => e instanceof WorkspaceFileError && e.code === "COMPUTER_FILE_PATH_INVALID");
+  assert.throws(() => readWorkspaceFile(root, ".git/config", undefined, okAssert), (e) => e instanceof WorkspaceFileError && e.code === "COMPUTER_FILE_FORBIDDEN");
+  assert.throws(() => readWorkspaceFile(root, ".env", undefined, okAssert), (e) => e instanceof WorkspaceFileError && e.code === "COMPUTER_FILE_FORBIDDEN");
+  assert.throws(() => readWorkspaceFile(root, "server.pem", undefined, okAssert), (e) => e instanceof WorkspaceFileError && e.code === "COMPUTER_FILE_FORBIDDEN");
+  assert.throws(() => readWorkspaceFile(root, "link.txt", undefined, okAssert), (e) => e instanceof WorkspaceFileError && e.code === "COMPUTER_FILE_FORBIDDEN");
+  assert.throws(() => readWorkspaceFile(root, "linked-dir/escape.txt", undefined, okAssert), (e) => e instanceof WorkspaceFileError && e.code === "COMPUTER_FILE_FORBIDDEN");
+  assert.throws(() => readWorkspaceFile(root, "bin.dat", undefined, okAssert), (e) => e instanceof WorkspaceFileError && e.code === "COMPUTER_FILE_BINARY_UNSUPPORTED");
+  assert.throws(() => readWorkspaceFile(root, "missing-fixture.txt", undefined, okAssert), (e) => e instanceof WorkspaceFileError && e.code === "COMPUTER_FILE_NOT_FOUND");
 
   // validateAttachedPaths
   assert.deepEqual(validateAttachedPaths(root, ["README.md", "src/index.ts"], okAssert), ["README.md", "src/index.ts"]);
@@ -182,7 +183,7 @@ test("C3-1B: ComputerConnector WSS workspace.files.* (redacted/unconfigured/nega
     expiresAt: (nowSec + 600) * 1000,
   };
 
-  async function signAudienceToken(turnRunId, channelId, agentId) {
+  async function signAudienceToken(turnRunId, channelId, agentId, attachedPaths = []) {
     const actor = "human:" + accountId;
     const principalsHash = createHash("sha256").update(actor, "utf8").digest("hex");
     return await new SignJWT({
@@ -195,6 +196,7 @@ test("C3-1B: ComputerConnector WSS workspace.files.* (redacted/unconfigured/nega
       actor_principal_id: actor,
       permission_tier: "CONTROLLED",
       audience_principals_sha256: principalsHash,
+      ...(attachedPaths.length ? { attached_paths_sha256: createHash("sha256").update(attachedPaths.join("\n"), "utf8").digest("hex") } : {}),
     })
       .setProtectedHeader({ alg: "ES256", kid: "collab-c3-k1", typ: "hara-audience-floor+jwt" })
       .setIssuer(origin)
@@ -257,8 +259,8 @@ test("C3-1B: ComputerConnector WSS workspace.files.* (redacted/unconfigured/nega
     const goodTurnId = randomUUID();
     const channelId = randomUUID();
     const agentId = randomUUID();
-    const badToken = await signAudienceToken(badTurnId, channelId, agentId);
-    const goodToken = await signAudienceToken(goodTurnId, channelId, agentId);
+    const badToken = await signAudienceToken(badTurnId, channelId, agentId, [".env"]);
+    const goodToken = await signAudienceToken(goodTurnId, channelId, agentId, ["src/hello.ts"]);
     const abort = new AbortController();
 
     wss.once("connection", (ws) => {
@@ -320,7 +322,7 @@ test("C3-1B: ComputerConnector WSS workspace.files.* (redacted/unconfigured/nega
 
     const badReadRes = received.find(f => f.type === "workspace.files.error" && f.requestId === badReadReqId);
     assert.ok(badReadRes);
-    assert.equal(badReadRes.errorCode, "COMPUTER_WORKSPACE_FILE_FORBIDDEN");
+    assert.equal(badReadRes.errorCode, "COMPUTER_FILE_FORBIDDEN");
 
     const badTurnRes = received.find(f => f.type === "turn.failed" && f.turnRunId === badTurnId);
     assert.ok(badTurnRes);

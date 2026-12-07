@@ -145,11 +145,21 @@ export class CollabDispatchVerifier {
         || frame.audienceFloor.realmId !== this.binding.realmId) throw invalid();
       const principalIds = [...new Set(frame.audienceFloor.principalIds)].sort();
       if (!principalIds.length || principalIds.length !== frame.audienceFloor.principalIds.length) throw invalid();
+      const attachedPaths = frame.attachedPaths ?? [];
+      // Hash the exact ordered, unique relative paths. Reject control
+      // characters (including the hash separator) before joining; do not
+      // normalize, sort or deduplicate signed input in the verifier.
+      if (new Set(attachedPaths).size !== attachedPaths.length || attachedPaths.some(path =>
+        path !== path.trim() || /[\u0000-\u001f\u007f-\u009f\\]/u.test(path) || /^[A-Za-z]:/u.test(path)
+        || path.split("/").some(segment => !segment || segment === "." || segment === ".."))) throw invalid();
       await this.verify(frame.audienceFloor.signedToken, "hara-audience-floor+jwt", "hara-computer-turn", {
         sub: frame.agentId, jti: frame.turnRunId, hara_region: this.binding.region,
         realm_id: this.binding.realmId, channel_id: frame.channelId, channel_kind: frame.channelKind,
         computer_id: this.binding.computerId, actor_principal_id: frame.actorPrincipalId,
         permission_tier: frame.permissionTier, audience_principals_sha256: sha256(principalIds.join("\n")),
+        // verify() requires the exact claim set, so the empty/omitted case
+        // also rejects any unexpected attached_paths_sha256 claim.
+        ...(attachedPaths.length ? { attached_paths_sha256: sha256(attachedPaths.join("\n")) } : {}),
       }, signal);
     } catch { throw invalid(); }
   }
