@@ -9,7 +9,7 @@ import { prepareComputerWorkspaceHost } from "./workspace-host.js";
 import { parseComputerStartOptions } from "./local-authority.js";
 
 function usage() {
-  console.log("hara computer connect [--account-origin <url>] [--label <name>]");
+  console.log("hara computer connect [--region CN|GLOBAL] [--account-origin <url>] [--label <name>]");
   console.log("hara computer start [--workspace <absolute-directory>] [--allow-remote-execution [--max-tier controlled|full-protected]]");
   console.log("hara computer status [--json]");
   console.log("hara computer doctor [--workspace <absolute-directory>] [--json]");
@@ -44,38 +44,47 @@ function platform(): ComputerPlatform {
   throw new Error("COMPUTER_PRIVATE_STORE_UNAVAILABLE");
 }
 
-function configuredComputerAudience(): string {
-  return computerCredentialAudience(process.env.HARA_ACCOUNT_COMPUTER_AUDIENCE?.trim() || undefined, [
-    process.env.HARA_ACCOUNT_AUTH_AUDIENCE?.trim(), process.env.HARA_ACCOUNT_DEVICE_AUDIENCE?.trim(),
-    process.env.HARA_ACCOUNT_REALM_CONTEXT_AUDIENCE?.trim(),
+function configuredComputerAudience(env: NodeJS.ProcessEnv = process.env): string {
+  return computerCredentialAudience(env.HARA_ACCOUNT_COMPUTER_AUDIENCE?.trim() || undefined, [
+    env.HARA_ACCOUNT_AUTH_AUDIENCE?.trim(), env.HARA_ACCOUNT_DEVICE_AUDIENCE?.trim(),
+    env.HARA_ACCOUNT_REALM_CONTEXT_AUDIENCE?.trim(),
   ]);
 }
 
-function connectOptions(args: string[]) {
-  let accountOrigin: string | undefined, label = "Hara Computer";
+export function resolveComputerConnectOptions(args: readonly string[], env: NodeJS.ProcessEnv) {
+  let accountOrigin: string | undefined, regionArgument: string | undefined, label = "Hara Computer";
   const seen = new Set<string>();
   for (let index = 0; index < args.length; index += 2) {
     const option = args[index], value = args[index + 1];
     if (!option || !value || value.startsWith("--") || seen.has(option)) throw new Error("COMPUTER_ARGUMENTS_INVALID");
     seen.add(option);
     if (option === "--account-origin") accountOrigin = value;
+    else if (option === "--region") regionArgument = value;
     else if (option === "--label") label = value;
     else throw new Error("COMPUTER_ARGUMENTS_INVALID");
   }
-  const allowInsecureLoopback = process.env.HARA_ALLOW_INSECURE_LOOPBACK === "1";
-  const explicitRegion = process.env.HARA_ACCOUNT_REGION;
-  const origin = computerHttpOrigin(accountOrigin ?? process.env.HARA_ACCOUNT_ORIGIN
+  const allowInsecureLoopback = env.HARA_ALLOW_INSECURE_LOOPBACK === "1";
+  const requestedRegion = regionArgument ?? env.HARA_ACCOUNT_REGION;
+  const parsedRegion = requestedRegion === undefined ? undefined : computerRegion.safeParse(requestedRegion.toUpperCase());
+  if (parsedRegion && !parsedRegion.success) throw new Error("COMPUTER_ARGUMENTS_INVALID");
+  const explicitRegion = parsedRegion?.data;
+  const origin = computerHttpOrigin(accountOrigin ?? env.HARA_ACCOUNT_ORIGIN
     ?? (allowInsecureLoopback ? "http://127.0.0.1:7200"
       : explicitRegion === "CN" ? "https://api.nanhara.tech" : "https://api.hara.run"), allowInsecureLoopback);
+  // The legacy CN ingress alias remains available to old clients only.
+  // Computer authorization pins its issuer to the selected Account origin.
+  if (new URL(origin).hostname.replace(/\.$/, "") === "api.hara.nanhara.tech") {
+    throw new Error("COMPUTER_ORIGIN_INVALID");
+  }
   const fixture = origin.startsWith("http:");
   const region = computerRegion.parse(explicitRegion ?? (fixture || origin === "https://api.nanhara.tech" ? "CN" : "GLOBAL"));
   if ((origin === "https://api.nanhara.tech" && region !== "CN") || (origin === "https://api.hara.run" && region !== "GLOBAL")) {
     throw new Error("COMPUTER_ORIGIN_INVALID");
   }
-  const webOrigin = process.env.HARA_CLOUD_WEB_ORIGIN
-    ?? (fixture ? "http://127.0.0.1:5174" : region === "CN" ? "https://nanhara.tech" : "https://hara.run");
-  return { accountOrigin: origin, webOrigin, region, label, platform: platform(), allowInsecureLoopback,
-    issuer: process.env.HARA_ACCOUNT_AUTH_ISSUER, audience: configuredComputerAudience() };
+  const webOrigin = env.HARA_CLOUD_WEB_ORIGIN
+    ?? (fixture ? "http://127.0.0.1:5174" : region === "CN" ? "https://app.nanhara.tech" : "https://hara.run");
+  return { accountOrigin: origin, webOrigin, region, label, allowInsecureLoopback,
+    issuer: env.HARA_ACCOUNT_AUTH_ISSUER, audience: configuredComputerAudience(env) };
 }
 
 function parseDoctorOptions(args: string[]): { json: boolean; workspace?: string } {
@@ -144,7 +153,7 @@ export async function mainComputerCli(args: string[]): Promise<void> {
       return;
     }
     if (command === "connect") {
-      const options = connectOptions(rest);
+      const options = { ...resolveComputerConnectOptions(rest, process.env), platform: platform() };
       const store = new ComputerConnectionStore();
       releaseLease = store.acquireRunLease();
       await authorizeComputer({
