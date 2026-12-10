@@ -11,7 +11,7 @@ const cn = {
   accountOrigin: "https://api.nanhara.tech", webOrigin: "https://app.nanhara.tech", region: "CN",
 };
 const global = {
-  accountOrigin: "https://api.hara.run", webOrigin: "https://hara.run", region: "GLOBAL",
+  accountOrigin: "https://api.hara.run", webOrigin: "https://app.hara.run", region: "GLOBAL",
 };
 
 test("computer connect chooses the canonical CN Account and Cloud Web with --region", () => {
@@ -25,7 +25,10 @@ test("computer connect infers the CN region from the canonical Account origin", 
 
 test("computer connect preserves the GLOBAL default and explicit GLOBAL region", () => {
   assert.deepEqual(endpoints(), global);
-  assert.deepEqual(endpoints(["--region", "global"]), global);
+  for (const region of ["GLOBAL", "global", "GlObAl"]) assert.deepEqual(endpoints(["--region", region]), global);
+  assert.deepEqual(endpoints(["--account-origin", global.accountOrigin]), global);
+  assert.deepEqual(endpoints([], { HARA_ACCOUNT_ORIGIN: global.accountOrigin }), global);
+  assert.deepEqual(endpoints([], { HARA_ACCOUNT_REGION: "GLOBAL" }), global);
 });
 
 test("computer connect region and origin flags take precedence over environment configuration", () => {
@@ -66,6 +69,8 @@ test("computer connect rejects missing, invalid or repeated region arguments", (
 test("computer connect keeps the explicit Web override and existing opt-in loopback defaults", () => {
   assert.deepEqual(endpoints(["--region", "CN"], { HARA_CLOUD_WEB_ORIGIN: "https://fixture.example.test" }),
     { ...cn, webOrigin: "https://fixture.example.test" });
+  assert.deepEqual(endpoints(["--region", "GLOBAL"], { HARA_CLOUD_WEB_ORIGIN: "https://global-fixture.example.test" }),
+    { ...global, webOrigin: "https://global-fixture.example.test" });
   const local = { accountOrigin: "http://127.0.0.1:7200", webOrigin: "http://127.0.0.1:5174", region: "CN" };
   const env = { HARA_ALLOW_INSECURE_LOOPBACK: "1" };
   assert.deepEqual(endpoints([], env), local);

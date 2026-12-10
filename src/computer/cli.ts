@@ -82,7 +82,7 @@ export function resolveComputerConnectOptions(args: readonly string[], env: Node
     throw new Error("COMPUTER_ORIGIN_INVALID");
   }
   const webOrigin = env.HARA_CLOUD_WEB_ORIGIN
-    ?? (fixture ? "http://127.0.0.1:5174" : region === "CN" ? "https://app.nanhara.tech" : "https://hara.run");
+    ?? (fixture ? "http://127.0.0.1:5174" : region === "CN" ? "https://app.nanhara.tech" : "https://app.hara.run");
   return { accountOrigin: origin, webOrigin, region, label, allowInsecureLoopback,
     issuer: env.HARA_ACCOUNT_AUTH_ISSUER, audience: configuredComputerAudience(env) };
 }
