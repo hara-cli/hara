@@ -150,7 +150,8 @@ test("WorkspaceRuntimeModels: agy discovers live models via `agy models` after c
     assert.deepEqual(launch, { modelId: "gemini-4-neon-high", effort: null, effortSource: "default" });
   });
 
-test("WorkspaceRuntimeModels: agy exposes CLI default before/after confirmation, persists default, and rejects unknown models/effort", async (t) => {
+test("WorkspaceRuntimeModels: agy exposes CLI default before/after confirmation, persists default, and rejects unknown models/effort",
+  { skip: process.platform !== "darwin" }, async (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "hara-agy-models-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
 

@@ -8,6 +8,7 @@ export const fixtureVolume = "apfs:ab2717b1-4174-4f83-857b-bec74b293a05";
 export function simulateStartupVolume(t, directory, probe) {
   const platform = Object.getOwnPropertyDescriptor(process, "platform");
   const stat = fs.lstatSync;
+  const realpathNative = fs.realpathSync.native;
   const implementation = childProcess.execFileSync;
   Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
   const devices = new Map();
@@ -16,6 +17,8 @@ export function simulateStartupVolume(t, directory, probe) {
     if (options?.bigint && devices.has(name)) observed.dev = devices.get(name);
     return observed;
   });
+  const realpathMock = t.mock.method(fs.realpathSync, "native", (name, options) =>
+    name === "/System/Volumes/Data" ? "/System/Volumes/Data" : realpathNative(name, options));
   const diskutilMock = t.mock.method(childProcess, "execFileSync", (command, args, options) => {
     if (command !== "/usr/sbin/diskutil") return implementation(command, args, options);
     probe?.();
@@ -29,6 +32,7 @@ export function simulateStartupVolume(t, directory, probe) {
   t.after(() => {
     Object.defineProperty(process, "platform", platform);
     statMock.mock.restore();
+    realpathMock.mock.restore();
     diskutilMock.mock.restore();
     syncBuiltinESMExports();
   });

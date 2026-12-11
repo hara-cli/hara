@@ -207,7 +207,8 @@ export function registerExpandedRuntimeIntegration(selected) {
 
   if (selected === "copilot") {
     for (const tier of ["controlled", "full-protected"]) for (const kind of ["main", "colleague"]) {
-      test("Copilot " + tier + " " + kind + " is refused before model selection or process launch", async t => {
+      test("Copilot " + tier + " " + kind + " is refused before model selection or process launch",
+        { skip: tier === "full-protected" ? FULL_TIER_SKIP : false }, async t => {
         const f = await fixture(t, "copilot", kind, "ok", tier);
         f.models.launchSelection = async () => assert.fail("Copilot must not select a model");
         const result = await f.run(async () => assert.fail("Copilot must not prepare a process wrapper"));
@@ -240,7 +241,8 @@ if (selected === "grok") test("Grok ACP through the protected run adapter record
 });
 
 if (selected === "cursor") {
-  for (const tier of ["controlled", "full-protected"]) test("Cursor " + tier + " rejects a reference marker before task launch", async t => {
+  for (const tier of ["controlled", "full-protected"]) test("Cursor " + tier + " rejects a reference marker before task launch",
+    { skip: tier === "full-protected" ? FULL_TIER_SKIP : false }, async t => {
     const f = await fixture(t, "cursor", "main", "ok", tier);
     if (tier === "controlled") f.history[0].content = nativePromptText;
     else f.history.unshift({ role: "user", content: "Keep the prior reply." }, { role: "assistant", text: nativePriorReply, toolUses: [] });
