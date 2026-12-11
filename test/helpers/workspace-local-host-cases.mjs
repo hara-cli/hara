@@ -179,10 +179,9 @@ test("actual CLI routes before legacy startup and does not create caller Home st
 test("actual CLI sends multiline bodies unchanged through its isolated governed entry",async()=>{
  const a=setup(),callerHome=dir(),execute=promisify(execFile),cli=resolve("dist/cli.js");await a.host.close();
  const message="hello\n你好\r\n第二行\t內容";
-  const stopped=await execute(process.execPath,[cli,"workspace-dev","run","--root",a.root,"--workspace",a.workspaceId,"--agent",a.main,"--message",message],
-  {cwd:dir(),env:{PATH:process.env.PATH,HOME:callerHome,USERPROFILE:callerHome}}).then(()=>null,error=>error);
-  assert.equal(stopped?.code,2);
-  const result=JSON.parse(stopped.stdout);assert.equal(result.conversation.state,"blocked");assert.equal(result.conversation.taskState,"paused");assert.equal(result.conversation.history[0].content,message);
+  const {stdout}=await execute(process.execPath,[cli,"workspace-dev","run","--root",a.root,"--workspace",a.workspaceId,"--agent",a.main,"--message",message],
+  {cwd:dir(),env:{PATH:process.env.PATH,HOME:callerHome,USERPROFILE:callerHome}});
+  const result=JSON.parse(stdout);assert.equal(result.conversation.state,"completed");assert.equal(result.conversation.taskState,"completed");assert.equal(result.conversation.history[0].content,message);
  assert.deepEqual(fs.readdirSync(callerHome),[]);
 });
 }

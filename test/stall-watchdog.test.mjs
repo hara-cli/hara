@@ -59,14 +59,16 @@ test("watchdog: without a fallback the stall surfaces as a TIMEOUT error (not a 
   process.env.HARA_STALL_TIMEOUT = "1200";
   const notices = [];
   const history = [{ role: "user", content: "hi" }];
-  await runAgent(history, {
+  const outcome = await runAgent(history, {
     provider: deadProvider,
     ctx: { cwd: process.cwd(), ui: { text() {}, reasoning() {}, tool() {}, diff() {}, notice: (t) => notices.push(t) } },
     approval: "full-auto",
     confirm: async () => true,
   });
   const all = notices.join("\n");
-  assert.ok(/no output for \d+s/.test(all), "stall description surfaced");
+  assert.equal(outcome.status, "error");
+  assert.match(outcome.error ?? "", /no output for \d+s/, "stall description retained in outcome");
+  assert.ok(/did not respond in time|no output for \d+s/.test(all), "stall notice surfaced");
   assert.ok(!/\(interrupted\)/.test(all), "NOT misreported as a user interrupt");
   delete process.env.HARA_STALL_TIMEOUT;
 });

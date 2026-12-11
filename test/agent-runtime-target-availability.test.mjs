@@ -12,5 +12,7 @@ test("each selected runtime admission is fresh without projecting other runtimes
 test("built-in drivers need no optional-runtime display projection and pending adapters stay unavailable",()=>{
  const installer={list(){throw new Error("optional display must not be read");},availability(){throw new Error("no external runtime selected");}};
  const registry=new AgentRuntimeRegistry(undefined,installer);
- registry.assertAvailable("pi");registry.assertAvailable("hara");assert.throws(()=>registry.assertAvailable("agy"),/not available/);
+ registry.assertAvailable("pi");registry.assertAvailable("hara");
+ const builtInOnly=new AgentRuntimeRegistry(undefined,undefined);
+ assert.throws(()=>builtInOnly.assertAvailable("agy"),/not available/);
 });

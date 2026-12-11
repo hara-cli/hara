@@ -136,7 +136,7 @@ test("source: the Host passes the bound runtime to the eligibility check (a Code
   // wrong runtime here would inject the view a second time. The behavioural Codex path needs the
   // native fixture; this pins the one input the eligibility table cannot see.
   const host = fs.readFileSync(new URL("../src/workspace/local-host.ts", import.meta.url), "utf8");
-  const call = host.match(/const recentEligible = recentConversationEligible\(\{[\s\S]{0,400}?\}\);/u)?.[0] ?? "";
+  const call = host.match(/const recentEligible = (?:!startFresh && )?recentConversationEligible\(\{[\s\S]{0,400}?\}\);/u)?.[0] ?? "";
   assert.match(call, /runtimeId: binding\.agent\.runtimeId \}\);$/u);
   assert.equal(host.split("recentConversationEligible(").length - 1, 2, "one definition and one call site");
 });

@@ -63,7 +63,8 @@ test("terminal provider recovery stays isolated between two channels and a DM, i
     return { id: "openai", model: binding.model, async turn() {
       calls++;
       if (context.objective.startsWith("channel-")) return { text: "", toolUses: [], stop: "error",
-        errorMsg: "synthetic refusal", errorMetadata: { status: context.objective === "channel-a" ? 404 : 401 } };
+        errorMsg: context.objective === "channel-a" ? "synthetic refusal" : "insufficient_quota billing exhausted",
+        errorMetadata: { status: context.objective === "channel-a" ? 404 : 429 } };
       return { text: "private task complete", toolUses: [], stop: "end" };
     } };
   });
@@ -78,16 +79,16 @@ test("terminal provider recovery stays isolated between two channels and a DM, i
     const resume = (host, channel) => host.start("client", f.id, f.members[0], "/continue", randomUUID(), false,
       undefined, undefined, { source: "ui", channel: "rpc", clientId: "client" }, { id: channel, context: "same local channel" });
     await assert.rejects(() => resume(f.host, a), /connection_model_unavailable/);
-    await assert.rejects(() => resume(f.host, b), /connection_auth_required/);
+    await assert.rejects(() => resume(f.host, b), /connection_quota_exhausted/);
     f.host.selectChannel("client", f.id, a); f.host.sendChannel("client", f.id, a, "channel-a", nonce, f.members);
     assert.equal(calls, 2, "denied continuations and duplicate channel delivery never call a model");
     const dm = await f.host.start("client", f.id, f.members[0], "private task", randomUUID()); await f.host.wait(dm.runId);
-    assert.equal(f.host.snapshot(f.id, f.members[0]).conversation.state, "blocked");
-    assert.equal(f.host.snapshot(f.id, f.members[0]).conversation.taskState, "paused", JSON.stringify({ blockReason: f.host.snapshot(f.id, f.members[0]).conversation.blockReason, completion: f.host.snapshot(f.id, f.members[0]).conversation.completion }));
+    assert.equal(f.host.snapshot(f.id, f.members[0]).conversation.state, "completed");
+    assert.equal(f.host.snapshot(f.id, f.members[0]).conversation.taskState, "completed", JSON.stringify({ blockReason: f.host.snapshot(f.id, f.members[0]).conversation.blockReason, completion: f.host.snapshot(f.id, f.members[0]).conversation.completion }));
     assert.deepEqual(read(a), beforeA); assert.deepEqual(read(b), beforeB);
     await f.host.close(); restored = new LocalWorkspaceHost(f.root, f.options); await restored.initialize();
     await assert.rejects(() => resume(restored, a), /connection_model_unavailable/);
-    await assert.rejects(() => resume(restored, b), /connection_auth_required/);
+    await assert.rejects(() => resume(restored, b), /connection_quota_exhausted/);
     assert.deepEqual(read(a), beforeA); assert.deepEqual(read(b), beforeB);
     const folder = storage.run(() => join(workspaceStateHome(), ".hara"));
     const source = join(folder, `provider-recovery-${channelSessionId(a, f.members[0])}.json`);

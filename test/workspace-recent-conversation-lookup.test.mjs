@@ -34,23 +34,29 @@ test("a lookup answered by a distinctive term in the recent conversation does no
   } finally { await f.host.close(); }
 });
 
-test("a common word found in the conversation, or a target it never mentioned, still raises the missing-target card", async () => {
+test("a common word found in the conversation, or a target it never mentioned, stays unresolved and advisory", async () => {
   const first = "岗位有产品经理、平台工程师、设计师，任务按季度排。现在有哪些岗位？";
   const common = "那个任务呢？", unknown = "市场那边呢？";
   for (const message of [first, common, unknown]) assert.equal(taskObjectiveIntent(message), "answer");
   const { factory } = scripted({
     [first]: [reply("已有三个岗位。")],
-    [common]: [call("workspace_context_lookup", { query: "任务" }), call("workspace_context_lookup", { query: "任务" }), reply("不应到达")],
-    [unknown]: [call("workspace_context_lookup", { query: "市场营销" }), call("workspace_context_lookup", { query: "市场营销" }), reply("不应到达")],
+    [common]: [call("workspace_context_lookup", { query: "任务" }), call("workspace_context_lookup", { query: "任务" }), reply("未查到对应任务。")],
+    [unknown]: [call("workspace_context_lookup", { query: "市场营销" }), call("workspace_context_lookup", { query: "市场营销" }), reply("未查到市场营销记录。")],
   });
   const f = await setup(2, factory);
   try {
-    // Each case on its own colleague: a pending card holds that colleague's conversation.
     for (const [other, message] of [[f.members[0], common], [f.members[1], unknown]]) {
       await send(f, other, first);
-      await f.host.start("client", f.id, other, message, randomUUID(), false, undefined, undefined, UI);
-      const card = await until(() => { const value = f.host.snapshot(f.id, other).conversation; return value.pendingQuestion ? value : null; });
-      assert.equal(card.pendingQuestion.reason, "lookup_missing", message);
+      await send(f, other, message);
+      const view = f.host.snapshot(f.id, other).conversation;
+      assert.equal(view.pendingQuestion, null, message);
+      const lookups = view.history.filter(row => row.role === "tool").flatMap(row => row.results).filter(result => result.name === "workspace_context_lookup");
+      assert.equal(lookups.length, 2, message);
+      for (const lookup of lookups) {
+        const parsed = JSON.parse(lookup.content.split("\n\n<system-reminder>")[0]);
+        assert.equal(parsed.status, "unavailable", message);
+        assert.deepEqual(parsed.hits, [], message);
+      }
     }
   } finally { await f.host.close(); }
 });

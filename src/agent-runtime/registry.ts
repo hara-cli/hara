@@ -78,7 +78,7 @@ export class AgentRuntimeRegistry {
     return AGENT_RUNTIME_IDS.map(id => this.option(id, installed?.find(option => option.runtimeId === id)));
   }
   private selectedOption(id: AgentRuntimeId): AgentRuntimeOption {
-    if (id === "hara" || id === "pi") return this.option(id);
+    if (id === "hara" || id === "pi" || !this.drivers.has(id)) return this.option(id);
     const row = typeof this.installer?.availability === "function" ? this.installer.availability(id)
       : this.installer?.list().options.find(option => option.runtimeId === id);
     return this.option(id, row);

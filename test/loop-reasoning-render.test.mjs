@@ -97,7 +97,8 @@ test("non-TUI reasoning: a synchronous provider failure clears the TTY spinner a
 
   assert.equal(outcome?.status, "error");
   assert.match(outcome?.error ?? "", /synchronous provider fixture failure/);
-  assert.match(chunks.join(""), /synchronous provider fixture failure/);
+  assert.match(chunks.join(""), /\r\x1B\[K/);
+  assert.match(chunks.join(""), /The model request failed\./);
 });
 
 test("ordinary provider text cannot leak reasoning tags into streamed output or session history", async () => {

@@ -21,7 +21,7 @@ test("empty turn → retries once, then completes when the retry yields real out
   const history = [{ role: "user", content: "继续" }];
   await runAgent(history, { provider, ...base(notices) });
   assert.equal(calls, 2, "retried exactly once");
-  assert.ok(notices.some((n) => /retrying once/.test(n)), "announced the retry");
+  assert.ok(notices.some((n) => /retrying once|正在重试一次/.test(n)), "announced the retry");
   const last = history[history.length - 1];
   assert.equal(last.role, "assistant");
   assert.equal(last.text, "here is the answer", "the retry's real answer is what remains in history");
@@ -34,7 +34,7 @@ test("empty turn twice → gives up with a clear notice, does NOT loop forever",
   const history = [{ role: "user", content: "继续" }];
   await runAgent(history, { provider, ...base(notices) });
   assert.equal(calls, 2, "one original + one retry, then stop (bounded, no infinite loop)");
-  assert.ok(notices.some((n) => /empty response/.test(n) && /nothing to do|Rephrase/.test(n)), "surfaced a give-up notice");
+  assert.ok(notices.some((n) => /empty response|未返回内容/.test(n) && /nothing to do|Rephrase|换一种说法|再试/.test(n)), "surfaced a give-up notice");
 });
 
 test("tool_use stop with an EMPTY tool list is treated as empty (no re-request spin)", async () => {

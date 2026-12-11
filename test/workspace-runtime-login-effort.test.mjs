@@ -254,9 +254,9 @@ test("effort selection accepts only a level the model published and persists it"
 });
 
 for (const scenario of [
-  { configured: "xhigh", message: "Reply with a short greeting.", actual: "xhigh", state: "blocked" },
+  { configured: "xhigh", message: "Reply with a short greeting.", actual: "xhigh", state: "completed" },
   { configured: "auto", message: "hello", actual: "low", state: "completed" },
-  { configured: null, message: "Investigate failing tests", actual: "medium", state: "blocked" },
+  { configured: null, message: "Investigate failing tests", actual: "medium", state: "completed" },
 ]) test(`main-bot native wire freezes ${scenario.configured ?? "unset"} as ${scenario.actual}`, async () => {
   const data = root(), host = root(), command = join(host, ".codex/tmp/bin/codex"); binary(command);
   writeFakeCodex(command, { mode: "reply", recordHome: true, inventory: JSON.parse(fs.readFileSync(`${command}.appmodels`, "utf8")) });

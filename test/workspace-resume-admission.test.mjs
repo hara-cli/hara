@@ -34,9 +34,13 @@ test("exhausted resume refuses before provider construction, history append, att
   const f = setup(), w = f.workspace;
   try {
     const first = await f.host.start("ui-client", w.workspaceId, w.selectedAgentId, "hello", randomUUID()); await f.host.wait(first.runId);
-    assert.equal(f.host.snapshot(w.workspaceId).conversation.state, "blocked");
-    assert.equal(f.host.snapshot(w.workspaceId).conversation.blockReason?.includes("safety ceiling"), true,
-      f.host.snapshot(w.workspaceId).conversation.blockReason ?? "missing synthetic exhaustion reason");
+    const snap = f.host.snapshot(w.workspaceId).conversation;
+    assert.equal(snap.state, "blocked");
+    assert.equal(snap.resumeAdmission.allowed, false);
+    assert.equal(snap.resumeAdmission.reason, "run_tokens");
+    const persisted = JSON.parse(fs.readFileSync(f.file, "utf8"));
+    assert.equal(persisted.task.checkpoint.blockReason?.includes("safety ceiling"), true,
+      persisted.task.checkpoint.blockReason ?? "missing synthetic exhaustion reason");
     const bytes = fs.readFileSync(f.file), inode = fs.statSync(f.file).ino, counts = f.counts();
     await assert.rejects(() => f.host.start("ui-client", w.workspaceId, w.selectedAgentId, "/continue", randomUUID(), true), /budget.*exhausted/i);
     assert.equal(fs.readFileSync(f.file).equals(bytes), true, "rejection must not rewrite the old conversation");

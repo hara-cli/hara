@@ -18,7 +18,7 @@ async function oldBlocked(t) {
   const store = new WorkspaceConversationStore(f.storage, w.selectedAgentId), value = store.read();
   assert.equal(value.task.workspaceRunBinding.budget.mode, undefined);
   assert.equal(value.task.workspaceRunBinding.budget.maxRounds, 12);
-  assert.match(value.task.checkpoint.blockReason, /consecutiveFailures":3/);
+  assert.match(value.task.checkpoint.blockReason, /^\[workspace provider error\] workspace_provider_unknown$/);
   for (let n = 0; n < 120; n++) value.history.push({ role: "user", content: `HISTORICAL-ONLY-${n} ` + "old context ".repeat(35) },
     { role: "assistant", text: "A historical answer.", toolUses: [] });
   store.save(value.revision, value);

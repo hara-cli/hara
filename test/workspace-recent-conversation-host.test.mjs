@@ -12,7 +12,7 @@ test("wiring: group channels, resumes and internal starts carry no recent view; 
   const { calls, factory } = scripted({});
   const f = await setup(2, factory), agent = f.members[0];
   try {
-    await send(f, agent, "PRIVATE_DM_MARKER 只在私聊里说");
+    await send(f, agent, "修改配置 PRIVATE_DM_MARKER 只在私聊里说");
     // Two turns in one group channel: the second has earlier channel history, yet carries no view.
     const channel = f.create("Group");
     for (const text of ["group question one", "group question two"]) { f.host.sendChannel("client", f.id, channel, text, randomUUID(), [agent]); await f.host.waitChannel(f.id, channel); }

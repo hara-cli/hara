@@ -48,8 +48,8 @@ for (const task of ["請繼續 整理報告", "Please continue preparing the rep
       const runs = context.scheduler.list().runs.filter(run => run.scheduleId === id);
       assert.equal(runs.length, occurrence);
       const latest = runs.at(-1);
-      // This fixture answers in prose. The task has no completion receipt, but the run is known.
-      assert.deepEqual([latest.state, latest.reason], ["blocked", "task_not_completed"]);
+      // This fixture answers in prose; governed conversational turns complete without fake tool receipts.
+      assert.deepEqual([latest.state, latest.reason], ["completed", null]);
       assert(latest.runId);
       assert.equal(store.read().recoveryRestriction, undefined);
       assert(turns.length > before);
