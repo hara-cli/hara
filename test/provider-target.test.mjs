@@ -199,6 +199,78 @@ test("explicit runtime environment can override a named profile without replayin
   assert.notEqual(target.apiKey, personalConfig.apiKey);
 });
 
+test("named BYOK profile prefers its saved apiKey over generic vendor env vars and falls back when unset", () => {
+  const withSavedKey = resolveByokProviderTarget(
+    personalConfig,
+    {
+      id: "agent-plan-1211",
+      kind: "byok",
+      provider: "volcengine-agent-plan",
+      apiKey: "ark-agent-plan-saved-key",
+      baseURL: "https://ark.cn-beijing.volces.com/api/plan/v3",
+      defaultModel: "auto",
+    },
+    false,
+    {
+      ARK_API_KEY: "generic-ark-coding-or-seedance-key",
+    },
+  );
+  assert.equal(withSavedKey.provider, "volcengine-agent-plan");
+  assert.equal(withSavedKey.apiKey, "ark-agent-plan-saved-key");
+
+  const withoutSavedKey = resolveByokProviderTarget(
+    personalConfig,
+    {
+      id: "agent-plan-env-backed",
+      kind: "byok",
+      provider: "volcengine-agent-plan",
+      baseURL: "https://ark.cn-beijing.volces.com/api/plan/v3",
+      defaultModel: "auto",
+    },
+    false,
+    {
+      ARK_API_KEY: "env-fallback-agent-plan-key",
+    },
+  );
+  assert.equal(withoutSavedKey.apiKey, "env-fallback-agent-plan-key");
+
+  const blankSavedKey = resolveByokProviderTarget(
+    personalConfig,
+    {
+      id: "agent-plan-blank-key",
+      kind: "byok",
+      provider: "volcengine-agent-plan",
+      apiKey: "   ",
+      baseURL: "https://ark.cn-beijing.volces.com/api/plan/v3",
+      defaultModel: "auto",
+    },
+    false,
+    {
+      ARK_API_KEY: "env-fallback-agent-plan-key",
+    },
+  );
+  assert.equal(blankSavedKey.apiKey, "env-fallback-agent-plan-key");
+
+  const providerSwitched = resolveByokProviderTarget(
+    personalConfig,
+    {
+      id: "agent-plan-1211",
+      kind: "byok",
+      provider: "volcengine-agent-plan",
+      apiKey: "ark-agent-plan-saved-key",
+      baseURL: "https://ark.cn-beijing.volces.com/api/plan/v3",
+      defaultModel: "auto",
+    },
+    false,
+    {
+      HARA_PROVIDER: "openai",
+      OPENAI_API_KEY: "env-openai-key",
+    },
+  );
+  assert.equal(providerSwitched.provider, "openai");
+  assert.equal(providerSwitched.apiKey, "env-openai-key");
+});
+
 test("HARA_PROVIDER override never replays the named profile's vendor-specific route", () => {
   const target = resolveByokProviderTarget(
     personalConfig,

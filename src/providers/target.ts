@@ -127,9 +127,10 @@ export function resolveByokProviderTarget(
         : configuredProvider;
   const envKey = providerEnvKey(provider);
   const providerEnvApiKey = envKey ? env[envKey] : undefined;
+  const savedProfileApiKey = profile.apiKey?.trim() || undefined;
   const candidateApiKey = personalOrOverride
-    ? cfg.apiKey ?? profile.apiKey ?? env.HARA_API_KEY ?? providerEnvApiKey
-    : env.HARA_API_KEY ?? providerEnvApiKey ?? (namedProviderChanged ? undefined : profile.apiKey);
+    ? cfg.apiKey ?? savedProfileApiKey ?? env.HARA_API_KEY ?? providerEnvApiKey
+    : env.HARA_API_KEY ?? (namedProviderChanged ? undefined : savedProfileApiKey) ?? providerEnvApiKey;
   // Ollama/LM Studio declare auth:none. Never forward a stale cloud key (including HARA_API_KEY) to a
   // loopback process that happens to occupy the configured port.
   const apiKey = providerIsLocal(provider) ? undefined : candidateApiKey;
