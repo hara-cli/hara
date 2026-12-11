@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { WebSocket } from "ws";
+import { intelCaseTimeout } from "../scripts/intel-ci-test-budget.mjs";
 import { startLocalWorkspaceServe } from "../dist/serve/local-workspace.js";
 import { MemoryCredentialVault } from "../dist/workspace/credential-vault.js";
 import { LocalWorkspaceHost } from "../dist/workspace/local-host.js";
@@ -190,7 +191,7 @@ function syntheticAgy(account) {
 }
 
 test("Workspace RPC drives the isolated agy MCP with prompt history, scoped schedules and controlled denials",
-  { skip: process.platform !== "darwin", timeout: 90_000 }, async t => {
+  { skip: process.platform !== "darwin", timeout: intelCaseTimeout(90_000, 180_000) }, async t => {
     const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "workspace-agy-rpc-")));
     let handle, socket;
     t.after(async () => {

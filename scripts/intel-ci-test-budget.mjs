@@ -25,6 +25,12 @@ export const INTEL_SLOW_FILES = Object.freeze([
   "workspace-local-host-isolation.test.mjs",
   // Measured 41.4s on arm64 at low load (durable LocalWorkspaceHost + lock-retry IO).
   "workspace-onboarding.test.mjs",
+  // Measured 40s-80s on arm64 at concurrency 1 (multi-case Host/Seatbelt/MCP/crash-reopen suites).
+  "agy-workspace-rpc.test.mjs",
+  "workspace-claude-auth-outcome.test.mjs",
+  "workspace-folder-lookup.test.mjs",
+  "workspace-reply-output-wire.test.mjs",
+  "workspace-reply-to-host.test.mjs",
 ]);
 // These fixtures compete for the hosted Mac's durable disk, browser or process-start capacity.
 // Isolate them without increasing their original 120s file deadline or any product/case deadline.
@@ -51,6 +57,7 @@ export const NATIVE_CONTENTION_FILES = Object.freeze([
   "workspace-governance-c-lite-native-b.test.mjs",
   "workspace-governance-c-lite-native-write.test.mjs",
   "workspace-local-channels-native.test.mjs",
+  "runtime-controlled-read-scope.test.mjs",
 ]);
 const NPM_INTEL_CONTENTION_FILES = Object.freeze([
   "agent-boundaries-c13-joint.test.mjs",
