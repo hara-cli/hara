@@ -29,6 +29,8 @@ export const INTEL_SLOW_FILES = Object.freeze([
   "agy-workspace-rpc.test.mjs",
   "workspace-claude-auth-outcome.test.mjs",
   "workspace-folder-lookup.test.mjs",
+  "workspace-folder-lookup-memory-switch.test.mjs",
+  "workspace-folder-lookup-followups.test.mjs",
   "workspace-reply-output-wire.test.mjs",
   "workspace-reply-to-host.test.mjs",
 ]);
