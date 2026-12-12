@@ -1,14 +1,6 @@
 import { registerSeparateMemoryCases } from "./helpers/workspace-folder-lookup.mjs";
 
 registerSeparateMemoryCases([
-  ["an outstanding folder read after a Traditional Chinese memory switch", "請讀取 /fixture/External/project 裡面的 SEO、ASO 和上線清單。SEO 和 ASO 是要先查的兩項。改用工作區記憶查這兩項就好。上線清單還是請讀原資料夾。",
-    ["SEO", "ASO"], undefined, { locale: "zh-Hant", present: true }],
-  ["a final English memory-only instruction after a folder follow-up", "Read SEO and the rollout checklist from /fixture/External/project. I still need the checklist from the folder. Actually, only use Workspace memory instead.",
-    ["SEO", "checklist"], undefined, { locale: "en", present: false }],
-  ["English memory notes about the original folder", "Read SEO and ASO in /fixture/External/project. Actually, only use Workspace memory instead. Search Workspace memory for notes about the original folder.",
-    ["SEO", "ASO"], undefined, { locale: "en", present: false }],
-  ["Traditional Chinese memory notes about the original folder", "請讀取 /fixture/External/project 裡面的 SEO 和 ASO 資料。改用工作區記憶就好。請查看工作區記憶中原資料夾的 SEO 筆記。",
-    ["SEO", "ASO"], undefined, { locale: "zh-Hant", present: false }],
   ["a renewed folder source alongside a memory search", "Read SEO and ASO in /fixture/External/project. Actually, only use Workspace memory instead. Search Workspace memory for SEO and still read the original folder for ASO.",
     ["SEO", "ASO"], undefined, { locale: "en", present: true }],
   ["a renewed English folder source after a comma", "Read SEO and ASO in /fixture/External/project. Actually, only use Workspace memory instead. Search Workspace memory for SEO, then read the original folder for ASO.",
@@ -35,12 +27,4 @@ registerSeparateMemoryCases([
     ["SEO", "ASO"], undefined, { locale: "en", present: false }],
   ["an explicit Traditional Chinese memory source with a source complement", "請讀取 /fixture/External/project 裡面的 SEO 和 ASO 資料。改用工作區記憶就好。請以工作區記憶為來源，查看原資料夾的 SEO 摘要。",
     ["SEO", "ASO"], undefined, { locale: "zh-Hant", present: false }],
-  ["an English report derived from memory and read from the folder", "Read SEO and ASO in /fixture/External/project. Actually, only use Workspace memory instead. I still need the report from the original folder, the one based on Workspace memory.",
-    ["SEO", "ASO"], undefined, { locale: "en", present: true }],
-  ["a Traditional Chinese summary derived from memory and read from the folder", "請讀取 /fixture/External/project 裡面的 SEO 和 ASO 資料。改用工作區記憶就好。請讀取原資料夾裡那份根據工作區記憶寫成的摘要。",
-    ["SEO", "ASO"], undefined, { locale: "zh-Hant", present: true }],
-  ["a description of memory as preparation material", "請讀取 /fixture/External/project 裡面的 SEO 和 ASO 資料。改用工作區記憶就好。請讀取原資料夾裡那份以工作區記憶為準備素材的摘要。",
-    ["SEO", "ASO"], undefined, { locale: "zh-Hant", present: true }],
-  ["English memory framed as the sole source of the current read", "Read SEO and ASO in /fixture/External/project. Actually, only use Workspace memory instead. Based on Workspace memory alone, review the original folder’s SEO summary.",
-    ["SEO", "ASO"], undefined, { locale: "en", present: false }],
 ]);

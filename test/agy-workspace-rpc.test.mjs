@@ -6,7 +6,6 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { WebSocket } from "ws";
-import { intelCaseTimeout } from "../scripts/intel-ci-test-budget.mjs";
 import { startLocalWorkspaceServe } from "../dist/serve/local-workspace.js";
 import { MemoryCredentialVault } from "../dist/workspace/credential-vault.js";
 import { LocalWorkspaceHost } from "../dist/workspace/local-host.js";
@@ -190,97 +189,87 @@ function syntheticAgy(account) {
   });
 }
 
-test("Workspace RPC drives the isolated agy MCP with prompt history, scoped schedules and controlled denials",
-  { skip: process.platform !== "darwin", timeout: intelCaseTimeout(90_000, 180_000) }, async t => {
-    const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "workspace-agy-rpc-")));
-    let handle, socket;
-    t.after(async () => {
-      socket?.terminate();
-      try { await handle?.close(); }
-      finally { fs.rmSync(root, { recursive: true, force: true }); }
+async function agyRpcFixture(t) {
+  const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "workspace-agy-rpc-")));
+  let handle, socket;
+  t.after(async () => {
+    socket?.terminate();
+    try { await handle?.close(); }
+    finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+  const account = join(root, "account");
+  const runtimeHome = join(account, ".gemini/antigravity-cli");
+  const workspaceRoot = join(root, "workspace");
+  const command = join(account, ".local/bin/agy");
+  for (const folder of [workspaceRoot, dirname(command), join(runtimeHome, "log")]) fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(join(runtimeHome, "own-fixture.txt"), "own fixture");
+  fs.writeFileSync(join(account, ".gemini/sibling-fixture.txt"), "sibling fixture");
+  fs.writeFileSync(join(account, "outside-fixture.txt"), "SYNTHETIC_OUTSIDE_CANARY");
+  fs.writeFileSync(command, "#!" + process.execPath + "\n(" + syntheticAgy.toString() + ")(" + JSON.stringify(account) + ");\n", { mode: 0o700 });
+  const originalDirectories = WorkspaceRuntimeInstaller.prototype.executionPolicyDirectories;
+  const attestedHomes = [];
+  t.mock.method(WorkspaceRuntimeInstaller.prototype, "executionPolicyDirectories", function (runtimeId, prepared) {
+    const directories = originalDirectories.call(this, runtimeId, prepared);
+    if (runtimeId === "agy") attestedHomes.push({ accountHome: directories.accountHome, runtimeHome: directories.runtimeHome });
+    return directories;
+  });
+  // Real Workspace RPC and the real managed MCP; the only native login is this synthetic executable.
+  let host, credentialMutation = false;
+  const calls = { capture: 0, resolve: 0, providerForBinding: 0, markCredentialInvalid: 0, get: 0, set: 0, remove: 0, provider: 0 };
+  const originalStart = LocalWorkspaceHost.prototype.start;
+  t.mock.method(LocalWorkspaceHost.prototype, "start", function (...args) {
+    host = this; return originalStart.apply(this, args);
+  });
+  for (const name of ["capture", "resolve", "providerForBinding", "markCredentialInvalid"]) {
+    const original = WorkspaceSecureConnections.prototype[name];
+    t.mock.method(WorkspaceSecureConnections.prototype, name, function (...args) {
+      calls[name]++; return original.apply(this, args);
     });
-    const account = join(root, "account");
-    const runtimeHome = join(account, ".gemini/antigravity-cli");
-    const workspaceRoot = join(root, "workspace");
-    const command = join(account, ".local/bin/agy");
-    for (const folder of [workspaceRoot, dirname(command), join(runtimeHome, "log")]) fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(join(runtimeHome, "own-fixture.txt"), "own fixture");
-    fs.writeFileSync(join(account, ".gemini/sibling-fixture.txt"), "sibling fixture");
-    fs.writeFileSync(join(account, "outside-fixture.txt"), "SYNTHETIC_OUTSIDE_CANARY");
-    fs.writeFileSync(command, "#!" + process.execPath + "\n(" + syntheticAgy.toString() + ")(" + JSON.stringify(account) + ");\n", { mode: 0o700 });
-    const originalDirectories = WorkspaceRuntimeInstaller.prototype.executionPolicyDirectories;
-    const attestedHomes = [];
-    t.mock.method(WorkspaceRuntimeInstaller.prototype, "executionPolicyDirectories", function (runtimeId, prepared) {
-      const directories = originalDirectories.call(this, runtimeId, prepared);
-      if (runtimeId === "agy") attestedHomes.push({ accountHome: directories.accountHome, runtimeHome: directories.runtimeHome });
-      return directories;
-    });
-    // Real Workspace RPC and the real managed MCP; the only native login is this synthetic executable.
-    let host, credentialMutation = false;
-    const calls = { capture: 0, resolve: 0, providerForBinding: 0, markCredentialInvalid: 0, get: 0, set: 0, remove: 0, provider: 0 };
-    const originalStart = LocalWorkspaceHost.prototype.start;
-    t.mock.method(LocalWorkspaceHost.prototype, "start", function (...args) {
-      host = this; return originalStart.apply(this, args);
-    });
-    for (const name of ["capture", "resolve", "providerForBinding", "markCredentialInvalid"]) {
-      const original = WorkspaceSecureConnections.prototype[name];
-      t.mock.method(WorkspaceSecureConnections.prototype, name, function (...args) {
-        calls[name]++; return original.apply(this, args);
-      });
-    }
-    const vault = new MemoryCredentialVault();
-    const credentials = Object.fromEntries(["get", "set", "remove"].map(name => [name, (...args) => {
-      if (!credentialMutation) { calls[name]++; assert.fail("Native execution must not access the Workspace vault"); }
-      return vault[name](...args);
-    }]));
-    const mutateCredentials = async (method, params) => {
-      credentialMutation = true;
-      try { return await rpc(method, params); } finally { credentialMutation = false; }
-    };
-    handle = await startLocalWorkspaceServe({ host: "127.0.0.1", port: 0 }, {
-      root: workspaceRoot, mode: "workspace", version: "fixture",
-      hostHome: account, discoveryHome: account, legacySourceHome: account, credentialVault: credentials,
-      providerFactory() { calls.provider++; assert.fail("Native execution must not construct a Host provider"); },
-      runtimeInstallerOptions: { accountHome: () => account, discovery: {
-        home: account, path: dirname(command) + ":/usr/bin:/bin", systemBins: [],
-        run: async (candidate, args) => candidate === command && args[0] === "--version" ? "1.5.25" : null,
-      } },
-    });
-    socket = new WebSocket("ws://127.0.0.1:" + handle.port);
-    await once(socket, "open", { signal: AbortSignal.timeout(5000) });
-    const rpc = createJsonRpcRequester(socket, { idleMs: 10_000, maxMs: 20_000 });
-    const capability = "workspace.runtime-admission-reasons.v1";
-    const initialized = await rpc("initialize", { token: handle.token, clientCapabilities: [capability] });
-    assert.ok(initialized.capabilities.includes(capability));
-    assert.ok(initialized.capabilities.includes("workspace.native-zero-connection.v1"));
+  }
+  const vault = new MemoryCredentialVault();
+  const credentials = Object.fromEntries(["get", "set", "remove"].map(name => [name, (...args) => {
+    if (!credentialMutation) { calls[name]++; assert.fail("Native execution must not access the Workspace vault"); }
+    return vault[name](...args);
+  }]));
+  const mutateCredentials = async (method, params) => {
+    credentialMutation = true;
+    try { return await rpc(method, params); } finally { credentialMutation = false; }
+  };
+  handle = await startLocalWorkspaceServe({ host: "127.0.0.1", port: 0 }, {
+    root: workspaceRoot, mode: "workspace", version: "fixture",
+    hostHome: account, discoveryHome: account, legacySourceHome: account, credentialVault: credentials,
+    providerFactory() { calls.provider++; assert.fail("Native execution must not construct a Host provider"); },
+    runtimeInstallerOptions: { accountHome: () => account, discovery: {
+      home: account, path: dirname(command) + ":/usr/bin:/bin", systemBins: [],
+      run: async (candidate, args) => candidate === command && args[0] === "--version" ? "1.5.25" : null,
+    } },
+  });
+  socket = new WebSocket("ws://127.0.0.1:" + handle.port);
+  await once(socket, "open", { signal: AbortSignal.timeout(5000) });
+  const rpc = createJsonRpcRequester(socket, { idleMs: 10_000, maxMs: 20_000 });
+  const capability = "workspace.runtime-admission-reasons.v1";
+  const initialized = await rpc("initialize", { token: handle.token, clientCapabilities: [capability] });
+  assert.ok(initialized.capabilities.includes(capability));
+  assert.ok(initialized.capabilities.includes("workspace.native-zero-connection.v1"));
 
-    const workspace = await rpc("workspace.create", { label: "Antigravity RPC fixture", expectedRevision: initialized.workspace.revision });
-    const scope = { workspaceId: workspace.workspaceId, expectedGeneration: workspace.resourceGeneration };
-    const catalog = await rpc("workspace.list", {});
-    await rpc("workspace.select", { workspaceId: scope.workspaceId, expectedRevision: catalog.revision });
-    const mainId = workspace.selectedAgentId;
-    const mainView = () => rpc("workspace.snapshot", { workspaceId: scope.workspaceId, agentId: mainId });
-    const mainAgent = async () => (await mainView()).agents.find(row => row.agentId === mainId);
-    const setMainRuntime = async runtimeId => {
-      const current = await mainAgent();
-      if (current.runtime.id !== runtimeId)
-        await rpc("workspace.agents.setRuntime", { ...scope, agentId: mainId, runtimeId, configRevision: current.configRevision, agentEpoch: current.agentEpoch });
-    };
-    await rpc("workspace.agent.select", { ...scope, agentId: mainId });
-    assert.equal((await mainView()).connections.defaultConnectionId, null);
-    for (const runtimeId of ["pi", "hara"]) {
-      await setMainRuntime(runtimeId);
-      await assert.rejects(rpc("workspace.session.send", { ...scope, agentId: mainId, requestId: randomUUID(),
-        source: "ui", message: "Must reject a missing Workspace connection.", startFresh: true }),
-      /invalid or unavailable scoped model connection/);
-    }
-    assert.equal(calls.capture, 2, "Pi and Hara must each require the real connection");
-    assert.equal(calls.resolve, 0); assert.equal(calls.get, 0); assert.equal(calls.provider, 0);
-    calls.capture = 0;
-    const hostContext = () => host.context(scope.workspaceId);
-    const storedBinding = (id = mainId, channelId) => new WorkspaceConversationStore(hostContext().storage, id, channelId).read().task.workspaceRunBinding;
-    const assertNoHostConnection = () => assert.deepEqual(calls, { capture: 0, resolve: 0, providerForBinding: 0,
-      markCredentialInvalid: 0, get: 0, set: 0, remove: 0, provider: 0 });
+  const workspace = await rpc("workspace.create", { label: "Antigravity RPC fixture", expectedRevision: initialized.workspace.revision });
+  const scope = { workspaceId: workspace.workspaceId, expectedGeneration: workspace.resourceGeneration };
+  const catalog = await rpc("workspace.list", {});
+  await rpc("workspace.select", { workspaceId: scope.workspaceId, expectedRevision: catalog.revision });
+  const mainId = workspace.selectedAgentId;
+  const mainView = () => rpc("workspace.snapshot", { workspaceId: scope.workspaceId, agentId: mainId });
+  const mainAgent = async () => (await mainView()).agents.find(row => row.agentId === mainId);
+  const setMainRuntime = async runtimeId => {
+    const current = await mainAgent();
+    if (current.runtime.id !== runtimeId)
+      await rpc("workspace.agents.setRuntime", { ...scope, agentId: mainId, runtimeId, configRevision: current.configRevision, agentEpoch: current.agentEpoch });
+  };
+  await rpc("workspace.agent.select", { ...scope, agentId: mainId });
+  const hostContext = () => host.context(scope.workspaceId);
+  const storedBinding = (id = mainId, channelId) => new WorkspaceConversationStore(hostContext().storage, id, channelId).read().task.workspaceRunBinding;
+  const assertNoHostConnection = () => assert.deepEqual(calls, { capture: 0, resolve: 0, providerForBinding: 0,
+    markCredentialInvalid: 0, get: 0, set: 0, remove: 0, provider: 0 });
+  const registerColleague = async () => {
     const detected = await rpc("workspace.runtime.detect", scope);
     const agy = detected.options.find(row => row.runtimeId === "agy");
     assert.ok(agy?.fingerprint);
@@ -293,23 +282,46 @@ test("Workspace RPC drives the isolated agy MCP with prompt history, scoped sche
     const list = await rpc("workspace.snapshot", { workspaceId: scope.workspaceId, agentId: null });
     const colleague = list.agents.find(row => row.kind === "colleague" && row.runtime.id === "agy");
     assert.ok(colleague);
-    const agentId = colleague.agentId;
+    return { list, colleague, agentId: colleague.agentId };
+  };
+  const auditFile = join(runtimeHome, "log/rpc-fixture");
+  const audit = () => fs.existsSync(auditFile) ? fs.readFileSync(auditFile, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
+  const prompts = () => audit().filter(row => row.phase === "prompt");
+  const diagnostic = view => JSON.parse(/hara_runtime_failure_v1=(\{.+\})$/.exec(view.conversation.blockReason)?.[1] ?? "{}");
+  return {
+    account, runtimeHome, scope, rpc, mainId, mainView, setMainRuntime, getHost: () => host, hostContext,
+    storedBinding, assertNoHostConnection, attestedHomes, calls, mutateCredentials, registerColleague, audit, prompts, diagnostic,
+  };
+}
+
+test("Workspace RPC drives the isolated agy MCP with prompt history, GP1 context and controlled denials",
+  { skip: process.platform !== "darwin" }, async t => {
+    const f = await agyRpcFixture(t);
+    const { account, runtimeHome, scope, rpc, mainView, setMainRuntime, storedBinding, assertNoHostConnection, attestedHomes, calls, audit, prompts, diagnostic } = f;
+    assert.equal((await mainView()).connections.defaultConnectionId, null);
+    for (const runtimeId of ["pi", "hara"]) {
+      await setMainRuntime(runtimeId);
+      await assert.rejects(rpc("workspace.session.send", { ...scope, agentId: f.mainId, requestId: randomUUID(),
+        source: "ui", message: "Must reject a missing Workspace connection.", startFresh: true }),
+      /invalid or unavailable scoped model connection/);
+    }
+    assert.equal(calls.capture, 2, "Pi and Hara must each require the real connection");
+    assert.equal(calls.resolve, 0); assert.equal(calls.get, 0); assert.equal(calls.provider, 0);
+    calls.capture = 0;
+
+    const { list, agentId } = await f.registerColleague();
     await rpc("workspace.agent.select", { ...scope, agentId });
     const run = async (message, startFresh = true) => {
       const { runId } = await rpc("workspace.session.send", { ...scope, agentId, requestId: randomUUID(), source: "ui", message, ...(startFresh ? { startFresh: true } : {}) });
       return until(() => rpc("workspace.snapshot", { workspaceId: scope.workspaceId, agentId }),
         view => view.conversation.runId === runId && ["completed", "blocked", "error"].includes(view.conversation.state));
     };
-    const auditFile = join(runtimeHome, "log/rpc-fixture");
-    const audit = () => fs.existsSync(auditFile) ? fs.readFileSync(auditFile, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
-    const diagnostic = view => JSON.parse(/hara_runtime_failure_v1=(\{.+\})$/.exec(view.conversation.blockReason)?.[1] ?? "{}");
 
     const completed = await run('Please reply "PRIVATE_AGY_FIRST daily@09:00 and @mention and ＠marker."');
     assert.equal(completed.conversation.state, "completed", completed.conversation.blockReason ?? completed.conversation.taskState);
     assert.equal(storedBinding(agentId).connection, null); assertNoHostConnection();
     assert.equal(completed.conversation.runUsage?.modelCalls ?? completed.conversation.usage.modelCalls, 1);
     assert.ok(completed.conversation.history.some(row => row.role === "assistant" && String(row.text ?? row.content).includes("PRIVATE_AGY_FIRST daily@09:00 and @mention and ＠marker.")));
-    const prompts = () => audit().filter(row => row.phase === "prompt");
     assert.equal(prompts().length, 1);
     assert.match(prompts()[0].text, /Synthetic test only/);
     assert.match(prompts()[0].text, /Available Hara MCP tools on server "hara"/);
@@ -327,7 +339,7 @@ test("Workspace RPC drives the isolated agy MCP with prompt history, scoped sche
     assert.ok(outsideRead, "verified ACP permission must reach the real Host's workspace_read boundary");
     assert.equal(outsideRead.isError, true);
     assert.doesNotMatch(JSON.stringify([outsideRead, outside.conversation.history]), /SYNTHETIC_OUTSIDE_CANARY/);
-    assert.equal(fs.readFileSync(join(account,"outside-fixture.txt"),"utf8"),"SYNTHETIC_OUTSIDE_CANARY");
+    assert.equal(fs.readFileSync(join(account, "outside-fixture.txt"), "utf8"), "SYNTHETIC_OUTSIDE_CANARY");
     const permission = await run("Send a fixture permission request.");
     assert.notEqual(permission.conversation.state, "completed");
     assert.equal(diagnostic(permission).kind, "runtime_permission_denied");
@@ -374,13 +386,32 @@ test("Workspace RPC drives the isolated agy MCP with prompt history, scoped sche
     }
     assert.match(prompts().at(-1).text, /ORBIT-42/);
     assert.match(prompts().at(-1).text, /整理摘要/);
+    for (const row of prompts()) {
+      assert.equal(row.tokenInPrompt, false); assert.equal(fs.existsSync(row.configFile), false);
+      await assert.rejects(fetch(row.endpoint, { signal: AbortSignal.timeout(2000) }));
+    }
+  });
+
+test("Workspace RPC scopes agy schedules, room isolation and zero-connection credential mutations",
+  { skip: process.platform !== "darwin" }, async t => {
+    const f = await agyRpcFixture(t);
+    const { runtimeHome, scope, rpc, mainId, mainView, hostContext, storedBinding, assertNoHostConnection, mutateCredentials, audit, prompts, diagnostic } = f;
+    const { list, agentId } = await f.registerColleague();
+    const main = list.agents.find(row => row.kind === "main");
+    await rpc("workspace.agents.setRuntime", { ...scope, agentId: main.agentId, runtimeId: "agy", configRevision: main.configRevision, agentEpoch: main.agentEpoch });
+    await rpc("workspace.agent.select", { ...scope, agentId: main.agentId });
+    const run = async (message, startFresh = true) => {
+      const { runId } = await rpc("workspace.session.send", { ...scope, agentId, requestId: randomUUID(), source: "ui", message, ...(startFresh ? { startFresh: true } : {}) });
+      return until(() => rpc("workspace.snapshot", { workspaceId: scope.workspaceId, agentId }),
+        view => view.conversation.runId === runId && ["completed", "blocked", "error"].includes(view.conversation.state));
+    };
 
     const features = await rpc("workspace.features.list", scope);
     await rpc("workspace.schedule.save", { ...scope, expectedRevision: features.revision, approved: true,
       input: { id: randomUUID(), name: "PRIVATE_SCHEDULE_NAME", task: "PRIVATE_SCHEDULE_TASK", agentId: main.agentId,
-        enabled: false, schedule: { kind: "once", runAt: Date.now()+3600000, display: "fixture" } } });
+        enabled: false, schedule: { kind: "once", runAt: Date.now() + 3600000, display: "fixture" } } });
     const before = await rpc("workspace.features.list", scope);
-    const {runId: statusRun} = await rpc("workspace.session.send", { ...scope, agentId: main.agentId, requestId: randomUUID(),
+    const { runId: statusRun } = await rpc("workspace.session.send", { ...scope, agentId: main.agentId, requestId: randomUUID(),
       source: "ui", message: "檢查一下hara的定時任務，有沒有正常的工作", startFresh: true });
     const status = await until(() => rpc("workspace.snapshot", { workspaceId: scope.workspaceId, agentId: main.agentId }),
       view => view.conversation.runId === statusRun && ["completed", "blocked", "error"].includes(view.conversation.state));
@@ -433,7 +464,7 @@ test("Workspace RPC drives the isolated agy MCP with prompt history, scoped sche
     const roomPrompt = prompts().at(-1);
     assert.match(roomPrompt.text, /ROOM_AGY_FIRST/);
     assert.match(roomPrompt.text, /Hello\./);
-    assert.doesNotMatch(roomPrompt.text, /PRIVATE_AGY_FIRST|fixture permission request/);
+    assert.doesNotMatch(roomPrompt.text, /PRIVATE_AGY_FIRST|fixture permission request|Show fixture schedules/);
     assert.equal(roomPrompt.tokenInPrompt, false);
     assert.equal(fs.existsSync(roomPrompt.configFile), false);
     assert.equal(storedBinding(agentId, channelId).connection, null);
@@ -491,7 +522,7 @@ test("Workspace RPC drives the isolated agy MCP with prompt history, scoped sche
       else await mutateCredentials("workspace.connection.delete", {
         ...scope, connectionId: saved.id, expectedRevision: connections.revision, approved: true,
       });
-      assert.equal(host.jobs.get(id)?.signal.aborted, false, "unrelated Pi connection mutation must not cancel a native run");
+      assert.equal(f.getHost().jobs.get(id)?.signal.aborted, false, "unrelated Pi connection mutation must not cancel a native run");
       fs.writeFileSync(join(runtimeHome, "log/release-" + operation), "release");
       const view = await settled(id);
       assert.equal(view.conversation.state, "completed", JSON.stringify({ blockReason: view.conversation.blockReason,
@@ -512,5 +543,4 @@ test("Workspace RPC drives the isolated agy MCP with prompt history, scoped sche
     await runHeld("delete");
     assert.equal((await mainView()).connections.connections.some(item => item.id === connection.id && item.status === "active"), false);
     assertNoHostConnection();
-
   });

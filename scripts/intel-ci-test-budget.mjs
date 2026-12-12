@@ -25,13 +25,19 @@ export const INTEL_SLOW_FILES = Object.freeze([
   "workspace-local-host-isolation.test.mjs",
   // Measured 41.4s on arm64 at low load (durable LocalWorkspaceHost + lock-retry IO).
   "workspace-onboarding.test.mjs",
+  "workspace-onboarding-policy.test.mjs",
   // Measured 40s-80s on arm64 at concurrency 1 (multi-case Host/Seatbelt/MCP/crash-reopen suites).
   "agy-workspace-rpc.test.mjs",
   "workspace-claude-auth-outcome.test.mjs",
+  "workspace-claude-auth-outcome-drift.test.mjs",
   "workspace-folder-lookup.test.mjs",
+  "workspace-folder-lookup-separate.test.mjs",
   "workspace-folder-lookup-memory-switch.test.mjs",
+  "workspace-folder-lookup-sources.test.mjs",
   "workspace-folder-lookup-followups.test.mjs",
   "workspace-reply-output-wire.test.mjs",
+  "workspace-reply-output-wire-errors.test.mjs",
+  "workspace-reply-output-wire-crash.test.mjs",
   "workspace-reply-to-host.test.mjs",
 ]);
 // These fixtures compete for the hosted Mac's durable disk, browser or process-start capacity.
