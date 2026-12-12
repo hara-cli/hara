@@ -28,6 +28,7 @@ export const INTEL_SLOW_FILES = Object.freeze([
   "workspace-onboarding-policy.test.mjs",
   // Measured 40s-80s on arm64 at concurrency 1 (multi-case Host/Seatbelt/MCP/crash-reopen suites).
   "agy-workspace-rpc.test.mjs",
+  "agy-workspace-rpc-schedules.test.mjs",
   "workspace-claude-auth-outcome.test.mjs",
   "workspace-claude-auth-outcome-drift.test.mjs",
   "workspace-folder-lookup.test.mjs",
@@ -78,6 +79,13 @@ export const NATIVE_CONTENTION_FILES = Object.freeze([
   "workspace-colleague-home-rpc.test.mjs",
   "agent-boundaries-c13-joint.test.mjs",
   "workspace-claude-cli-mcp.test.mjs",
+  "workspace-chat-work.test.mjs",
+  "workspace-connection-resume.test.mjs",
+  "workspace-codex-create-preload.test.mjs",
+  "workspace-codex-restart-delay.test.mjs",
+  "workspace-codex-restart-timeout.test.mjs",
+  "workspace-codex-second-turn-exit.test.mjs",
+  "workspace-codex-second-turn-recovery-rollout.test.mjs",
 ]);
 const NPM_INTEL_CONTENTION_FILES = Object.freeze([
   "dev-keychain-k1-native.test.mjs",

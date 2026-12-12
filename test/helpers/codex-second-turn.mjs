@@ -4,7 +4,8 @@ import fs from "node:fs";
 import { join } from "node:path";
 import { until } from "./workspace-cli-mcp.mjs";
 export const done = view => ["completed", "blocked", "paused", "cancelled"].includes(view.conversation.state);
-export async function exchange(f, text) { await f.send(text); return until(f.read, done); }
+const progressOf = view => JSON.stringify([view.conversation.state, view.conversation.revision, view.conversation.runtimeStages]);
+export async function exchange(f, text) { await f.send(text); return until(f.read, done, 20000, progressOf); }
 export function state(f) {
   const relative = fs.readdirSync(f.root, { recursive: true }).find(name => /(?:^|\/)codex-thread-[a-f0-9]+\.json$/.test(name));
   assert.ok(relative); return JSON.parse(fs.readFileSync(join(f.root, relative), "utf8"));

@@ -61,7 +61,7 @@ if (selected.includes(1)) test("silent thread/resume timeout after Core restart 
   f.mode("list"); await f.restart();
   assert.equal(f.native().filter(row => row.method === "turn/start").length, 1, "restart does not retry a paid turn");
   const receipt = await f.request("workspace.session.resume", { ...f.scope, agentId: f.main.agentId, message: "/continue", source: "ui", requestId: randomUUID() });
-  const recovered = await until(f.read, done);
+  const recovered = await until(f.read, done, 20000, progressOf);
   assert.equal(receipt.runId, failed.conversation.runId);
   assert.equal(recovered.conversation.state, "completed", recovered.conversation.blockReason);
   assert.equal(recovered.conversation.runUsage.modelCalls, failed.conversation.runUsage.modelCalls + 2, "manual recovery retains the frozen run budget and prior usage");
