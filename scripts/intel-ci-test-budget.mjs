@@ -60,9 +60,20 @@ export const NATIVE_CONTENTION_FILES = Object.freeze([
   "workspace-governance-c-lite-native-write.test.mjs",
   "workspace-local-channels-native.test.mjs",
   "runtime-controlled-read-scope.test.mjs",
+  // Measured >= 65s in Intel 4-way ordinary batch; isolate serially without widening 120s deadline.
+  "workspace-question-decisions.test.mjs",
+  "workspace-question-decisions-recovery.test.mjs",
+  "workspace-folder-access.test.mjs",
+  "workspace-folder-access-memory.test.mjs",
+  "workspace-registered-cli-mcp.test.mjs",
+  "workspace-local-server.test.mjs",
+  "workspace-channel-peer-collab.test.mjs",
+  "workspace-recent-conversation-lookup.test.mjs",
+  "workspace-colleague-home-rpc.test.mjs",
+  "agent-boundaries-c13-joint.test.mjs",
+  "workspace-claude-cli-mcp.test.mjs",
 ]);
 const NPM_INTEL_CONTENTION_FILES = Object.freeze([
-  "agent-boundaries-c13-joint.test.mjs",
   "dev-keychain-k1-native.test.mjs",
   "workspace-codex-session-fencing-busy.test.mjs",
   "workspace-codex-session-fencing.test.mjs",

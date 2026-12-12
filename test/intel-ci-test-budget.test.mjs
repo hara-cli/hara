@@ -109,7 +109,7 @@ test("a failed native group preserves all later groups and the final exit remain
 test("partitioned fixtures retain their original CI budget family and native isolation", () => {
   const files = readdirSync(new URL(".", import.meta.url)).filter(file => file.endsWith(".test.mjs")).sort();
   const inheritedSlow = ["workspace-model-context-flow.test.mjs", "workspace-model-context-handoff.test.mjs", "workspace-model-context-ledger.test.mjs", "workspace-production-flow.test.mjs", "workspace-production-create.test.mjs", "workspace-production-create-refusal.test.mjs", "workspace-production-loopback.test.mjs"];
-  const native = ["agent-runtime-expanded-integration.test.mjs", "agent-runtime-expanded-cursor-integration.test.mjs", "agent-runtime-expanded-grok-integration.test.mjs", "runtime-permission-process.test.mjs", "runtime-permission-process-enforcement.test.mjs", "workspace-codex-budget-reset.test.mjs", "workspace-codex-budget-usage.test.mjs", "workspace-codex-budget-ceiling.test.mjs", "workspace-codex-budget-recovery.test.mjs", "workspace-codex-budget-busy.test.mjs", "workspace-codex-persistent-session.test.mjs", "workspace-codex-standing-context.test.mjs", "workspace-codex-colleague-fastpath.test.mjs", "workspace-governance-c-lite-native-a.test.mjs", "workspace-governance-c-lite-native-b.test.mjs", "workspace-governance-c-lite-native-write.test.mjs", "workspace-local-channels-native.test.mjs"];
+  const native = ["agent-runtime-expanded-integration.test.mjs", "agent-runtime-expanded-cursor-integration.test.mjs", "agent-runtime-expanded-grok-integration.test.mjs", "runtime-permission-process.test.mjs", "runtime-permission-process-enforcement.test.mjs", "workspace-codex-budget-reset.test.mjs", "workspace-codex-budget-usage.test.mjs", "workspace-codex-budget-ceiling.test.mjs", "workspace-codex-budget-recovery.test.mjs", "workspace-codex-budget-busy.test.mjs", "workspace-codex-persistent-session.test.mjs", "workspace-codex-standing-context.test.mjs", "workspace-codex-colleague-fastpath.test.mjs", "workspace-governance-c-lite-native-a.test.mjs", "workspace-governance-c-lite-native-b.test.mjs", "workspace-governance-c-lite-native-write.test.mjs", "workspace-local-channels-native.test.mjs", "workspace-question-decisions-recovery.test.mjs", "workspace-folder-access-memory.test.mjs"];
   for (const file of inheritedSlow) assert.ok(INTEL_SLOW_FILES.includes(file), `parent budget family missing: ${file}`);
   for (const file of native) assert.ok(NATIVE_CONTENTION_FILES.includes(file), `native isolation missing: ${file}`);
   for (const arch of ["arm64", "x64"]) {
@@ -129,7 +129,7 @@ test("npm Intel verify schedules the entire suite once and continues to collect 
   const batches = npmIntelTestBatches(files);
   const [slow, originalOrdinary, isolated] = intelTestBatches(files);
   assert.deepEqual(batches.map(batch => [batch.files.length, batch.concurrency, batch.timeout]),
-    [[slow.files.length, 1, 300000], [7, 1, 120000], [originalOrdinary.files.length - 7, 2, 120000],
+    [[slow.files.length, 1, 300000], [6, 1, 120000], [originalOrdinary.files.length - 6, 2, 120000],
       [isolated.files.length, 1, 120000]]);
   assert.ok(batches[1].files.includes("dev-keychain-k1-native.test.mjs"));
   assert.deepEqual(batches.flatMap(batch => batch.files).sort(), files);
@@ -141,7 +141,7 @@ test("npm Intel verify schedules the entire suite once and continues to collect 
   };
   const env = { HARA_INTEL_TEST_BUDGET: "stale" };
   assert.equal(runIntelTestBatches(batches, { npmVerify: true, env, run, log: row => logs.push(row) }), 1);
-  assert.equal(calls.length, slow.files.length + 7 + 1 + isolated.files.length);
+  assert.equal(calls.length, slow.files.length + 6 + 1 + isolated.files.length);
   assert.equal(calls.filter(call => call.extendedBudget).length, slow.files.length);
   assert.deepEqual(calls.flatMap(call => call.args.filter(arg => arg.startsWith("test/"))).sort(),
     files.map(file => `test/${file}`));
