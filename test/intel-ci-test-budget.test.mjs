@@ -129,9 +129,9 @@ test("npm Intel verify schedules the entire suite once and continues to collect 
   const batches = npmIntelTestBatches(files);
   const [slow, originalOrdinary, isolated] = intelTestBatches(files);
   assert.deepEqual(batches.map(batch => [batch.files.length, batch.concurrency, batch.timeout]),
-    [[slow.files.length, 1, 300000], [6, 1, 120000], [originalOrdinary.files.length - 6, 2, 120000],
+    [[slow.files.length, 1, 300000], [5, 1, 120000], [originalOrdinary.files.length - 5, 2, 120000],
       [isolated.files.length, 1, 120000]]);
-  assert.ok(batches[1].files.includes("dev-keychain-k1-native.test.mjs"));
+  assert.ok(batches[1].files.includes("workspace-codex-session-fencing.test.mjs"));
   assert.deepEqual(batches.flatMap(batch => batch.files).sort(), files);
   const logs = [];
   const calls = [];
@@ -141,7 +141,7 @@ test("npm Intel verify schedules the entire suite once and continues to collect 
   };
   const env = { HARA_INTEL_TEST_BUDGET: "stale" };
   assert.equal(runIntelTestBatches(batches, { npmVerify: true, env, run, log: row => logs.push(row) }), 1);
-  assert.equal(calls.length, slow.files.length + 6 + 1 + isolated.files.length);
+  assert.equal(calls.length, slow.files.length + 5 + 1 + isolated.files.length);
   assert.equal(calls.filter(call => call.extendedBudget).length, slow.files.length);
   assert.deepEqual(calls.flatMap(call => call.args.filter(arg => arg.startsWith("test/"))).sort(),
     files.map(file => `test/${file}`));

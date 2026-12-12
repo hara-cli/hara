@@ -34,13 +34,13 @@ before(() => {
   if (process.platform !== "darwin") return;
   root = fs.mkdtempSync(path.join(os.tmpdir(), "hara-k1-codec-")); fs.chmodSync(root, 0o700); probe = path.join(root, "codec-probe");
   tool("/usr/bin/xcrun", ["clang", "-DK1_FAKE_ONLY=1", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-g0", "-framework", "Foundation",
-    path.join(source, "k1_codec.m"), path.join(source, "codec-probe.m"), "-o", probe]);
+    path.join(source, "k1_codec.m"), path.join(source, "codec-probe.m"), "-o", probe], { timeout: 45000 });
 });
 after(() => { if (root) fs.rmSync(root, { recursive: true }); }); // Only the directory created by this test; no persistent data.
 native("native codec has no Security imports or framework dependency", () => {
   assert.doesNotMatch(tool("/usr/bin/nm", ["-u", probe]), /\b_Sec[A-Za-z]/);
   assert.doesNotMatch(tool("/usr/bin/otool", ["-L", probe]), /\/Security\.framework\//);
-  const noDefine = spawnSync("/usr/bin/xcrun", ["clang", "-fsyntax-only", "-fobjc-arc", path.join(source, "k1_codec.m")], { encoding: "utf8", timeout: 15000 });
+  const noDefine = spawnSync("/usr/bin/xcrun", ["clang", "-fsyntax-only", "-fobjc-arc", path.join(source, "k1_codec.m")], { encoding: "utf8", timeout: 30000 });
   assert.notEqual(noDefine.status, 0); assert.match(noDefine.stderr, /requires K1_FAKE_ONLY/);
 });
 for (const key of ["fixture", "漢字", "emoji-😀", "𝄞", "k".repeat(16384)]) {

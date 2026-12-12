@@ -86,9 +86,9 @@ export const NATIVE_CONTENTION_FILES = Object.freeze([
   "workspace-codex-restart-timeout.test.mjs",
   "workspace-codex-second-turn-exit.test.mjs",
   "workspace-codex-second-turn-recovery-rollout.test.mjs",
+  "dev-keychain-k1-native.test.mjs",
 ]);
 const NPM_INTEL_CONTENTION_FILES = Object.freeze([
-  "dev-keychain-k1-native.test.mjs",
   "workspace-codex-session-fencing-busy.test.mjs",
   "workspace-codex-session-fencing.test.mjs",
   "workspace-codex-session-recovery.test.mjs",
