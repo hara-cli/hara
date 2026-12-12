@@ -76,13 +76,21 @@ export class LiveReasoningSummary {
     const credential = streamingCredentialTail(raw);
     const boundary = credential === undefined ? end : Math.min(end, credential);
     end = boundary;
-    for (const secret of this.known) {
-      for (let start = raw.indexOf(secret); start !== -1 && start < end; start = raw.indexOf(secret, start + 1)) {
-        if (start + secret.length > end) end = start;
+    if (!complete) {
+      for (const secret of this.known) {
+        // A known credential can contain spaces or sentence marks. Withhold even its first character.
+        for (let start = Math.max(0, raw.length - secret.length + 1); start < end; start++) {
+          if (secret.startsWith(raw.slice(start))) { end = start; break; }
+        }
       }
-      // A known credential can contain spaces or sentence marks. Withhold even its first character.
-      for (let start = Math.max(0, raw.length - secret.length + 1); start < end; start++) {
-        if (secret.startsWith(raw.slice(start))) { end = start; break; }
+    }
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const secret of this.known) {
+        for (let start = raw.indexOf(secret); start !== -1 && start < end; start = raw.indexOf(secret, start + 1)) {
+          if (start + secret.length > end) { end = start; changed = true; }
+        }
       }
     }
     try {

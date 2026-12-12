@@ -80,3 +80,26 @@ test("flushes a completed word only on success and drops the view if known secre
   summary.push(" another fragment ", ["x".repeat(16_385)]);
   assert.equal(summary.snapshot(), undefined);
 });
+
+test("finalized known secrets with self- or peer-matching tail characters redact without leaking or dropping the mask", () => {
+  const selfMatching = "a" + "b".repeat(62) + "a";
+  const single = new LiveReasoningSummary();
+  single.push("Plan step " + selfMatching, [selfMatching]);
+  single.finish();
+  assert.deepEqual(single.snapshot(), { text: "Plan step ***", truncated: false });
+
+  const token = "c" + "d".repeat(62) + "e";
+  const peer = "e" + "f".repeat(63);
+  const pair = new LiveReasoningSummary();
+  pair.push("Plan step " + token, [peer, token]);
+  pair.finish();
+  assert.deepEqual(pair.snapshot(), { text: "Plan step ***", truncated: false });
+
+  // During streaming, a partial prefix of a later secret cutting into an earlier secret must withhold the whole earlier secret.
+  const first = "alpha-secret-xy";
+  const second = "xy-other-secret";
+  const streaming = new LiveReasoningSummary();
+  streaming.push("Checking " + first + " ", [first, second]);
+  const live = streaming.snapshot();
+  assert.ok(!live?.text.includes("alpha-secret"), "partial streaming cutoff must never leak an earlier secret");
+});
