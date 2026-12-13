@@ -118,7 +118,9 @@ jobs:
     # Windows candidate coverage explicitly uses windows-runtime's shared contract subset.
     # Full output must survive a failure; a tail alone cannot identify the first failed fixture.
     # The strict suite had 35m after the former 25m cap on main 8357c14 (run 40898728754); at ~34m it
-    # reached that cap as the suite grew. 45m then ran at 39m (87%) on 7702281, so it keeps 55m.
+    # reached that cap as the suite grew. 45m then ran at 39m (87%) on 7702281, 55m -> 70m, and
+    # after serializing contention fixtures 59efed3b finished with 0 failures at 70.2m (run 48979193845),
+    # so it keeps 90m for runner jitter headroom.
     # Per-file deadlines stay at the original 120s.
     # Standalone Intel budgets its later compilation and smokes separately.
     strategy:
@@ -126,7 +128,7 @@ jobs:
       matrix:
         os: [macos-15-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 70
+    timeout-minutes: 90
     permissions:
       contents: read
     env:
